@@ -1,0 +1,59 @@
+# Install as a system unit. Prepare the immutable root image and enroll each authorized project once.
+[Unit]
+Description=REAL Agent Worker for %I
+RequiresMountsFor=/data/real-agent-worker/workspaces/%I /data/real-agent-runtime/environments/%I/build
+BindsTo=real-agent-control.service
+After=real-agent-control.service
+
+[Service]
+Type=exec
+RemainAfterExit=yes
+User=real-agent-worker
+Group=real-agent-worker
+Slice=real-agent-workers.slice
+RootDirectory=/data/real-agent-compute/releases/RELEASE_COMMIT/worker-root
+BindPaths=/data/real-agent-worker/workspaces/%I/repo:/workspace:norbind
+BindPaths=/data/real-agent-worker/workspaces/%I/home:/home/agent:norbind
+BindReadOnlyPaths=/data/real-agent-control/state/channels/%I:/control:norbind
+BindReadOnlyPaths=/data/real-agent-runtime/environments/%I/build:/build:norbind
+WorkingDirectory=/workspace
+Environment=HOME=/home/agent
+Environment=PATH=/opt/real-agent/bin:/usr/bin:/bin
+Environment=PYTHONPATH=/opt/real-agent/lib
+Environment=RA_JOB_SOCKET=/control/job.sock
+Environment=GIT_TERMINAL_PROMPT=0
+Environment=GIT_CONFIG_NOSYSTEM=1
+# The ! prefix preserves the unit sandbox while the fixed bootstrap allocates
+# the PID namespace. It drops UID, groups and all capabilities before Runner.
+ExecStart=!/opt/real-agent/bin/worker-namespace
+StandardOutput=append:/data/real-agent-control/state/channels/%I/worker.stdout
+StandardError=append:/data/real-agent-control/state/channels/%I/worker.stderr
+UMask=0027
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP
+PrivateNetwork=yes
+PrivateIPC=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ReadWritePaths=+/workspace +/home/agent
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,mode=1777,size=64M
+# Bootstrap publishes a read-only, PID-private procfs before invoking Runner.
+MountAPIVFS=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictNamespaces=~user net ipc uts cgroup
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=~@debug @reboot @swap @raw-io
+LockPersonality=yes
+KillMode=control-group
+Restart=no
+# If setting a finite ceiling, keep it above the task deadline for cleanup.
+RuntimeMaxSec=infinity
+TimeoutStopSec=15
+LimitCORE=0
+LimitFSIZE=infinity
+CPUQuota=200%
+MemoryMax=2G
+MemorySwapMax=0
+TasksMax=128

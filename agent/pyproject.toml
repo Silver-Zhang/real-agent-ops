@@ -1,0 +1,19 @@
+[project]
+name = "real-agent"
+version = "1.0.0"
+description = "REAL GitLab Agent — minimal webhook integration service (V1.0 Step 2)"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+# none: the service and its test suite use only the standard library
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["real_agent"]
+
+[tool.unittest]
+start-directory = "tests"

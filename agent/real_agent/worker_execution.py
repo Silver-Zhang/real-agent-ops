@@ -1,0 +1,717 @@
+"""Broker-side lifecycle for a task-scoped system Worker unit."""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import socket
+import socketserver
+import stat
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from . import evidence
+from .agent_backend import IncompleteReply, backend_for
+from .environments import MODES
+from .deployment import CONTROL_STATE, checked_worker_directory, mr_path
+from .executor import ExecutionArtifacts, ExecutionResult, ExecutionStatus
+from .local_docker import STANDARD_IMAGE
+from .local_runtime import _write_json
+from .opencode import ModelGatewayRefused, model_gateway_failure
+from .publication import Publication, PublicationRefused
+from .runtime_socket import MAX_FRAME, RuntimeClient, RuntimeServer, receive, send
+from .source_limits import check_source_profile
+from .storage import available_storage
+from .worker_source import stable_capture
+from .worker_launch import unit_name
+from .workspace import MergeRequestBaseline, WorkspaceIdentity
+
+WORKER_LOG_LIMIT = 8 * 1024**2
+# Exit status contract with the independently deployed Worker runner.
+WORKER_TIMEOUT_EXIT = 124
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+TERMINAL_UNIT_STATES = ("inactive", "failed")
+
+
+class SystemWorker:
+    """Start/stop fixed template units through constrained system bus policy."""
+
+    def __init__(self, workspaces, uid):
+        self.workspaces = Path(workspaces).absolute()
+        self.uid = uid
+        self.activation = RuntimeClient("/run/real-agent-worker-launch.sock", expected_uid=0)
+        if type(uid) is not int or uid < 1 or uid == os.getuid():
+            raise ValueError("a separate Worker UID is required")
+
+    def paths(self, key):
+        source = checked_worker_directory(self.workspaces, key, "repo", self.uid)
+        return self.control_path(key), source
+
+    def control_path(self, key):
+        control = Path(CONTROL_STATE) / "channels" / mr_path(key)
+        for path in (control, *control.parents):
+            info = path.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+                raise ValueError("unsafe trusted control path")
+        if control.stat().st_uid != os.getuid() or not control.stat().st_mode & stat.S_ISGID:
+            raise ValueError("invalid Control channel ownership")
+        return control
+
+    def needs_repo(self, key, *, allow_empty=False):
+        try:
+            source = checked_worker_directory(self.workspaces, key, "repo", self.uid)
+            if not allow_empty or any(source.iterdir()):
+                return False
+        except FileNotFoundError:
+            pass
+        try:
+            control = self.control_path(key)
+        except FileNotFoundError:
+            return False
+        return (control / "workspace.json").is_file() and not any(
+            os.path.lexists(control / name) for name in
+            ("request.json", "seed.bundle", "job.sock", "worker.stdout", "worker.stderr"))
+
+    def prepare_repo(self, key):
+        try:
+            source = checked_worker_directory(self.workspaces, key, "repo", self.uid)
+        except FileNotFoundError:
+            self.activation.call("ensure-repo", key=key)
+        else:
+            if any(source.iterdir()):
+                raise ValueError("Worker source reappeared")
+
+    def status(self, key):
+        result = subprocess.run(["/usr/bin/systemctl", "--system", "--no-ask-password", "show", "--all", unit_name(key),
+                                 "--property=Id,Job,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MainPID,ControlGroup"],
+                                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                                capture_output=True, timeout=24)
+        if result.returncode:
+            raise ValueError("Worker unit operation failed")
+        output = result.stdout.decode()
+        data = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        if (data.get("Id") != unit_name(key)
+                or not {"Job", "ActiveState", "SubState", "MainPID", "ControlGroup"}.issubset(data)):
+            raise ValueError("Worker unit status unavailable")
+        # systemctl 255 prints an empty Job= for the D-Bus zero job ID.
+        data["Job"] = data["Job"] or "0"
+        if not re.fullmatch(r"[0-9]+", data["Job"]):
+            raise ValueError("Worker job status unavailable")
+        return data
+
+    def prepare_first(self, key):
+        self.require_quiescent(key)
+        self.activation.call("prepare", key=key)
+
+    def slot_absent(self, key):
+        try:
+            self.paths(key)
+        except FileNotFoundError:
+            self.require_quiescent(key)
+            self.activation.call("check-absent", key=key)
+            return True
+        return False
+
+    def start(self, key):
+        # Control has the named traversal ACL; the root launcher keeps its
+        # empty capability set and handles systemd RPC only.
+        self.paths(key)
+        try:
+            checked_worker_directory(self.workspaces, key, "home", self.uid)
+        except FileNotFoundError:
+            self.activation.call("ensure-home", key=key)
+            checked_worker_directory(self.workspaces, key, "home", self.uid)
+        self.activation.call("start", key=key)
+
+    def stop(self, key, *, cancel_pending_start=False):
+        data = self.status(key)
+        if cancel_pending_start or data["Job"] != "0" or data["ActiveState"] not in TERMINAL_UNIT_STATES:
+            # StopUnit replaces a queued StartUnit for this instance, including
+            # when ActiveState still reports a previous failed invocation.
+            self.activation.call("stop", key=key)
+            data = self.status(key)
+        # Stopping an already failed unit can clear its original failure state.
+        self.require_quiescent(key, data)
+        return data
+
+    def require_quiescent(self, key, data=None):
+        if data is None:
+            data = self.status(key)
+        if data["Job"] != "0" or data["MainPID"] != "0" or data["ActiveState"] not in TERMINAL_UNIT_STATES:
+            raise ValueError("Worker stop unconfirmed")
+        # The template has a fixed slice. A unit may drop ControlGroup after
+        # teardown; check the known cgroup path even then.
+        # systemd expands each hyphen-separated slice component into an
+        # ancestor. Check that same path even after ControlGroup is cleared.
+        cgroup = "/real.slice/real-agent.slice/real-agent-workers.slice/" + unit_name(key)
+        if data["ControlGroup"] not in ("", cgroup):
+            raise ValueError("Worker cgroup placement unconfirmed")
+        directory = CGROUP_ROOT / cgroup.lstrip("/")
+        try:
+            events = (directory / "cgroup.events").read_text()
+        except FileNotFoundError:
+            # A missing events file is only conclusive if the unit directory
+            # is gone and we still have a cgroup v2 view.
+            try:
+                directory.stat()
+            except FileNotFoundError:
+                (CGROUP_ROOT / "cgroup.controllers").stat()
+                return
+            raise ValueError("Worker cgroup state unavailable") from None
+        fields = [parts[1:] for line in events.splitlines()
+                  if (parts := line.split()) and parts[0] == "populated"]
+        if fields == [["1"]]:
+            raise ValueError("Worker descendants still active")
+        if fields != [["0"]]:
+            raise ValueError("Worker cgroup state unavailable")
+
+
+
+class _WorkerHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            _, uid, _ = struct.unpack("3i", self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            if uid not in self.server.allowed_uids:
+                raise ValueError("Worker peer refused")
+            message = receive(self.request, max_frame=4 * 1024**2, allow_model_frame=True)
+            response_limit = None if message["kind"] == "provider" else MAX_FRAME
+            send(self.request, self.server.runtime(message), max_frame=response_limit)
+        except Exception:
+            try:
+                send(self.request, {"error": "Worker task capability refused"})
+            except OSError:
+                pass
+
+
+class WorkerChannel(RuntimeServer):
+    def __init__(self, socket_path, callback, uid):
+        super().__init__(socket_path, callback, allowed_uids=(uid,))
+        self.RequestHandlerClass = _WorkerHandler
+
+
+class WorkerAdmissionError(ValueError):
+    """A safe reason for declining a note before acquiring resources."""
+
+
+class WorkerExecutor:
+    """A note owns a systemd Worker and acquires compute on its first command."""
+
+    def __init__(self, baseline, runtime, jobs, launcher, provider, *, adapters=("opencode",),
+                 default_adapter="opencode", temporary_only=False, compute_image=STANDARD_IMAGE,
+                 compute_limits=None, source_profile="default", dependencies=None, repair_build=False, gitlab=None,
+                 model_limits=None):
+        self.baseline, self.runtime, self.jobs = baseline, runtime, Path(jobs)
+        self.launcher, self.provider_factory = launcher, provider
+        self.adapters = frozenset(adapters)
+        self.default_adapter = default_adapter
+        self.model_limits = model_limits
+        self.dependencies = dependencies
+        self.repair_build = repair_build
+        self.gitlab = gitlab
+        self.dependency_manifest = {}
+        self.packages = {}
+        self.mounts_active = False
+        self.compute_image = compute_image
+        self.compute_limits = {"limits": compute_limits} if compute_limits else {}
+        self.gitlinks = {}
+        self.source_profile = source_profile
+        check_source_profile(source_profile)
+        self.temporary_only = temporary_only
+        if default_adapter not in self.adapters or any(not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name) for name in self.adapters):
+            raise ValueError("invalid Worker adapter allowlist")
+        self.cancelled = threading.Event()
+        self.src = None
+        self.stopped = False
+        self.lease_lock = threading.Lock()
+        self.lease_attempted = self.lease_acquired = False
+        self.publication = None
+
+    def cancel(self):
+        self.cancelled.set()
+
+    def environment(self, action, **fields):
+        return self.runtime.call("environment", key=self.key, lease=self.lease, action=action, **fields)
+
+    def channel_request(self, message, task=None):
+        if self.cancelled.is_set():
+            raise ValueError("Worker canceled")
+        kind = message.pop("kind")
+        if kind == "publish":
+            if not task or task.mode != "live":
+                return {"error": "GitLab publication is disabled for this task"}
+            if self.baseline.mr.source_project_id != task.project_id:
+                return {"error": "Publication currently supports same-project MRs"}
+            mode = message.pop("mode", None)
+            try:
+                plan = Publication.parse(mode=mode, **message)
+            except (PublicationRefused, TypeError) as exc:
+                return {"error": str(exc) if isinstance(exc, PublicationRefused) else "Invalid publication request"}
+            with self.lease_lock:
+                if self.publication is not None and self.publication != (mode, plan):
+                    return {"error": "A different publication is already registered for this task"}
+                self.publication = (mode, plan)
+            return {"status": "pending_verified_workspace", "mode": mode}
+        if kind == "provider":
+            if self.provider is None:
+                raise ValueError("backend has no model gateway")
+            try:
+                return self.provider(message["body"])
+            except ModelGatewayRefused as exc:
+                return model_gateway_failure(exc.category)
+        if kind == "discussions":
+            timeout = min(5, self.compute_deadline - time.monotonic())
+            if self.gitlab is not None and task is not None and timeout > 0:
+                try:
+                    return self.gitlab.mr_discussion_page(task, timeout=timeout, **message)
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
+                    pass
+            return {"error": "GitLab MR discussions unavailable"}
+        if kind != "compute":
+            raise ValueError("Worker capability kind refused")
+        action = message.pop("action")
+        plain = message.pop("plain", False)
+        with_dependencies = message.pop("with_dependencies", False)
+        if (type(plain) is not bool or type(with_dependencies) is not bool
+                or (plain and with_dependencies) or ((plain or with_dependencies) and action != "open")):
+            raise ValueError("invalid compute view")
+        if action == "sources" and not message:
+            return {"sources": list(self.dependencies.package_sources) if self.dependencies else []}
+        if action == "info" and not message:
+            seconds = max(0, int(self.compute_deadline - time.monotonic())) if math.isfinite(self.compute_deadline) else None
+            return {"image": self.compute_image, **self.environment("limits", **self.compute_limits),
+                    "seconds_remaining": seconds,
+                    "can_prepare_dependencies": bool(self.dependencies and self.dependencies.remotes and self.gitlinks)}
+        if (action not in ("open", "read", "write", "resize", "sessions", "fetch", "prepare")
+                or set(message) & {"key", "lease", "archive", "image", "dependencies", "package_policy", "limits"}):
+            raise ValueError("Worker operation refused")
+        if action in ("read", "write", "resize", "sessions"):
+            if time.monotonic() >= self.compute_deadline:
+                raise ValueError("Worker compute deadline reached")
+            if self.lease_acquired:
+                return self.environment(action, **message)
+            if action == "sessions":
+                return {"sessions": []}
+            raise ValueError("no compute session for this task")
+        # The socket accepts concurrent requests. Admit a single acquire and
+        # never replay one whose response could have been lost.
+        with self.lease_lock:
+            if self.cancelled.is_set() or time.monotonic() >= self.compute_deadline:
+                raise ValueError("Worker compute deadline reached")
+            if action == "fetch":
+                if not self.dependencies or not self.dependencies.package_sources:
+                    return {"error": "No software sources are enabled for this project"}
+                try:
+                    package = self.dependencies.fetch_package(self.key, message.get("url"), message.get("sha256"),
+                                                              self.compute_deadline, self.cancelled)
+                except ValueError as exc:
+                    # All download errors shown to the Worker are fixed messages from trusted code.
+                    if str(exc) in ("artifact outside approved software sources", "invalid package SHA256",
+                                    "downloaded software checksum mismatch", "expected direct artifact response"):
+                        return {"error": str(exc)}
+                    return {"error": "Software download unavailable; check the approved source, URL and checksum"}
+                self.packages[package["path"]] = package
+                _write_json(self.jobs / self.lease / "compute-packages.json", list(self.packages.values()))
+                return package
+            if action == "prepare" or with_dependencies:
+                try:
+                    self.prepare_dependencies()
+                except (OSError, ValueError, KeyError):
+                    return {"error": "Pinned dependencies unavailable. Check approved repositories and the task budget."}
+                if action == "prepare":
+                    return {"prepared": len(self.dependency_manifest)}
+            mounts = {path: item["key"] for path, item in self.dependency_manifest.items()} if with_dependencies else {}
+            if self.lease_acquired and mounts and not self.mounts_active:
+                response = self.environment("reopen", dependencies=mounts)
+                if response["status"] == "busy":
+                    return {"error": "Wait for this task's current compute commands to finish before adding dependencies."}
+                self.mounts_active = True
+            if not self.lease_acquired:
+                if self.lease_attempted:
+                    raise ValueError("compute acquisition unconfirmed")
+                fields = {}
+                if self.dependencies and self.dependencies.package_sources:
+                    self.dependencies.package_view(self.key)
+                    fields["package_policy"] = self.dependencies.package_policy
+                if mounts:
+                    fields["dependencies"] = mounts
+                self.lease_attempted = True
+                while True:
+                    seconds = int(self.compute_deadline - time.monotonic()) if math.isfinite(self.compute_deadline) else None
+                    if self.cancelled.is_set() or (seconds is not None and seconds < 1):
+                        return {"error": "This task's budget ended while waiting for a compute slot."}
+                    response = self.environment("acquire", mode=self.compute_mode, seconds=seconds or 0,
+                                                image=self.compute_image, **self.compute_limits, **fields)
+                    if response.get("status") != "waiting":
+                        break
+                    self.cancelled.wait(.25)
+                self.lease_acquired = True
+                self.mounts_active = bool(mounts)
+            return self.environment(action, **message)
+
+    def prepare_dependencies(self):
+        if not self.dependency_manifest and self.dependencies and self.dependencies.remotes and self.gitlinks:
+            manifest = self.dependencies.prepare(self.compute_deadline, self.cancelled)
+            if self.cancelled.is_set() or time.monotonic() >= self.compute_deadline:
+                raise ValueError("task expired")
+            _write_json(self.jobs / self.lease / "compute-dependencies.json",
+                        {"baseline": self.baseline.mr.head_sha, "image": self.compute_image, "submodules": manifest})
+            self.dependency_manifest = manifest
+
+    def policy(self, context, control):
+        context_data = json.loads(context.task.body)
+        goal = context_data["current_goal"]
+        lines = goal.splitlines()
+        header_lines = []
+        prefixes = ("continue-note: ", "compute-mode: ", "agent-adapter: ")
+        while lines and lines[0].startswith(prefixes):
+            header_lines.append(lines.pop(0))
+        headers = dict(line.split(": ", 1) for line in header_lines)
+        if len(headers) != len(header_lines):
+            raise ValueError("ambiguous Worker authorization")
+        state = control / "workspace.json" if control is not None else None
+        rebuild_repo = context_data.get("workspace_reinitialized") == "repo"
+        existing = json.loads(state.read_text()) if state is not None and state.exists() and not rebuild_repo else None
+        base = self.baseline.mr.head_sha
+        previous_base = None
+        workspace_update = {}
+        if existing is not None:
+            note = existing["note"]
+            if type(note) is not int or note <= 0:
+                raise WorkerAdmissionError("slot_or_policy_invalid")
+            if ("workspace_predecessor" in context_data and context_data["workspace_predecessor"] != note
+                    or "continue-note" in headers and str(note) != headers["continue-note"]):
+                reason = "baseline_changed" if existing["base"] != base else "workspace_predecessor_mismatch"
+                raise WorkerAdmissionError(reason)
+            previous = self.jobs / f"note-{note}" / "state.json"
+            try:
+                current = self.baseline.mr
+                try:
+                    old = json.loads(previous.read_text())
+                    if not isinstance(old, dict):
+                        old = {}
+                except (OSError, ValueError):
+                    old = {}
+                binding = existing.get("baseline")
+                if binding is None and old:
+                    if (old["status"] != "completed" or old.get("result", {}).get("metadata", {}).get("workspace_verified") is not True
+                            or old.get("evidence_source") not in (None, "worker")):
+                        raise ValueError("prior note does not identify a Worker tree")
+                    binding = old["request"]["baseline"]
+                prior = MergeRequestBaseline(**binding) if binding is not None else current
+                if (prior.project_id, prior.iid, prior.head_sha) != (current.project_id, current.iid, existing["base"]):
+                    raise ValueError("workspace baseline cannot be established")
+                if (prior.source_project_id, prior.source_branch) != (current.source_project_id, current.source_branch):
+                    raise WorkerAdmissionError("baseline_changed")
+                prior_profile = existing.get("source_profile", old.get("source_profile", self.source_profile))
+                pins = None if prior_profile == "default" else evidence.gitlinks_at(
+                    self.baseline.cache, self.baseline.repo, prior.head_sha, source_profile=prior_profile)
+                with evidence.capture_lock, tempfile.TemporaryFile(dir=self.jobs) as archive:
+                    source_digest = evidence.sha(self._capture(profile=prior_profile, gitlinks=pins,
+                                                             base=prior.head_sha, output=archive))
+            except WorkerAdmissionError:
+                raise
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                raise WorkerAdmissionError("prior_evidence_unverified") from None
+            digest = existing.get("source_sha256") or (old.get("evidence") or {}).get("source_sha256")
+            if not digest or source_digest != digest:
+                workspace_update["preexisting_source_changes"] = (
+                    "Treat the existing files as the starting state. Distinguish earlier changes from your own edits."
+                    if digest else "The last source snapshot is unavailable. Inspect existing changes before editing.")
+            previous_base = prior.head_sha if prior.head_sha != base else None
+        elif context_data.get("workspace_predecessor") or "continue-note" in headers or (self.src is not None and any(self.src.iterdir())):
+            raise WorkerAdmissionError("unknown_workspace_ancestry")
+        mode = headers.get("compute-mode", "temporary")
+        if mode not in MODES or self.temporary_only and mode != "temporary":
+            raise ValueError("unsupported compute lifecycle")
+        adapter = headers.get("agent-adapter", self.default_adapter)
+        if adapter not in self.adapters:
+            raise WorkerAdmissionError("backend_not_authorized")
+        session = context_data.get("discussion_session")
+        if not session or session.get("previous_adapter") != adapter or not session.get("session"):
+            session = None
+        spec = {"base": base, "goal": goal, "adapter": adapter, "initialize": existing is None,
+                "previous_notes": context_data.get("previous_notes", []), "continuation": session}
+        if context_data.get("discussion_history_incomplete"):
+            spec["discussion_history_incomplete"] = True
+        if context_data.get("workspace_reinitialized"):
+            workspace_update["details"] = (
+                "The previous local source was missing. This task starts from the current GitLab commit "
+                "with a new session. Earlier local changes were not restored. Check any existing build "
+                "products against the new source before relying on them.")
+        if workspace_update:
+            spec["workspace_update"] = workspace_update
+        if previous_base:
+            spec["advance"] = {"previous": previous_base, "note": self.lease}
+        mr = self.baseline.mr
+        if mr.base_sha:
+            spec["merge_request"] = {"source_project_id": mr.source_project_id, "source_branch": mr.source_branch,
+                                     "head_sha": base, "base_sha": mr.base_sha, "start_sha": mr.start_sha,
+                                     "target_branch": mr.target_branch}
+        return spec, mode, existing
+
+    def _capture(self, *, profile=None, gitlinks=None, base=None, advance=None, output=None):
+        profile = profile or self.source_profile
+        return stable_capture(self.src, expected=self.source_identity, source_profile=profile,
+                              gitlinks=(self.gitlinks if gitlinks is None else gitlinks) if profile != "default" else None,
+                              git_dir=self.baseline.repo, base_sha=base or self.baseline.mr.head_sha, advance=advance,
+                              output=output)
+
+    def capture_source(self):
+        if self.src is None:
+            return None
+        if not self.stopped:
+            raise ValueError("Worker still owns source")
+        if self.initializing and not any(self.src.iterdir()):
+            return None
+        # Source advancement is independent of the Agent response. The journal
+        # publishes the pointer only after this check and the evidence freeze.
+        captured = tempfile.TemporaryFile(dir=self.jobs)
+        try:
+            self._capture(advance=self.advance, output=captured)
+            if getattr(self, "pending_pointer", None):
+                self.pending_pointer[1]["source_sha256"] = evidence.sha(captured)
+            return captured
+        except BaseException:
+            captured.close()
+            raise
+
+    def publish_workspace(self):
+        pending = getattr(self, "pending_pointer", None)
+        if pending:
+            path, pointer = pending
+            _write_json(path, pointer)
+
+    def publish_seed(self, control, directory):
+        with tempfile.TemporaryDirectory(dir=directory) as temporary:
+            bundle = self.baseline.seed_bundle(Path(temporary))
+            with bundle.open("rb") as source:
+                if os.fstat(source.fileno()).st_size > available_storage(control):
+                    raise ValueError("insufficient disk space for the Worker seed")
+                with (control / "seed.bundle").open("xb") as output:
+                    shutil.copyfileobj(source, output, length=1024**2)
+                    output.flush()
+                    os.fchmod(output.fileno(), 0o640)
+                    os.fsync(output.fileno())
+            evidence.sync_directory(control)
+
+    def execute(self, context):
+        task = context.task
+        self.identity = WorkspaceIdentity(task.project_id, task.noteable_type, task.noteable_iid)
+        if self.identity.noteable_type != "MergeRequest":
+            return ExecutionResult(status=ExecutionStatus.FAILED, error="Worker currently supports MR workspaces")
+        self.key = f"{self.identity.project_id}-mr-{self.identity.iid}"
+        self.lease = f"note-{task.note_id}"
+        directory = self.jobs / self.lease
+        try:
+            if self.source_profile != "default":
+                self.gitlinks = evidence.baseline_gitlinks(self.baseline, source_profile=self.source_profile)
+            if json.loads(task.body).get("workspace_reinitialized") == "repo":
+                self.policy(context, None)
+                self.launcher.prepare_repo(self.key)
+            try:
+                control, source = self.launcher.paths(self.key)
+            except FileNotFoundError:
+                self.policy(context, None)  # reject stale ancestry or an invalid request before creating data
+                self.launcher.prepare_first(self.key)
+                control, source = self.launcher.paths(self.key)
+            self.src = source
+            try:
+                self.launcher.require_quiescent(self.key)
+            except Exception:
+                return ExecutionResult(status=ExecutionStatus.FAILED, error="prior Worker stop unconfirmed",
+                                       metadata={"cleanup_blocked": True, "cleanup_failures": ["worker-setup"]})
+            info = source.stat()
+            self.source_identity = (info.st_dev, info.st_ino)
+            spec, mode, existing = self.policy(context, control)
+            if self.model_limits:
+                spec["model_limits"] = self.model_limits
+            if self.repair_build:
+                self.environment("ensure-build")
+            self.initializing = spec["initialize"]
+            self.advance = self.lease if "advance" in spec else None
+        except Exception as exc:
+            self.src = None
+            reason = str(exc) if isinstance(exc, WorkerAdmissionError) else "slot_or_policy_invalid"
+            return ExecutionResult(status=ExecutionStatus.FAILED, error="Worker slot, baseline or continuation refused",
+                                   metadata={"admission_reason": reason})
+        marker = directory / "EXECUTION-REVIEW.json"
+        _write_json(marker, {"reason": "Worker and compute lease not finalized", "slot": self.key})
+        cleanup = []
+        server = thread = None
+        self.provider = None
+        start_attempted = False
+        seed_written = False
+        start_confirmed = False
+        body, session, compute, truncated_logs = "", None, [], []
+        reply_incomplete = False
+        status = ExecutionStatus.FAILED
+        error = "Worker execution failed"
+        unit_exit = None
+        stdout_path, stderr_path = control / "worker.stdout", control / "worker.stderr"
+        try:
+            if stdout_path.exists() or stderr_path.exists():
+                raise ValueError("pending Worker logs require review")
+            if existing is None or "advance" in spec:
+                self.publish_seed(control, directory)
+                seed_written = True
+            if "advance" in spec:
+                _write_json(directory / "WORKSPACE-REVIEW.json", {
+                    "reason": "baseline advancement not finalized", "slot": self.key,
+                    "previous": spec["advance"]["previous"], "next": spec["base"],
+                })
+            deadline = context.deadline_monotonic
+            self.compute_mode, self.compute_deadline = mode, deadline if deadline is not None else math.inf
+            _write_json(control / "request.json", {**spec, "deadline_monotonic": deadline})
+            (control / "request.json").chmod(0o640)
+            for path in (stdout_path, stderr_path):
+                evidence.durable_bytes(path, b"")
+            backend = backend_for(spec["adapter"])
+            if backend.uses_provider:
+                self.provider = self.provider_factory()
+            server = WorkerChannel(control / "job.sock", lambda message: self.channel_request(message, task),
+                                   self.launcher.uid)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .1})
+            thread.start()
+            # Control directory is setgid to the Worker group. The socket is
+            # visible inside only this slot and also checks SO_PEERCRED.
+            if self.cancelled.is_set() or context.expired():
+                raise ValueError("Worker canceled before launch")
+            pointer = {"base": spec["base"], "note": task.note_id, "adapter": spec["adapter"],
+                       "baseline": self.baseline.mr.request_fields(), "source_profile": self.source_profile}
+            current = self.src.lstat()
+            if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != self.source_identity:
+                raise ValueError("Worker repository was replaced before launch")
+            start_attempted = True
+            self.launcher.start(self.key)
+            start_confirmed = True
+            while not (self.cancelled.is_set() or context.expired()):
+                observed = self.launcher.status(self.key)
+                if observed["SubState"] in ("exited", "dead", "failed"):
+                    unit_exit = observed
+                    if (observed["ActiveState"] != "failed" and observed.get("Result") == "success"
+                            and observed.get("ExecMainStatus") == "0"
+                            and observed.get("ExecMainCode") == "1"):
+                        status = ExecutionStatus.SUCCEEDED
+                        error = ""
+                    elif (observed.get("Result") == "timeout" or
+                          observed.get("ExecMainCode") == "1" and
+                          observed.get("ExecMainStatus") == str(WORKER_TIMEOUT_EXIT)):
+                        status, error = ExecutionStatus.TIMED_OUT, "Worker deadline exceeded"
+                    break
+                self.cancelled.wait(.25)
+            if self.cancelled.is_set():
+                status, error = ExecutionStatus.CANCELED, "Worker canceled"
+            elif context.expired():
+                status, error = ExecutionStatus.TIMED_OUT, "Worker deadline exceeded"
+        except Exception:
+            if not start_attempted:
+                # Setup may have found an older active unit or pending logs.
+                cleanup.append("worker-setup")
+        finally:
+            self.cancelled.set()  # close admission before waiting for in-flight preparation
+
+            def attempt(name, operation):
+                try:
+                    return operation()
+                except Exception:
+                    cleanup.append(name)
+
+            if start_attempted:
+                stopped_status = attempt("worker-stop", lambda: self.launcher.stop(
+                    self.key, cancel_pending_start=not start_confirmed))
+                if unit_exit is None:
+                    unit_exit = stopped_status
+                self.stopped = "worker-stop" not in cleanup
+            if self.provider is not None and hasattr(self.provider, "close"):
+                attempt("provider-close", self.provider.close)
+            if thread is not None and thread.ident is not None:
+                attempt("channel-shutdown", server.shutdown)
+            if server is not None:
+                attempt("channel-close", server.server_close)
+            if thread is not None and thread.ident is not None:
+                thread.join(5)
+                if thread.is_alive():
+                    cleanup.append("channel-join")
+            if self.stopped and status is ExecutionStatus.SUCCEEDED and not cleanup:
+                previous = spec.get("continuation") or {}
+                expected = previous.get("session") if previous.get("previous_adapter") == spec["adapter"] else None
+                try:
+                    if expected and spec["adapter"] == "opencode":
+                        with stderr_path.open() as stream:
+                            for line in stream:
+                                if line.startswith("RA_WORKER "):
+                                    event = json.loads(line.removeprefix("RA_WORKER "))
+                                    if event["stage"] == "AGENT_STARTED":
+                                        if event.get("resumed") is False:
+                                            expected = None
+                                        break
+                    body, session = backend.response(stdout_path, expected)
+                except IncompleteReply as exc:
+                    body, reply_incomplete = exc.body, True
+                except (OSError, ValueError, AttributeError, KeyError, TypeError):
+                    body, session = "", None
+                if reply_incomplete or not body.strip():
+                    reply_incomplete = spec["adapter"] == "opencode"
+                    status, error = ExecutionStatus.FAILED, "CLI did not record a complete response"
+            if self.stopped:
+                for path, target in ((stdout_path, "agent.stdout.log"), (stderr_path, "agent.stderr.log")):
+                    def retain():
+                        with path.open("rb") as stream:
+                            data = stream.read(WORKER_LOG_LIMIT + 1)
+                        if len(data) > WORKER_LOG_LIMIT:
+                            truncated_logs.append(target)
+                        evidence.durable_bytes(directory / target, data[:WORKER_LOG_LIMIT])
+                        path.unlink()
+                        evidence.sync_directory(control)
+                    attempt("worker-log", retain)
+            if self.stopped and not cleanup:
+                self.pending_pointer = control / "workspace.json", pointer
+            if self.stopped:
+                def retire_handoff():
+                    if seed_written:
+                        (control / "seed.bundle").unlink()
+                    (control / "request.json").unlink()
+                    evidence.sync_directory(control)
+                attempt("handoff-cleanup", retire_handoff)
+            if self.lease_attempted:
+                def release():
+                    if status is not ExecutionStatus.SUCCEEDED or cleanup or not self.lease_acquired:
+                        state = self.environment("abort")
+                    else:
+                        state = self.environment("release")
+                    if self.lease_acquired:
+                        compute.extend(self.environment("report")["sessions"])
+                    if state["lease"] is not None or state["status"] == "cleanup_blocked":
+                        raise ValueError("compute lease release unconfirmed")
+                attempt("compute-release", release)
+            if body and not cleanup:
+                if self.lease_attempted and not self.lease_acquired:
+                    body += "\n\n本轮未能启动计算环境。请求的编译或测试尚未执行。"
+                if any(item["truncated"] for item in compute):
+                    body += "\n\n部分计算日志已截断，退出码以运行记录为准。"
+                if truncated_logs:
+                    body += "\n\n部分 Worker 日志已截断。"
+            if not cleanup:
+                marker.unlink()
+                evidence.sync_directory(directory)
+        unit_diagnostic = {"worker_unit_exit": {field: unit_exit[field] for field in
+                            ("ActiveState", "SubState", "Result", "ExecMainCode", "ExecMainStatus")
+                            if field in unit_exit}} if unit_exit else {}
+        if cleanup:
+            return ExecutionResult(status=ExecutionStatus.FAILED, error="Worker cleanup requires review",
+                                   metadata={"cleanup_blocked": True, "cleanup_failures": cleanup, **unit_diagnostic})
+        return ExecutionResult(body=body, status=status, error=error, executor_session_id=session,
+                               artifacts=ExecutionArtifacts(commit_sha=spec["base"]),
+                               metadata={"executor": "worker-cli",
+                                         "adapter": spec["adapter"], "workspace": self.key, "mode": mode,
+                                         "compute_unavailable": self.lease_attempted and not self.lease_acquired,
+                                         "truncated_worker_logs": truncated_logs,
+                                         **({"reply_incomplete": True} if reply_incomplete else {}),
+                                         "compute_results": compute, **({"compute_dependencies": self.dependency_manifest}
+                                                                     if self.dependency_manifest else {}), **unit_diagnostic})

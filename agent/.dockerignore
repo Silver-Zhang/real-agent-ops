@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+tests/
+deploy/
+README.md
+*.sqlite3

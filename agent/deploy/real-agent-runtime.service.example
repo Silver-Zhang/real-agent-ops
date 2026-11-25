@@ -1,0 +1,40 @@
+[Unit]
+Description=REAL local controlled compute Runtime
+After=network.target
+RequiresMountsFor=/data/real-agent-runtime/runtime-state /data/real-agent-runtime/environments
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=real-agent-runtime
+Group=real-agent-runtime
+SupplementaryGroups=real-agent-rpc real-agent-workspace
+UMask=0077
+WorkingDirectory=/data/real-agent-compute/releases/RELEASE_COMMIT
+Environment=PYTHONPATH=/data/real-agent-compute/releases/RELEASE_COMMIT
+# Ubuntu 24.04 host Python: no bytecode writes, user site or unsafe cwd imports.
+ExecStart=/usr/bin/python3 -B -s -P -m real_agent.runtime_socket --persistent-environments --control-shared-workspace --max-lease-seconds=0 --state /data/real-agent-runtime/runtime-state
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Empty private /home,/root,/run/user; selectively re-expose this socket only.
+ProtectHome=tmpfs
+BindReadOnlyPaths=/run/user/994/docker.sock
+RuntimeDirectory=real-agent-runtime
+RuntimeDirectoryMode=0750
+KillMode=control-group
+PrivateTmp=yes
+ReadWritePaths=/data/real-agent-runtime/runtime-state /data/real-agent-runtime/environments /run/real-agent-runtime
+ReadOnlyPaths=/data/real-agent-compute/releases/RELEASE_COMMIT
+RestrictAddressFamilies=AF_UNIX
+LimitCORE=0
+# This budget covers the control process, not Rootless Docker containers.
+MemoryMax=1G
+CPUQuota=50%
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

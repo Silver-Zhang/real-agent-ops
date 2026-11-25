@@ -1,0 +1,43 @@
+# Manual review template only. This starts the Python broker, NOT dockerd.
+# Provision socket parent and state directory first; do not overwrite real-agent.
+[Unit]
+Description=REAL local controlled compute Runtime (S4.5)
+After=network.target
+RequiresMountsFor=/data/real-agent-runtime/compute
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=real-agent-runtime
+Group=real-agent-compute
+UMask=0077
+WorkingDirectory=/data/real-agent-compute/releases/s4.5-r2
+Environment=PYTHONPATH=/data/real-agent-compute/releases/s4.5-r2
+# Ubuntu 24.04 host Python: no bytecode writes, user site or unsafe cwd imports.
+ExecStart=/usr/bin/python3 -B -s -P -m real_agent.runtime_socket
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Empty private /home,/root,/run/user; selectively re-expose this socket only.
+ProtectHome=tmpfs
+BindReadOnlyPaths=/run/user/994/docker.sock
+RuntimeDirectory=real-agent-compute
+RuntimeDirectoryMode=0750
+KillMode=control-group
+PrivateTmp=yes
+ReadWritePaths=/data/real-agent-runtime/compute /run/real-agent-compute
+ReadOnlyPaths=/data/real-agent-compute/releases/s4.5-r2
+StandardOutput=append:/data/real-agent-runtime/compute/service.log
+StandardError=append:/data/real-agent-runtime/compute/service.log
+RestrictAddressFamilies=AF_UNIX
+LimitCORE=0
+# This budget covers the control process, not Rootless Docker containers.
+MemoryMax=1G
+CPUQuota=50%
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

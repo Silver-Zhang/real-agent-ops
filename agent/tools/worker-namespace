@@ -1,0 +1,23 @@
+#!/bin/sh
+# Invoked by systemd inside the immutable Worker RootDirectory. Only this
+# fixed bootstrap has capabilities. The Runner starts after they are dropped.
+set -efu
+
+loopback=0
+while IFS=: read -r interface counters; do
+    case "$interface" in *'|'*) continue;; esac
+    set -- $interface
+    if [ "$#" -ne 1 ] || [ "$1" != lo ]; then
+        echo "Worker requires a loopback-only network namespace" >&2
+        exit 1
+    fi
+    loopback=1
+done < /proc/net/dev
+[ "$loopback" -eq 1 ]
+
+exec /usr/bin/unshare --mount --pid --fork --kill-child --propagation private /bin/sh -ec '
+    /usr/bin/mount -n -t proc -o ro,nosuid,nodev,noexec,subset=pid proc /proc
+    exec /usr/bin/setpriv --reuid=real-agent-worker --regid=real-agent-worker \
+        --clear-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+        /usr/bin/python3 -B -s -P -m real_agent.worker_runner
+'

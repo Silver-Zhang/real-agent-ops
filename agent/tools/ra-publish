@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/python3 -B -s -P -m real_agent.sandbox_client publish "$@"

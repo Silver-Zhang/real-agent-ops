@@ -1,0 +1,215 @@
+"""Runs inside the Worker unit. The root image contains no service credentials."""
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import time
+
+from .agent_backend import backend_for
+
+
+WORKER_TIMEOUT_EXIT = 124
+
+
+class WorkerTerminated(Exception):
+    """SIGTERM delivered to the Runner."""
+
+
+def terminate_worker(_signum, _frame):
+    raise WorkerTerminated
+
+
+def run_as_init(run):
+    if os.getpid() != 1:
+        return run()
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    child = os.fork()
+    if child == 0:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+        return run()
+
+    def forward(signum, _frame):
+        try:
+            os.kill(child, signum)
+        except ProcessLookupError:
+            pass
+
+    signal.signal(signal.SIGTERM, forward)
+    signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+    # PID 1 inherits orphans. The Runner itself waits for its direct subprocesses.
+    while True:
+        pid, status = os.waitpid(-1, 0)
+        if pid == child:
+            code = os.waitstatus_to_exitcode(status)
+            return code if code >= 0 else 128 - code
+
+
+def report(stage, **fields):
+    event = {"stage": stage, "time": datetime.datetime.now(datetime.timezone.utc).isoformat(), **fields}
+    line = ("RA_WORKER " + json.dumps(event, separators=(",", ":")) + "\n").encode()
+    try:
+        if os.write(2, line) == len(line):
+            return
+    except OSError:
+        pass
+    # Preserve terminal evidence if stdout is still available. A log
+    # failure must not change the child outcome or the Worker exit code.
+    if stage in ("AGENT_EXITED", "WORKER_EXITED"):
+        try:
+            os.write(1, b"\n" + line)
+        except OSError:
+            pass
+
+
+def remaining(deadline):
+    if deadline is None:
+        return None
+    seconds = deadline - time.monotonic() - 1  # leave time to report before Control's deadline
+    if seconds <= 0:
+        raise subprocess.TimeoutExpired("worker", 0)
+    return seconds
+
+
+def run_agent(spec, deadline):
+    name = spec["adapter"]
+    backend = backend_for(name, spec.get("model_limits"))
+    continuation = spec.get("continuation") or {}
+    session = continuation.get("session") if continuation.get("previous_adapter") == name else None
+    history = spec.get("previous_notes") or []
+    context = {key: spec[key] for key in ("merge_request", "workspace_update", "discussion_history_incomplete")
+               if key in spec}
+    remaining(deadline)
+    with backend.launch(session, report) as (argv, env):
+        if name == "opencode" and session and not backend.session_exists(argv[0], session, env, remaining(deadline)):
+            argv = argv[:-2]  # The adapter appends --session and its ID.
+            session = None
+            context["session_restarted"] = "The native session is missing. Use the available discussion history."
+        prompt = json.dumps({**context, "previous_notes": history, "current_goal": spec["goal"]},
+                            ensure_ascii=False) if history or context else spec["goal"]
+        report("AGENT_STARTED", backend=name, resumed=session is not None)
+        with subprocess.Popen(argv, stdin=subprocess.PIPE, env=env) as child:
+            timed_out = False
+            try:
+                child.communicate(input=prompt.encode(), timeout=remaining(deadline))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+                report("AGENT_EXITED", backend=name, returncode=child.returncode, timed_out=timed_out)
+            return child.returncode, timed_out
+
+
+def sync_baseline(control, spec, deadline):
+    """Import a confirmed seed while preserving earlier commits and local files."""
+    def git(*args, check=True):
+        return subprocess.run(["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null",
+                               "-c", "core.fsmonitor=false", "-c", "pack.threads=1",
+                               "-c", "submodule.recurse=false", *args],
+                              check=check, stdout=subprocess.PIPE, text=True, timeout=remaining(deadline))
+
+    base = spec["base"]
+    git("fetch", "-q", "--no-tags", str(control / "seed.bundle"), "HEAD")
+    if git("rev-parse", "FETCH_HEAD").stdout.strip() != base:
+        raise ValueError("Worker baseline does not match seed")
+    if spec["initialize"]:
+        git("checkout", "-q", "-b", "agent-work", base)
+        return
+    previous, note = spec["advance"]["previous"], spec["advance"]["note"]
+    if not re.fullmatch(r"note-[1-9][0-9]*", note) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", previous):
+        raise ValueError("invalid baseline update")
+    git("merge-base", "--is-ancestor", previous, "HEAD")
+    head = git("rev-parse", "HEAD").stdout.strip()
+    rescue = "refs/real-agent/advance/" + note
+    git("update-ref", rescue + "/head", head, "0" * len(head))
+    if head != previous:
+        # Preserve local commits by reference. Reapply their cumulative content
+        # together with staged and unstaged changes against the new baseline.
+        git("reset", "--soft", previous)
+    dirty = git("status", "--porcelain=v1", "--ignored", "--untracked-files=all").stdout
+    saved = None
+    if dirty:
+        prior = git("rev-parse", "--verify", "refs/stash", check=False).stdout.strip()
+        git("stash", "push", "--all", "--message", "REAL Agent " + note)
+        saved = git("rev-parse", "--verify", "refs/stash").stdout.strip()
+        if prior == saved:
+            raise ValueError("could not save existing Workspace changes")
+        git("update-ref", rescue + "/changes", saved)
+    git("checkout", "-q", "--no-overwrite-ignore", "-B", "agent-work", base)
+    outcome = git("stash", "apply", "--index", saved, check=False).returncode if saved else 0
+    staging_preserved = True
+    if (outcome and not git("ls-files", "--unmerged").stdout
+            and not git("status", "--porcelain=v1", "--ignored", "--untracked-files=all").stdout):
+        outcome = git("stash", "apply", saved, check=False).returncode
+        staging_preserved = False
+    if outcome and not git("ls-files", "--unmerged").stdout:
+        raise ValueError("saved changes could not be reapplied")
+    git("update-ref", rescue + "/prepared", base, "0" * len(base))
+    spec.setdefault("workspace_update", {}).update(
+        previous_baseline=previous, baseline=base, recovery_ref=rescue,
+        apply_conflict=bool(outcome), staging_preserved=staging_preserved)
+    if outcome:
+        spec["workspace_update"]["details"] = (
+            "The saved changes did not apply cleanly. Inspect git status and the saved changes ref. "
+            "Follow the user's edit scope. Explain any unresolved changes in the final answer.")
+
+
+def require_resolved_index(deadline):
+    result = subprocess.run(["git", "--no-replace-objects", "-c", "core.fsmonitor=false", "ls-files", "--unmerged"],
+                            check=True, stdout=subprocess.PIPE, timeout=remaining(deadline))
+    if result.stdout:
+        raise ValueError("Workspace index still contains conflicts")
+
+
+def main():
+    os.umask(0o027)
+    stage = "request"
+    timed_out, exit_code, category = False, 1, None
+    try:
+        control = Path(os.environ.get("RA_CONTROL", "/control"))
+        spec = json.loads((control / "request.json").read_text())
+        deadline = spec.get("deadline_monotonic", time.monotonic() + 300)
+        os.environ["RA_JOB_DEADLINE"] = str(deadline) if deadline is not None else "unlimited"
+        report("REQUEST_LOADED")
+        stage = "git"
+        initialize = spec["initialize"]
+        git_dir = Path(".git")
+        if initialize:
+            if any(Path.cwd().iterdir()):
+                raise ValueError("new Worker workspace is not empty")
+            subprocess.run(["git", "init", "-q"], check=True)
+        elif git_dir.is_symlink() or not git_dir.is_dir():
+            raise ValueError("existing Worker repository is missing")
+        report("GIT_INITIALIZED", reused=not initialize)
+        stage = "baseline"
+        if initialize or "advance" in spec:
+            sync_baseline(control, spec, deadline)
+        else:
+            subprocess.run(["git", "--no-replace-objects", "--git-dir=.git", "merge-base",
+                            "--is-ancestor", spec["base"], "HEAD"], check=True)
+        report("BASELINE_VERIFIED", source="seed" if initialize or "advance" in spec else "verified_ancestor")
+        stage = "cli"
+        returncode, timed_out = run_agent(spec, deadline)
+        exit_code = int(returncode != 0)
+        if "advance" in spec and not timed_out and not exit_code:
+            require_resolved_index(deadline)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    except WorkerTerminated:
+        exit_code, category = 128 + signal.SIGTERM, "canceled"
+    except Exception as exc:
+        exit_code, category = 1, type(exc).__name__
+    if timed_out:
+        exit_code = WORKER_TIMEOUT_EXIT
+    report("WORKER_EXITED", exit_code=exit_code, timed_out=timed_out,
+           failed_stage=stage if exit_code else None, error_category=category)
+    return exit_code
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate_worker)
+    raise SystemExit(run_as_init(main))

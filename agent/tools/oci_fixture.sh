@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Create a synthetic OCI image in an isolated local store using installed tools.
+# No registry, production image, software installation or service changes.
+set -euo pipefail
+scratch=$(mktemp -d /tmp/real-agent-worker-oci-XXXXXX)
+mkdir -p "$scratch/root/etc" "$scratch/root/usr"
+for pair in bin:usr/bin sbin:usr/sbin lib:usr/lib lib64:usr/lib64; do
+    ln -s "${pair#*:}" "$scratch/root/${pair%%:*}"
+done
+printf 'root:x:0:0:root:/tmp:/bin/bash\n' > "$scratch/root/etc/passwd"
+printf 'root:x:0:\n' > "$scratch/root/etc/group"
+tar -C "$scratch/root" -cf "$scratch/root.tar" .
+podman --root "$scratch/store" --runroot "$scratch/run" import "$scratch/root.tar" ra-worker-synthetic:local >&2
+printf '%s\n' "$scratch"

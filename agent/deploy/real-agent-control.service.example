@@ -1,0 +1,33 @@
+[Unit]
+Description=REAL Agent GitLab Control
+Requires=real-agent-runtime.service real-agent-worker-launch.socket
+After=network-online.target real-agent-runtime.service real-agent-worker-launch.socket
+RequiresMountsFor=/data/real-agent-control/state
+
+[Service]
+Type=simple
+User=real-agent-control
+Group=real-agent-control
+SupplementaryGroups=real-agent-rpc
+WorkingDirectory=/data/real-agent-compute/releases/RELEASE_COMMIT
+Environment=PYTHONPATH=/data/real-agent-compute/releases/RELEASE_COMMIT
+EnvironmentFile=/etc/real-agent-platform/control.env
+ExecStart=/usr/bin/python3 -B -s -P -m real_agent
+UMask=0077
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+KillMode=control-group
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+PrivateTmp=yes
+ReadWritePaths=/data/real-agent-control/state
+ReadWritePaths=-/data/real-agent-compute/dependencies
+Environment=RA_SERVICE_LOG=/data/real-agent-control/state/logs/service.log
+MemoryMax=1G
+CPUQuota=25%
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

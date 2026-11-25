@@ -1,0 +1,6 @@
+[credential]
+    helper =
+    helper = /data/real-agent-compute/releases/RELEASE_COMMIT/tools/git-credential-agent
+    useHttpPath = true
+[http]
+    followRedirects = false

@@ -1,0 +1,15 @@
+[Unit]
+Description=Reconcile ended REAL Agent merge requests
+Requisite=real-agent-control.service
+After=real-agent-control.service
+
+[Service]
+Type=oneshot
+User=real-agent-control
+Group=real-agent-control
+Environment=PYTHONPATH=/data/real-agent-compute/releases/RELEASE_COMMIT
+ExecStart=/usr/bin/python3 -B -s -P -m real_agent.retention --apply
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX

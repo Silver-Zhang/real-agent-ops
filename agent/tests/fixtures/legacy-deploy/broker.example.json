@@ -1,0 +1,17 @@
+{
+  "root": "/data/real-agent-exec/broker",
+  "binary": "/data/real-agent-compute/releases/s4.5-r2/tools/opencode",
+  "projects": {
+    "12345": {
+      "path": "agent-pilot/synthetic",
+      "remote": "https://gitlab.reallab.org.cn/agent-pilot/synthetic.git"
+    }
+  },
+  "provider": {
+    "endpoint": "https://APPROVED-MODEL-GATEWAY.example/v1",
+    "model": "OPERATOR_APPROVED_MODEL_ID",
+    "api_key": "",
+    "max_calls": 32,
+    "timeout": 30
+  }
+}

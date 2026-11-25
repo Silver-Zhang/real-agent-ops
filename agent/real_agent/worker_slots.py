@@ -1,0 +1,156 @@
+"""Prepare a new MR below enrolled project roots as the three data owners."""
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+from .deployment import CONTROL_STATE, RUNTIME_ENVIRONMENTS, WORKER_WORKSPACES, mr_path
+from .retention_files import slot_files
+
+# A Control channel inherits the Worker's group so systemd-created task sockets
+# and handoff files can be read through its read-only bind in the Worker.
+OWNERS = {"worker": (993, 979, Path(WORKER_WORKSPACES)),
+          "runtime": (994, 981, Path(RUNTIME_ENVIRONMENTS)),
+          "control": (997, 979, Path(CONTROL_STATE) / "channels")}
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def acl(fd, spec):
+    subprocess.run(["/usr/bin/setfacl", "-m", spec, "--", f"/proc/self/fd/{fd}"],
+                   pass_fds=(fd,), stdin=subprocess.DEVNULL, check=True, timeout=3)
+
+
+def directory(parent, name, uid, *, create=False):
+    if create:
+        os.mkdir(name, mode=0o700, dir_fd=parent)
+    fd = os.open(name, DIRECTORY, dir_fd=parent)
+    info = os.fstat(fd)
+    if info.st_uid != uid or info.st_mode & 0o022:
+        os.close(fd)
+        raise ValueError("unexpected directory owner or write grant")
+    return fd
+
+
+def create_leaf(parent, name, uid, readers):
+    fd = directory(parent, name, uid, create=True)
+    try:
+        if readers:
+            rights = [f"{prefix}u:{reader}:rx" for reader in readers for prefix in ("", "d:")]
+            acl(fd, ",".join([*rights, "g::---", "o::---", "d:g::---", "d:o::---"]))
+    except (OSError, subprocess.SubprocessError):
+        os.rmdir(name, dir_fd=parent)
+        raise
+    finally:
+        os.close(fd)
+
+
+def owned_slot(role, operation, key):
+    uid, gid, base = OWNERS[role]
+    if (os.getuid(), os.getgid()) != (uid, gid) or os.getgroups():
+        raise ValueError("unexpected provisioning credentials")
+    caps = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines()
+                if line.startswith(("CapPrm:", "CapEff:", "CapAmb:")))
+    if any(int(caps[field], 16) for field in ("CapPrm", "CapEff", "CapAmb")):
+        raise ValueError("provisioning child retained capabilities")
+    relative = mr_path(key)
+    if role == "worker" and operation in ("measure", "retire"):
+        return slot_files(base / relative, apply=operation == "retire")
+    # Resolve every writable component under the actual owner. Root never
+    # opens a path supplied by the Worker. No operation follows a symlink.
+    parent = os.open("/", DIRECTORY)
+    try:
+        for name in (*base.parts[1:], relative.parts[0]):
+            child = directory(parent, name, 0 if name == "data" else uid)
+            os.close(parent)
+            parent = child
+            if name != "data":
+                mode = stat.S_IMODE(os.fstat(parent).st_mode)
+                expected = 0o710 if role == "worker" else 0o700
+                if mode != expected or "system.posix_acl_default" in os.listxattr(parent):
+                    raise ValueError("unenrolled project ancestry")
+            if name == relative.parts[0] and role == "worker":
+                entries = subprocess.check_output(["/usr/bin/getfacl", "-cpn", "--", f"/proc/self/fd/{parent}"],
+                                                  pass_fds=(parent,), text=True, timeout=3)
+                if set(entries.split()) != {"user::rwx", "user:994:--x", "user:997:--x", "group::---",
+                                            "mask::--x", "other::---"}:
+                    raise ValueError("invalid Worker project traversal ACL")
+        slot = relative.parts[1]
+        if operation == "check-absent":
+            try:
+                os.stat(slot, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            raise ValueError("existing or incomplete slot requires review")
+        if role == "worker" and operation in ("ensure-home", "ensure-repo"):
+            name = operation.removeprefix("ensure-")
+            try:
+                fd = directory(parent, slot, uid)
+            except FileNotFoundError:
+                if name == "home":
+                    raise
+                operation = "create"
+            else:
+                try:
+                    create_leaf(fd, name, uid, (994, 997) if name == "repo" else ())
+                finally:
+                    os.close(fd)
+                return
+        if operation != "create":
+            raise ValueError("unknown slot operation")
+        fd = directory(parent, slot, uid, create=True)
+        try:
+            if os.fstat(fd).st_gid != gid:
+                raise ValueError("unexpected new slot group")
+            if role == "control":
+                os.fchmod(fd, 0o2750)
+                return
+            leaves = ("repo", "home") if role == "worker" else ("build", "logs")
+            for name in leaves:
+                readers = (994, 997) if name == "repo" else (993,) if name == "build" else ()
+                create_leaf(fd, name, uid, readers)
+            if role == "worker":
+                acl(fd, "u:997:--x,u:994:--x,g::---,o::---,m::--x")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
+
+
+def check_absent(key):
+    run_slot_operation(key, "check-absent")
+
+
+def run_slot_operation(key, operation, roles=OWNERS):
+    mr_path(key)
+    for role in roles:
+        uid, gid, _ = OWNERS[role]
+        subprocess.run(["/usr/bin/python3", "-B", "-s", "-P", "-m", __name__, role, operation, key],
+                       user=uid, group=gid, extra_groups=[], cwd="/", umask=0o077,
+                       env={"PATH": "/usr/bin:/bin", "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       check=True, timeout=3)
+
+
+def create_slot(key):
+    # Both the command and the credential transitions are fixed. Check all
+    # three roots before creating anything. An interrupted create is retained
+    # and a later request refuses the partial slot.
+    check_absent(key)
+    run_slot_operation(key, "create")
+
+
+def worker_slot_bytes(key, operation):
+    uid, gid, _ = OWNERS["worker"]
+    result = subprocess.run(["/usr/bin/python3", "-B", "-s", "-P", "-m", __name__, "worker", operation, key],
+                            user=uid, group=gid, extra_groups=[], cwd="/", umask=0o077,
+                            env={"PATH": "/usr/bin:/bin", "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+                            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=26)
+    return json.loads(result.stdout)
+
+
+if __name__ == "__main__":
+    value = owned_slot(*sys.argv[1:])
+    if value is not None:
+        print(json.dumps({"bytes": value}))

@@ -1,0 +1,67 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+stages: [validate, test, release]
+
+.linux:
+  image: ubuntu:24.04
+  tags: [real-agent-linux]
+  before_script:
+    - apt-get update -qq
+    - DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git python3
+
+validate:
+  extends: .linux
+  stage: validate
+  script:
+    - |
+      set -eu
+      for file in agent/tools/*.sh agent/tools/ra-* agent/tools/worker-namespace agent/tests/rehearse_deployment_vm.sh agent/tests/fixtures/deployment-vm/guest.sh; do
+        bash -n "$file"
+      done
+      python3 -c 'import ast,pathlib; [ast.parse(p.read_bytes(), filename=str(p)) for p in (*pathlib.Path("agent").rglob("*.py"), pathlib.Path("agent/tools/git-credential-agent"))]'
+      python3 -m json.tool agent/deploy/worker.example.json >/dev/null
+    - cd agent && python3 -B -m unittest -v tests.test_server29_deploy tests.test_service_layout
+
+test:
+  stage: test
+  tags: [real-agent-release]
+  script:
+    - |
+      set -eu
+      test "$(id -u)" -ne 0
+      test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+      : "${RA_TEST_OPENCODE_BIN:?configure the pinned OpenCode v1.19.5 path on the disposable Runner}"
+      printf '%s  %s\n' 7df4e4136301f16589b0f30bf91a61380fca5f8ef22dd36570f5ebe1d4ec802c "$RA_TEST_OPENCODE_BIN" | sha256sum -c -
+      export RA_TEST_OCI_ROOT
+      RA_TEST_OCI_ROOT=$(bash agent/tools/oci_fixture.sh)
+      cleanup() {
+        podman --root "$RA_TEST_OCI_ROOT/store" --runroot "$RA_TEST_OCI_ROOT/run" system reset --force >/dev/null
+        rm -rf -- "$RA_TEST_OCI_ROOT"
+      }
+      trap cleanup EXIT
+      cd agent
+      python3 -B -m unittest discover -s tests -t . -v
+
+release-smoke:
+  stage: test
+  tags: [real-agent-release]
+  script:
+    - systemd-analyze verify --man=no --recursive-errors=no agent/deploy/sites/server29/systemd/real-agent-gitlab-https.*
+    - bash agent/tests/rehearse_deployment_vm.sh
+
+release-archive:
+  extends: .linux
+  stage: release
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    - git archive --format=tar --output=agent.tar "$CI_COMMIT_SHA" agent/real_agent agent/tools agent/deploy
+    - printf '%s\n' "$CI_COMMIT_SHA" > RELEASE_COMMIT
+    - sha256sum agent.tar > SHA256SUMS
+    - test "$(git get-tar-commit-id < agent.tar)" = "$CI_COMMIT_SHA"
+  artifacts:
+    name: "real-agent-$CI_COMMIT_SHA"
+    paths: [agent.tar, SHA256SUMS, RELEASE_COMMIT]

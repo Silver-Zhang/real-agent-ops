@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily REAL Agent merge request reconciliation
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target

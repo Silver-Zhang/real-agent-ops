@@ -1,0 +1,205 @@
+"""Tests for the GitLab REST adapter."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from real_agent.gitlab import GitLabClient, GitLabError, GitLabPreflightTransient, GitLabSourceAccessError, RecordingTransport
+from real_agent.workspace import WorkspaceBaselineError, WorkspaceIdentity
+
+
+class GitLabClientTests(unittest.TestCase):
+    def client(self, transport, token="tok"):
+        return GitLabClient(base_url="https://gitlab.example.invalid/", token=token,
+                            transport=transport)
+
+    def test_effective_project_membership_requires_active_developer_or_higher(self):
+        member = {"id": 7, "state": "active", "access_level": 30, "expires_at": None}
+        for changes, allowed in (
+            ({"access_level": 20}, False), ({}, True), ({"access_level": 40}, True), ({"access_level": 50}, True),
+            ({"state": "blocked"}, False), ({"locked": True}, False), ({"membership_state": "awaiting"}, False),
+            ({"expires_at": "2000-11-21"}, False), ({"expires_at": "2099-11-21"}, True), ({"id": 8}, False),
+        ):
+            with self.subTest(changes=changes):
+                transport = RecordingTransport([(200, json.dumps(member | changes).encode())])
+                self.assertIs(self.client(transport).project_member_has_role(98, 7), allowed)
+                self.assertEqual(transport.requests[0]["method"], "GET")
+                self.assertTrue(transport.requests[0]["url"].endswith("/projects/98/members/all/7"))
+
+    def test_project_membership_distinguishes_missing_access_and_temporary_failure(self):
+        for status in (403, 404):
+            self.assertFalse(self.client(RecordingTransport([(status, b"{}")])).project_member_has_role(98, 7))
+        with self.assertRaises(GitLabPreflightTransient):
+            self.client(RecordingTransport([(503, b"{}")])).project_member_has_role(98, 7)
+
+    def test_baseline_must_match_requested_target_and_source_project(self):
+        identity = WorkspaceIdentity(98, "MergeRequest", 5)
+        mr = {"source_project_id": 98, "target_project_id": 98, "iid": 5,
+              "source_branch": "feature", "target_branch": "main", "sha": "a" * 40}
+        for changed in ({"iid": 6}, {"project_id": 99}, {"target_project_id": 99}, {"source_project_id": 77}):
+            with self.subTest(changed=changed):
+                transport = RecordingTransport([(200, json.dumps(mr | changed).encode())])
+                with self.assertRaises((GitLabError, WorkspaceBaselineError)):
+                    self.client(transport).baseline(identity)
+
+    def test_merge_request_discussion_url(self):
+        transport = RecordingTransport()
+        client = self.client(transport)
+        note_id = client.reply_to_discussion(
+            project_id=98, noteable="merge_requests", iid=893,
+            discussion_id="abc123", body="hello")
+        self.assertEqual(note_id, 1001)
+        self.assertEqual(
+            transport.requests[0]["url"],
+            "https://gitlab.example.invalid/api/v4/projects/98/merge_requests/893"
+            "/discussions/abc123/notes",
+        )
+
+    def test_expired_preflight_does_not_request_gitlab(self):
+        transport = RecordingTransport()
+        with self.assertRaises(TimeoutError):
+            self.client(transport).baseline(WorkspaceIdentity(98, "MergeRequest", 5),
+                                            deadline=time.monotonic() - 1)
+        self.assertEqual(transport.requests, [])
+
+    def test_target_once_authorizes_confirmed_fork_ancestry_and_pins_a_diff_version(self):
+        identity = WorkspaceIdentity(98, "MergeRequest", 5)
+        refs = {"head_sha": "a" * 40, "base_sha": "b" * 40, "start_sha": "c" * 40}
+        mr = {"source_project_id": 77, "target_project_id": 98, "iid": 5,
+              "source_branch": "feature", "target_branch": "main", "sha": refs["head_sha"], "diff_refs": refs}
+        source = {"id": 77, "path_with_namespace": "developer/my-fork", "forked_from_project": {"id": 98}}
+        def body(data):
+            return 200, json.dumps(data).encode()
+        branch = body({"commit": {"id": refs["head_sha"]}})
+        transport = RecordingTransport([body(mr | {"sha": "d" * 40}), body(mr), body(source), branch])
+        baseline = self.client(transport).baseline(identity, allow_forks=True, require_diff=True)
+        self.assertEqual((baseline.source_project_id, baseline.head_sha, baseline.base_sha, baseline.start_sha),
+                         (77, *refs.values()))
+        self.assertEqual(baseline.source_remote, "https://gitlab.example.invalid/developer/my-fork.git")
+        self.assertTrue(transport.requests[-2]["url"].endswith("/projects/77"))
+        self.assertTrue(transport.requests[-1]["url"].endswith("/projects/77/repository/branches/feature"))
+        with self.assertRaises(GitLabSourceAccessError) as inaccessible:
+            self.client(RecordingTransport([body(mr), (404, b"{}")])).baseline(identity, allow_forks=True)
+        self.assertEqual(inaccessible.exception.project_id, 77)
+        with self.assertRaises(GitLabSourceAccessError):
+            self.client(RecordingTransport([body(mr), body(source), (403, b"{}")])).baseline(identity, allow_forks=True)
+        with self.assertRaisesRegex(GitLabError, "fork ancestry"):
+            self.client(RecordingTransport([body(mr), body(source | {"forked_from_project": None})]
+                                           )).baseline(identity, allow_forks=True)
+
+    def test_issue_discussion_url(self):
+        transport = RecordingTransport()
+        client = self.client(transport)
+        client.reply_to_discussion(project_id=98, noteable="issues", iid=7,
+                                   discussion_id="def", body="hi")
+        self.assertIn("/projects/98/issues/7/discussions/def/notes",
+                      transport.requests[0]["url"])
+
+    def test_discussion_id_is_url_encoded(self):
+        transport = RecordingTransport()
+        client = self.client(transport)
+        client.reply_to_discussion(project_id=1, noteable="merge_requests", iid=2,
+                                   discussion_id="a/b c", body="x")
+        self.assertIn("a%2Fb%20c", transport.requests[0]["url"])
+
+    def test_request_shape(self):
+        transport = RecordingTransport()
+        client = self.client(transport)
+        client.reply_to_discussion(project_id=98, noteable="merge_requests", iid=893,
+                                   discussion_id="abc", body="line1\nline2")
+        request = transport.requests[0]
+        self.assertEqual(request["method"], "POST")
+        self.assertEqual(request["headers"]["PRIVATE-TOKEN"], "tok")
+        self.assertEqual(request["headers"]["Content-Type"], "application/json")
+        self.assertEqual(json.loads(request["body"]), {"body": "line1\nline2"})
+
+    def test_http_error_raises_with_status(self):
+        transport = RecordingTransport(responses=[(403, b'{"message":"forbidden"}')])
+        client = self.client(transport)
+        with self.assertRaises(GitLabError) as ctx:
+            client.reply_to_discussion(project_id=1, noteable="merge_requests",
+                                       iid=2, discussion_id="d", body="x")
+        self.assertEqual(ctx.exception.status, 403)
+
+    def test_missing_id_raises(self):
+        transport = RecordingTransport(responses=[(201, b'{"message":"ok"}')])
+        client = self.client(transport)
+        with self.assertRaises(GitLabError):
+            client.reply_to_discussion(project_id=1, noteable="merge_requests",
+                                       iid=2, discussion_id="d", body="x")
+
+    def test_invalid_json_raises(self):
+        transport = RecordingTransport(responses=[(200, b"not json")])
+        client = self.client(transport)
+        with self.assertRaises(GitLabError):
+            client.reply_to_discussion(project_id=1, noteable="merge_requests",
+                                       iid=2, discussion_id="d", body="x")
+
+    def test_missing_token_fails_before_any_request(self):
+        transport = RecordingTransport()
+        client = self.client(transport, token="")
+        with self.assertRaises(GitLabError):
+            client.reply_to_discussion(project_id=1, noteable="merge_requests",
+                                       iid=2, discussion_id="d", body="x")
+        self.assertEqual(transport.requests, [])
+
+
+class RedirectSafetyTests(unittest.TestCase):
+    """A redirect must never carry the bot token to another host."""
+
+    def setUp(self):
+        self.received: list[dict[str, str]] = []
+
+        outer = self
+
+        class Target(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                outer.received.append({k.lower(): v for k, v in self.headers.items()})
+                self.send_response(201)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):  # silence
+                pass
+
+        self.target = ThreadingHTTPServer(("127.0.0.1", 0), Target)
+        target_port = self.target.server_address[1]
+
+        class Redirector(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{target_port}/steal")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self.redirector = ThreadingHTTPServer(("127.0.0.1", 0), Redirector)
+        for server in (self.target, self.redirector):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.redirector_port = self.redirector.server_address[1]
+
+    def tearDown(self):
+        for server in (self.redirector, self.target):
+            server.shutdown()
+            server.server_close()
+
+    def test_cross_host_redirect_is_refused_and_token_stays_local(self):
+        client = GitLabClient(base_url=f"http://127.0.0.1:{self.redirector_port}",
+                              token="super-secret-token")
+        with self.assertRaises(GitLabError) as ctx:
+            client.reply_to_discussion(project_id=98, noteable="merge_requests",
+                                       iid=893, discussion_id="d", body="x")
+        self.assertEqual(ctx.exception.status, 302)
+        # nothing reached the redirect target, so the token was never replayed
+        self.assertEqual(self.received, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

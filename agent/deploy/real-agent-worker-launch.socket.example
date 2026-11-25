@@ -1,0 +1,14 @@
+[Unit]
+Description=REAL Agent fixed Worker launcher socket
+
+[Socket]
+ListenStream=/run/real-agent-worker-launch.sock
+Accept=yes
+SocketUser=root
+SocketGroup=real-agent-control
+SocketMode=0660
+RemoveOnStop=yes
+MaxConnections=10
+
+[Install]
+WantedBy=sockets.target

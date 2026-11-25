@@ -1,0 +1,10 @@
+[Unit]
+Description=REAL Agent Worker GitLab TLS transport
+
+[Socket]
+ListenStream=/run/real-agent-gitlab-https/socket
+SocketUser=root
+SocketGroup=real-agent-worker
+SocketMode=0660
+DirectoryMode=0700
+RemoveOnStop=yes
