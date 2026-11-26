@@ -133,7 +133,10 @@ class DeploymentTests(unittest.TestCase):
 
     def test_prepare_and_runbook_match_unit_and_rootfs_paths(self):
         worker = json.loads((DEPLOY / "worker/worker.example.json").read_text())
-        runbook = (AGENT.parent / "runbooks/real-agent.md").read_text()
+        docs = AGENT.parent / "docs"
+        runbook = "\n".join((docs / page).read_text() for page in (
+            "architecture.md", "deployment.md", "projects.md", "build-worker-rootfs.md",
+        ))
         script = AGENT / "tools/prepare.sh"
         subprocess.run(["bash", "-n", str(script)], check=True)
         self.assertEqual(worker["worker"]["workspaces"], SLOT.rsplit("/", 1)[0])

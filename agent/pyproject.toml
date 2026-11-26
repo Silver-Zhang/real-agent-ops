@@ -1,7 +1,7 @@
 [project]
 name = "real-agent"
 version = "1.0.0"
-description = "REAL GitLab Agent — minimal webhook integration service (V1.0 Step 2)"
+description = "Engineering assistant for the REAL GitLab repositories"
 requires-python = ">=3.10"
 dependencies = []
 

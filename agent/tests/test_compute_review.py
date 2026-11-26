@@ -28,8 +28,6 @@ class CompatibilityTests(unittest.TestCase):
         self.assertIn("ctest --output-on-failure", command)
         for unsupported in ("--test-dir", " -S ", " -B ", "--preset", "--parallel="):
             self.assertNotIn(unsupported, command)
-        for filename in ("docs/real-agent-local-runtime.md", "runbooks/agent-server29-local-runtime.md"):
-            self.assertNotIn('"-S", "/src"', (ROOT / filename).read_text())
 
     @unittest.skipUnless(os.environ.get("RA_TEST_CMAKE312_BIN"), "set RA_TEST_CMAKE312_BIN to verified official 3.12.4 binaries")
     def test_real_cmake_ctest_3124_build_incremental_and_failure(self):
@@ -57,7 +55,6 @@ class CompatibilityTests(unittest.TestCase):
 
     def test_release_template_is_fixed_readonly_data_path(self):
         template = (ROOT / "agent/tests/fixtures/legacy-deploy/real-agent-compute.service.example").read_text()
-        guide = (ROOT / "runbooks/agent-stage45.md").read_text()
         release = "/data/real-agent-compute/releases/s4.5-r2"
         self.assertIn("WorkingDirectory=" + release, template)
         self.assertIn("Environment=PYTHONPATH=" + release, template)
@@ -65,12 +62,10 @@ class CompatibilityTests(unittest.TestCase):
         self.assertIn("/usr/bin/python3 -B -s -P -m", template)
         self.assertIn("StandardError=append:/data/real-agent-runtime/compute/service.log", template)
         self.assertNotIn(release, template.split("ReadWritePaths=")[1].splitlines()[0])
-        self.assertNotIn("/opt/real-agent-compute", guide + template)
-        for required in ("root:root 0555", "root:root 0444", "RELEASE_COMMIT", "namei -l", "祖先"):
-            self.assertIn(required, guide)
+        self.assertNotIn("/opt/real-agent-compute", template)
 
-    def test_manual_bash_examples_parse_without_execution(self):
-        guide = (ROOT / "runbooks/agent-server29-local-runtime.md").read_text()
+    def test_deployment_bash_examples_parse_without_execution(self):
+        guide = (ROOT / "docs/deployment.md").read_text()
         blocks = re.findall(r"```bash\n(.*?)```", guide, flags=re.S)
         self.assertTrue(blocks)
         result = subprocess.run(["/bin/bash", "-n"], input="\n".join(blocks),

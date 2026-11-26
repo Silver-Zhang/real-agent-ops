@@ -1,16 +1,24 @@
-# REAL Agent 运维
+# REAL Agent
 
-本仓库维护 Server 29 上 REAL Agent 的 Control、Worker、Runtime、部署与回退工具、站点模板和验收测试。GitLab 主站、74 的升级与备份记录继续由 `gitlab-ops` 维护。
+REAL Agent 是课题组 GitLab 代码仓库的工程协作助手。它帮助成员理解、审查和修改代码，并运行构建和测试。服务部署在 Server 29。
 
-- 了解 Agent 的执行链、目录和权限，请读 [Agent 说明](agent/README.md)。
-- 发布制品、CI 前提和部署回退步骤见 [部署手册](runbooks/real-agent-repository.md)。
-- 项目接入、任务核对和现场排查见 [现场运维手册](runbooks/real-agent.md)。
+## 快速开始
 
-首批源码来自已做隔离部署与回退验证的独立源码包，应用基线是 Server 29 曾读回的 `0599cab90f50ed83120a95a386cf18e685974bdd`。仓库保存脱敏模板和合成测试材料。现场凭据和任务状态由 Server 29 按现有目录权限管理。首次现场发布单独核对当前服务版本并完成验收。
+目前可在已接入项目的合并请求中通过评论发起任务。Agent 将结果回复到原讨论。
 
-在仓库根目录进行本地部署检查。
+> @real-agent 请检查本次改动是否处理了空输入，并运行相关测试。
 
-```bash
-cd agent
-python3 -B -m unittest -v tests.test_server29_deploy tests.test_service_layout
-```
+在原讨论中回复可以继续追问。[使用指南](docs/usage.md)
+
+## 运维文档
+
+| 任务 | 文档 |
+| --- | --- |
+| 检查服务状态，排查评论未回复 | [日常运维](docs/operations.md) |
+| 接入项目，配置成员权限和计算环境 | [项目接入与配置](docs/projects.md) |
+| 修改公共指令、后端配置或 Skills | [Agent 运行配置与工具](docs/agent-configuration.md) |
+| 安装、升级、验收和回退 | [部署与回退](docs/deployment.md) |
+| 查询服务分工、数据目录与权限 | [系统架构](docs/architecture.md) |
+| 查找脚本用途、调用者和执行位置 | [脚本索引](agent/tools/README.md) |
+
+[开发与本地测试](agent/README.md) · [GitLab 主站运维](https://gitlab.reallab.org.cn/zhangjunxiao/gitlab-ops)

@@ -11,7 +11,7 @@ import unittest
 from tests.gitsupport import git
 
 
-PINS = Path(__file__).resolve().parents[2] / "runbooks/rmc-441-mr1-dependencies.json"
+PINS = Path(__file__).resolve().parent / "fixtures/rmc-441-mr1-dependencies.json"
 
 
 def export_tree(repo, commit, dest, *paths):
