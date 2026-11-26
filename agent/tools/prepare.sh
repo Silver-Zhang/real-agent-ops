@@ -30,15 +30,16 @@ ensure_dir() {
 
 prepare_rootfs() {
     local root=$1 binary=$2
-    local expected=7df4e4136301f16589b0f30bf91a61380fca5f8ef22dd36570f5ebe1d4ec802c
+    local agent expected
+    agent=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+    expected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["binary_sha256"])' \
+        "$agent/real_agent/opencode.lock.json")
     trusted_ancestry "$root/opt"
     [[ $root != / && $root != /data/real-agent-compute/releases/* ]] ||
         fail "use an offline staging rootfs outside the release tree"
     [[ -f $binary && $(sha256sum < "$binary" | cut -d ' ' -f 1) == "$expected" ]] ||
-        fail "OpenCode v1.19.5 checksum mismatch"
+        fail "OpenCode checksum does not match the release lock"
     [[ ! -e $root/opt/real-agent && ! -L $root/opt/real-agent ]] || fail "existing Worker payload"
-    local agent
-    agent=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
     install -d -o 0 -g 0 -m 0755 -- "$root/opt/real-agent/bin" "$root/opt/real-agent/lib/real_agent"
     local file name
     for file in __init__.py worker_runner.py agent_backend.py sandbox_client.py compute_terminal.py; do

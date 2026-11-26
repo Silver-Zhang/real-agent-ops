@@ -26,8 +26,9 @@ from .job_tools import JobServer, JobTools
 from .sandbox import Sandbox, verify_cgroup
 from .workspace import WorkspaceIdentity
 
-OPENCODE_VERSION = "1.19.5"
-OPENCODE_SHA256 = "7df4e4136301f16589b0f30bf91a61380fca5f8ef22dd36570f5ebe1d4ec802c"
+_lock = json.loads(Path(__file__).with_name("opencode.lock.json").read_text())
+OPENCODE_VERSION = _lock["version"]
+OPENCODE_SHA256 = _lock["binary_sha256"]
 
 
 class ModelGatewayRefused(ValueError):

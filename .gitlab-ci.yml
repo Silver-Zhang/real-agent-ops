@@ -33,8 +33,9 @@ test:
       set -eu
       test "$(id -u)" -ne 0
       test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
-      : "${RA_TEST_OPENCODE_BIN:?configure the pinned OpenCode v1.19.5 path on the disposable Runner}"
-      printf '%s  %s\n' 7df4e4136301f16589b0f30bf91a61380fca5f8ef22dd36570f5ebe1d4ec802c "$RA_TEST_OPENCODE_BIN" | sha256sum -c -
+      : "${RA_TEST_OPENCODE_BIN:?configure the locked OpenCode binary path on the disposable Runner}"
+      expected=$(python3 -c 'import json; print(json.load(open("agent/real_agent/opencode.lock.json"))["binary_sha256"])')
+      printf '%s  %s\n' "$expected" "$RA_TEST_OPENCODE_BIN" | sha256sum -c -
       export RA_TEST_OCI_ROOT
       RA_TEST_OCI_ROOT=$(bash agent/tools/oci_fixture.sh)
       cleanup() {

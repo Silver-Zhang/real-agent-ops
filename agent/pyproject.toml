@@ -15,5 +15,8 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools]
 packages = ["real_agent"]
 
+[tool.setuptools.package-data]
+real_agent = ["opencode.lock.json"]
+
 [tool.unittest]
 start-directory = "tests"

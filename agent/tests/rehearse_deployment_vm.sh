@@ -4,9 +4,11 @@ set -euo pipefail
 agent=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 : "${RA_TEST_VM_IMAGE:?Path to the verified Ubuntu 24.04 minimal cloud image}"
 : "${RA_TEST_VM_IMAGE_SHA256:?SHA256 of the approved VM image}"
-: "${RA_TEST_OPENCODE_BIN:?Path to verified OpenCode 1.19.5}"
+: "${RA_TEST_OPENCODE_BIN:?Path to the locked OpenCode binary}"
+expected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["binary_sha256"])' \
+    "$agent/real_agent/opencode.lock.json")
 printf '%s  %s\n' "$RA_TEST_VM_IMAGE_SHA256" "$RA_TEST_VM_IMAGE" \
-    '7df4e4136301f16589b0f30bf91a61380fca5f8ef22dd36570f5ebe1d4ec802c' "$RA_TEST_OPENCODE_BIN" | sha256sum -c -
+    "$expected" "$RA_TEST_OPENCODE_BIN" | sha256sum -c -
 lab=$(mktemp -d /tmp/real-agent-deploy-vm.XXXXXXXX)
 printf 'VM rehearsal evidence: %s\n' "$lab"
 inputs=$lab/inputs

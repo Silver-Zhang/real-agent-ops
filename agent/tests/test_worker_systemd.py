@@ -9,6 +9,7 @@ import time
 import unittest
 import uuid
 
+from real_agent.opencode import OPENCODE_VERSION
 from real_agent.worker_launch import unit_name
 
 
@@ -161,7 +162,7 @@ for _ in range(40):
 else:
     raise AssertionError("Worker PID 1 did not reap the background command")
 version = subprocess.check_output(["/opt/real-agent/opencode", "--version"], text=True).strip()
-assert version == "1.19.5", version
+assert version == "@LOCKED_VERSION@", version
 for name in ("/workspace", "/home/agent"):
     Path(name, "written").write_text("worker")
 for name in ("/control", "/build"):
@@ -196,7 +197,7 @@ for _ in range(80):
     time.sleep(.1)
 else:
     raise AssertionError("fixture did not finish sibling cancellation")
-"""
+""".replace("@LOCKED_VERSION@", OPENCODE_VERSION)
 
 LISTENER = """
 import json
@@ -446,6 +447,7 @@ import subprocess
 import time
 from real_agent.deployment import WORKER_WORKSPACES
 from real_agent.worker_execution import SystemWorker
+from real_agent.opencode import OPENCODE_VERSION
 from real_agent.worker_launch import unit_name
 
 worker = SystemWorker(WORKER_WORKSPACES, 993)
