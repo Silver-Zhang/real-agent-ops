@@ -15,7 +15,17 @@ finish_rehearsal() {
 }
 trap finish_rehearsal EXIT
 trap 'echo "RA_REHEARSAL_FAILURE_LINE=$LINENO"' ERR
-test "$(hostname -s)" = server29
+read -r expected_host agent_address agent_port < <(python3 - /fixture/deployment.json <<'PY'
+import json
+import sys
+from urllib.parse import urlsplit
+
+site = json.load(open(sys.argv[1]))
+endpoint = urlsplit(site["health_url"])
+print(site["hostname"], endpoint.hostname, endpoint.port)
+PY
+)
+test "$(hostname -s)" = "$expected_host"
 test ! -e /data/real-agent-compute/releases
 # Commands copied only as test OS prerequisites from a Noble Runner.
 cp -R --update=none --no-preserve=ownership /fixture/foundation/usr/. /usr/
@@ -50,7 +60,7 @@ cp -a /usr /opt/ra-base/
 cp -a /bin /sbin /lib /lib64 /opt/ra-base/
 cp -a /etc/ld.so.cache /opt/ra-base/etc/
 install -m 0555 /fixture/opencode /opt/opencode
-ip addr add 192.168.9.29/32 dev lo
+ip addr add "$agent_address/32" dev lo
 ip addr add 192.168.9.74/32 dev lo
 printf '%s\n' '192.168.9.74 gitlab.reallab.org.cn' >> /etc/hosts
 openssl req -x509 -nodes -days 2 -newkey rsa:2048 -subj /CN=gitlab.reallab.org.cn \
@@ -79,7 +89,6 @@ RA_ALLOWED_AUTHOR_IDS=99
 RA_ALLOWED_SOURCES=127.0.0.1/32
 RA_DB_PATH=/data/real-agent-control/state/database/agent.sqlite3
 RA_LISTEN_HOST=0.0.0.0
-RA_LISTEN_PORT=18081
 RA_EXECUTOR=worker
 RA_WORKER_CONFIG=/etc/real-agent-platform/worker.json
 RA_EXECUTOR_TIMEOUT=300
@@ -89,6 +98,8 @@ HOME=/data/real-agent-control/state
 GIT_CONFIG_GLOBAL=/etc/real-agent-platform/gitconfig
 GIT_TERMINAL_PROMPT=0
 ENV
+printf 'RA_LISTEN_PORT=%s\n' "$agent_port" >> /etc/real-agent-platform/control.env
+install -m 0640 /fixture/deployment.json /etc/real-agent-platform/deployment.json
 cat > /etc/real-agent-platform/worker.json <<'JSON'
 {
  "root":"/data/real-agent-control/state/tasks",
@@ -106,7 +117,7 @@ chmod 0640 /etc/real-agent-platform/worker.json
 printf '%s\n' 'PRIVATE-TOKEN: fixture-gitlab' > /etc/real-agent-ci/gitlab-api-header
 chmod 0600 /etc/real-agent-ci/gitlab-api-header
 cp /fixture/archives/* /data/real-agent-compute/incoming/
-tar -xOf /fixture/archives/one.tar agent/tools/deploy_server29.py > /usr/local/sbin/real-agent-deploy
+tar -xOf /fixture/archives/one.tar agent/tools/deploy_agent.py > /usr/local/sbin/real-agent-deploy
 chmod 0555 /usr/local/sbin/real-agent-deploy
 incoming=/data/real-agent-compute/incoming
 apply() {
@@ -121,8 +132,8 @@ check() {
     test "$(systemctl show real-agent-control -p WorkingDirectory --value)" = "$root"
     test "$(systemctl show real-agent-runtime -p WorkingDirectory --value)" = "$root"
     test "$(systemctl show 'real-agent-worker@496-mr\x2d1.service' -p RootDirectory --value)" = "$root/worker-root"
-    cmp <(tar -xOf "$incoming/$1.tar" agent/deploy/worker-instructions.md) "$root/worker-root/opt/real-agent/share/AGENTS.md"
-    cmp <(tar -xOf "$incoming/$1.tar" agent/deploy/skills/gitlab-job-diagnosis/SKILL.md) \
+    cmp <(tar -xOf "$incoming/$1.tar" agent/deploy/worker/Agent.md) "$root/worker-root/opt/real-agent/share/AGENTS.md"
+    cmp <(tar -xOf "$incoming/$1.tar" agent/deploy/worker/skills/gitlab-job-diagnosis/SKILL.md) \
         "$root/worker-root/opt/real-agent/share/skills/gitlab-job-diagnosis/SKILL.md"
     grep -Fq "$root/tools/git-credential-agent" /etc/real-agent-platform/gitconfig
     runtime=$(systemctl show real-agent-runtime -p ExecStart --value)
@@ -135,7 +146,7 @@ check() {
     ! systemctl is-active --quiet real-agent-retention.timer
 }
 note() {
-    python3 -B - "$1" <<'PY'
+    python3 -B - "$1" "$agent_port" <<'PY'
 import json, re, sqlite3, sys, time
 from urllib import request
 note = int(sys.argv[1])
@@ -147,7 +158,7 @@ body = {"object_kind":"note","event_type":"note","user":{"id":99,"username":"dev
           "created_at":"2026-11-23T00:00:00Z","updated_at":"2026-11-23T00:00:00Z"},
         "merge_request":{"id":123,"iid":1,"state":"opened","source_branch":"main","target_branch":"main",
             "source_project_id":496,"target_project_id":496}}
-url="http://127.0.0.1:18081/webhook/gitlab"
+url=f"http://127.0.0.1:{int(sys.argv[2])}/webhook/gitlab"
 headers={"Content-Type":"application/json","X-Gitlab-Token":"fixture-webhook","X-Gitlab-Event":"Note Hook"}
 def send():
     return json.load(request.urlopen(request.Request(url, json.dumps(body).encode(), headers),timeout=10))

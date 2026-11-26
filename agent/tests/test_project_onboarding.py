@@ -13,6 +13,7 @@ from tools import onboard_projects as enroll
 
 
 BASE = "https://gitlab.example.test"
+CALLBACK = "https://agent.example.test/webhook/gitlab"
 BOT = 111
 
 
@@ -23,7 +24,7 @@ class GitLabFixture:
             "team/sub/tools": self.project(42, "team/sub/tools", "group"),
         }
         self.roles = {42: 40}
-        self.hooks = {42: [{"id": 7, "url": enroll.WEBHOOK, "note_events": True}]}
+        self.hooks = {42: [{"id": 7, "url": CALLBACK, "note_events": True}]}
         self.calls = []
         self.operator = enroll.GitLab(BASE, "operator-fixture", self.transport)
         self.reader = enroll.GitLab(BASE, "bot-fixture", self.transport)
@@ -68,7 +69,7 @@ class GitLabFixture:
         raise AssertionError(f"unexpected fixture request {method} {endpoint}")
 
     def plan(self, links, settings=None, allowed=()):
-        return enroll.plan_projects(links, settings or {"projects": {}}, self.operator, BOT, enroll.WEBHOOK, allowed)
+        return enroll.plan_projects(links, settings or {"projects": {}}, self.operator, BOT, CALLBACK, allowed)
 
 
 class ProjectOnboardingTests(unittest.TestCase):
@@ -108,7 +109,7 @@ class ProjectOnboardingTests(unittest.TestCase):
         plans, _ = gitlab.plan([BASE + "/silver/RMC", BASE + "/team/sub/tools"])
         prepared = []
         for _ in range(2):
-            hook_ids = [enroll.prepare_project(plan, gitlab.operator, gitlab.reader, BOT, enroll.WEBHOOK,
+            hook_ids = [enroll.prepare_project(plan, gitlab.operator, gitlab.reader, BOT, CALLBACK,
                                                "site-fixture", prepared.append) for plan in plans]
             self.assertEqual(hook_ids, [55, 7])
         writes = [(method, urlsplit(url).path) for method, url in gitlab.calls if method not in {"GET", "HEAD"}]
@@ -120,10 +121,10 @@ class ProjectOnboardingTests(unittest.TestCase):
         gitlab = GitLabFixture()
         gitlab.roles[41] = 20
         plans, _ = gitlab.plan([BASE + "/silver/RMC"])
-        enroll.prepare_project(plans[0], gitlab.operator, gitlab.reader, BOT, enroll.WEBHOOK, "site-fixture", lambda _: None)
+        enroll.prepare_project(plans[0], gitlab.operator, gitlab.reader, BOT, CALLBACK, "site-fixture", lambda _: None)
         self.assertEqual(gitlab.roles[41], 30)
         self.assertIn(("PUT", BASE + f"/api/v4/projects/41/members/{BOT}"), gitlab.calls)
-        gitlab.hooks[41].append({"id": 56, "url": enroll.WEBHOOK, "note_events": True})
+        gitlab.hooks[41].append({"id": 56, "url": CALLBACK, "note_events": True})
         with self.assertRaisesRegex(ValueError, "duplicate"):
             gitlab.plan([BASE + "/silver/RMC"])
 
@@ -172,6 +173,7 @@ class ProjectOnboardingTests(unittest.TestCase):
                    "RA_DB_PATH": str(database)}
             args = SimpleNamespace(links=[BASE + "/silver/RMC", BASE + "/team/sub/tools"], apply=True)
             with patch.object(enroll, "control_environment", return_value=env), \
+                    patch.object(enroll, "read_site", return_value={"webhook_url": CALLBACK}), \
                     patch.object(enroll, "getpass", return_value="operator-fixture"), \
                     patch.object(enroll, "GitLab", side_effect=[gitlab.operator, gitlab.reader] * 2), \
                     patch("real_agent.control_worker.trusted_path"), \

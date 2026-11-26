@@ -58,7 +58,7 @@ Agent 按任务需要选择命令、依赖及并行方式。普通阅读不启�
 
 ## 接入项目和选择后端
 
-维护者以 `RA_EXECUTOR=worker` 启用这条执行链。`control.env` 配置 GitLab 地址、Webhook 来源、机器人及获准的人类用户 ID；`RA_WORKER_CONFIG` 指向同一份 `worker.json`。在 `projects` 中登记项目的数字 ID、完整 namespace/path 和受控 Git URL。根配置选择默认 `backend` 与 `compute.image`，项目可覆盖后端和已授权的镜像 digest。参照准备脚本为项目审批一次槽位准备权限，从而按 MR 准备工作区、build 和通道，再按运维手册加载配置。新项目共用同一发布与服务。[Control 模板](deploy/control.env.example) · [Worker 配置模板](deploy/worker.example.json) · [部署与项目授权](../runbooks/real-agent.md)
+维护者以 `RA_EXECUTOR=worker` 启用这条执行链。`control.env` 配置 GitLab 地址、Webhook 来源、机器人及获准的人类用户 ID；`RA_WORKER_CONFIG` 指向同一份 `worker.json`。在 `projects` 中登记项目的数字 ID、完整 namespace/path 和受控 Git URL。根配置选择默认 `backend` 与 `compute.image`，项目可覆盖后端和已授权的镜像 digest。参照准备脚本为项目审批一次槽位准备权限，从而按 MR 准备工作区、build 和通道，再按运维手册加载配置。新项目共用同一发布与服务。[Control 模板](deploy/control/control.env.example) · [Worker 配置模板](deploy/worker/worker.example.json) · [部署与项目授权](../runbooks/real-agent.md)
 
 项目开启 `"allow_developer_members": true` 后，目标项目的 Developer、Maintainer 和 Owner 可在 MR 用 `@real-agent` 发起任务。直接和继承的角色均由 GitLab 核实。个人项目由所有者选择是否接入，维护者登记项目和 Webhook。使用固定发起人名单的试点可以沿用原配置。
 
@@ -72,7 +72,7 @@ Agent 按任务需要选择命令、依赖及并行方式。普通阅读不启�
 | 受控文本命令适配 | `backends.<名称>` 显式登记 `type=text-command`、同一发布 RootFS 下的 `/opt/real-agent/adapters/<名称>` 对应宿主绝对路径及 `sha256`。包装程序从 stdin 接收当前任务（有历史时为含 `previous_notes`、`current_goal` 的 JSON），stdout 写纯文本最终回复，stderr 写诊断，非零退出记失败。使用本 MR `home/backends/<名称>/` 下的 HOME 和 XDG 目录 | 合成包装程序走同一 Control、Worker 和收尾链路。该协议提供文字上下文；包装程序本身不提供原生会话恢复 |
 | Claude Code、Codex CLI | 尚未接入。引入具有不同认证、会话或输出语义的 CLI 时，在后端模块中实现对应的启动和结果解析，在 Control 中登记安装位置和身份校验，补真实 CLI 验收 | 无真实调用验收 |
 
-同一 MR 的讨论共享源码和 Worker Home。会话选择按讨论和后端隔离；文件系统沙箱隔离的单位是 MR。切换后端继续使用已核实的文件和本讨论文字摘要，原生会话 ID 只在相同后端使用。后端入口、公共规则和计算工具分别见[后端模块](real_agent/agent_backend.py)、[公共规则](deploy/worker-instructions.md)和[计算客户端](real_agent/compute_terminal.py)。
+同一 MR 的讨论共享源码和 Worker Home。会话选择按讨论和后端隔离；文件系统沙箱隔离的单位是 MR。切换后端继续使用已核实的文件和本讨论文字摘要，原生会话 ID 只在相同后端使用。后端入口、公共规则和计算工具分别见[后端模块](real_agent/agent_backend.py)、[公共规则](deploy/worker/Agent.md)和[计算客户端](real_agent/compute_terminal.py)。
 
 在评审评论所在讨论里用 `@real-agent` 请 Agent 评估意见。Agent 可按需只读查阅该讨论的评审原文及当前 MR 的其他讨论，平台将结果回复到发起任务的讨论。
 

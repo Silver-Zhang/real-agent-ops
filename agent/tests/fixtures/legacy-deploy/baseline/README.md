@@ -1,9 +1,7 @@
-# Legacy unit regression inputs
+# 旧版 systemd 测试夹具
 
-These are the original bytes previously read by the regression suite using
-`git show`.
+回归测试用这里的原始文件比对历史 unit。文件内容按下列提交保留。
 
-| Fixture | Upstream Git object |
+| 夹具 | 来源 |
 | --- | --- |
-| `real-agent.service` | `60796d4420e416cf4fcd40111753d9db20635c2e:agent/deploy/real-agent.service` |
-| Compute, Broker and Pilot unit examples | Corresponding `agent/deploy/*.service.example` files from `63389916bd0a6d20a9113b44920636afaaee62b6` |
+| Compute、Broker 和 Pilot 示例 | `63389916bd0a6d20a9113b44920636afaaee62b6` 的对应 `agent/deploy/*.service.example` |

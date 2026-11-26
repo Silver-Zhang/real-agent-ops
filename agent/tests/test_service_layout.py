@@ -28,7 +28,8 @@ BUILD = "/data/real-agent-runtime/environments/%I/build"
 
 def unit_file(name):
     directives = {}
-    for line in (DEPLOY / (name + ".example")).read_text().splitlines():
+    template, = DEPLOY.glob(f"*/{name}")
+    for line in template.read_text().splitlines():
         if line and not line.startswith(("#", "[")):
             key, value = line.split("=", 1)
             directives.setdefault(key, []).append(value)
@@ -131,7 +132,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(worker["RestrictNamespaces"], ["~user net ipc uts cgroup"])
 
     def test_prepare_and_runbook_match_unit_and_rootfs_paths(self):
-        worker = json.loads((DEPLOY / "worker.example.json").read_text())
+        worker = json.loads((DEPLOY / "worker/worker.example.json").read_text())
         runbook = (AGENT.parent / "runbooks/real-agent.md").read_text()
         script = AGENT / "tools/prepare.sh"
         subprocess.run(["bash", "-n", str(script)], check=True)

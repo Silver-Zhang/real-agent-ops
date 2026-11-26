@@ -24,11 +24,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from real_agent.config import Config, ConfigError
 from real_agent.control_worker import read_settings
 from real_agent.gitlab import GitLabClient, GitLabError, urllib_transport
-from real_agent.httpd import HEALTH_PATH, WEBHOOK_PATH
+from real_agent.httpd import HEALTH_PATH
+if __package__:
+    from .deploy_agent import DeploymentError, SITE_PROFILE, read_site
+else:
+    from deploy_agent import DeploymentError, SITE_PROFILE, read_site
 
 
 CONTROL = "real-agent-control.service"
-WEBHOOK = "http://192.168.9.29:18081" + WEBHOOK_PATH
 DEVELOPER = 30
 
 
@@ -236,6 +239,7 @@ def run(args):
     config = Config.from_env(env)
     if config.executor_name != "worker" or config.dry_run or not config.gitlab_token:
         raise ValueError("a live Worker-based Control with a GitLab bot credential is required")
+    callback = read_site(SITE_PROFILE)["webhook_url"]
     path = Path(config.worker_config)
     original = path.read_bytes()
     previous_settings = json.loads(original)
@@ -249,7 +253,7 @@ def run(args):
     if identity["username"] != config.bot_username or config.bot_user_id not in (None, bot):
         raise ValueError("running Control's GitLab credential does not match the configured bot")
     allowed = {value.strip() for value in env.get("RA_ALLOWED_PROJECTS", "").split(",") if value.strip()}
-    plans, settings = plan_projects(args.links, previous_settings, operator, bot, WEBHOOK, allowed)
+    plans, settings = plan_projects(args.links, previous_settings, operator, bot, callback, allowed)
     for plan in plans:
         profile = settings["projects"][str(plan.project)].get("source_profile", "default")
         print(f"{plan.project} {plan.path} [{plan.category}] "
@@ -267,7 +271,7 @@ def run(args):
         write_settings(stage, (json.dumps(settings, indent=2, ensure_ascii=False) + "\n").encode(), path.stat())
         read_settings(str(stage))
         for plan in plans:
-            hook = prepare_project(plan, operator, reader, bot, WEBHOOK, config.webhook_secret,
+            hook = prepare_project(plan, operator, reader, bot, callback, config.webhook_secret,
                                    lambda pid: subprocess.run(
                                        [str(prepare), "project", str(pid), "--traversal-acl"], check=True))
             print(f"{plan.path}: repository readable, comment hook {hook}, directories ready", flush=True)
@@ -294,9 +298,9 @@ def main():
             if lock is not None:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             run(args)
-    except (ConfigError, GitLabError, OSError, ValueError, KeyError, TypeError, sqlite3.Error,
+    except (ConfigError, DeploymentError, GitLabError, OSError, ValueError, KeyError, TypeError, sqlite3.Error,
             subprocess.CalledProcessError) as exc:
-        message = str(exc) if isinstance(exc, (ConfigError, GitLabError, OSError, ValueError)) else type(exc).__name__
+        message = str(exc) if isinstance(exc, (ConfigError, DeploymentError, GitLabError, OSError, ValueError)) else type(exc).__name__
         parser.exit(1, f"Enrollment stopped: {message}\n")
 
 

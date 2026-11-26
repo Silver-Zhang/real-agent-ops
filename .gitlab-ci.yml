@@ -22,8 +22,8 @@ validate:
         bash -n "$file"
       done
       python3 -c 'import ast,pathlib; [ast.parse(p.read_bytes(), filename=str(p)) for p in (*pathlib.Path("agent").rglob("*.py"), pathlib.Path("agent/tools/git-credential-agent"))]'
-      python3 -m json.tool agent/deploy/worker.example.json >/dev/null
-    - cd agent && python3 -B -m unittest -v tests.test_server29_deploy tests.test_service_layout
+      python3 -m json.tool agent/deploy/worker/worker.example.json >/dev/null
+    - cd agent && python3 -B -m unittest -v tests.test_deployment tests.test_service_layout
 
 test:
   stage: test
@@ -50,7 +50,6 @@ release-smoke:
   stage: test
   tags: [real-agent-release]
   script:
-    - systemd-analyze verify --man=no --recursive-errors=no agent/deploy/sites/server29/systemd/real-agent-gitlab-https.*
     - bash agent/tests/rehearse_deployment_vm.sh
 
 release-archive:

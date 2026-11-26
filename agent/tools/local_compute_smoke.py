@@ -1,4 +1,4 @@
-"""Manual Server 29 smoke client; synthetic code only, preserves evidence.
+"""Manual local compute smoke client using synthetic code and retaining evidence.
 
 Run as the trusted exec broker after independent review and manual setup.
 Does not deploy, modify a service, access RMC, or invoke a model.
@@ -13,7 +13,7 @@ from pathlib import Path
 
 from real_agent.handoff import LocalComputeTool
 from real_agent.local_docker import STANDARD_IMAGE
-from real_agent.local_runtime import SERVER_29
+from real_agent.local_runtime import LOCAL_NODE_POLICY
 from real_agent.remote import (BuildSpec, ImageRef, ResourceLimits, SourceSnapshot,
                                plan_remote_task)
 from real_agent.runtime_socket import RuntimeClient
@@ -66,7 +66,7 @@ def main():
 
     def run(argv):
         task = plan_remote_task(
-            run_id="smoke-" + uuid.uuid4().hex, identity=identity, policy=SERVER_29,
+            run_id="smoke-" + uuid.uuid4().hex, identity=identity, policy=LOCAL_NODE_POLICY,
             image=ImageRef.from_spec(STANDARD_IMAGE), build=BuildSpec(),
             limits=ResourceLimits(cpus=1, memory_mb=256, pids=32, timeout_seconds=30),
             snapshot=SourceSnapshot(**manager.snapshot(identity).as_dict()))

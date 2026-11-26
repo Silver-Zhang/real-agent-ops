@@ -1,4 +1,4 @@
-"""Isolated filesystem and SQLite tests for Server 29 release transactions."""
+"""Isolated filesystem and SQLite tests for release transactions."""
 import importlib.util
 import json
 from pathlib import Path
@@ -9,13 +9,15 @@ import unittest
 from unittest import mock
 
 AGENT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("server29_deploy", AGENT / "tools/deploy_server29.py")
+SPEC = importlib.util.spec_from_file_location("deploy_agent", AGENT / "tools/deploy_agent.py")
 deploy = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(deploy)
+SITE_EXAMPLE = json.loads((AGENT / "deploy/control/sites/server29/deployment.json").read_text())
 
 
-class TestServer29(deploy.Server29):
+class FakeDeployment(deploy.Deployment):
     def __init__(self, location):
+        super().__init__({**SITE_EXAMPLE, "site": "test-lab", "health_url": "http://localhost:18080/healthz"})
         self.releases = location / "releases"
         self.systemd = location / "systemd"
         self.config = location / "config"
@@ -53,12 +55,12 @@ class TestServer29(deploy.Server29):
         return super().start(release, timer_active, receipts)
 
 
-class Server29DeployTests(unittest.TestCase):
+class DeploymentTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.host = TestServer29(self.root)
+        self.host = FakeDeployment(self.root)
         self.old = self.host.releases / ("1" * 40)
         self.new = self.host.releases / ("2" * 40)
         self.host.config.mkdir()
@@ -80,9 +82,10 @@ class Server29DeployTests(unittest.TestCase):
             binary = release / "worker-root/opt/real-agent/opencode"
             binary.parent.mkdir(parents=True)
             binary.touch()
-            site = release / "deploy/sites/server29"
-            shutil.copytree(AGENT / "deploy/sites/server29", site)
-            shutil.copyfile(AGENT / "deploy/gitconfig.example", release / "deploy/gitconfig.example")
+            site = self.host.release_site(release)
+            for component in ("control", "worker", "runtime"):
+                shutil.copytree(AGENT / f"deploy/{component}/sites/server29", site, dirs_exist_ok=True)
+            shutil.copyfile(AGENT / "deploy/control/gitconfig", release / "deploy/gitconfig.example")
             for source in self.host.files(release).values():
                 if not source.exists():
                     source.parent.mkdir(parents=True, exist_ok=True)
@@ -153,9 +156,9 @@ class Server29DeployTests(unittest.TestCase):
         self.assertFalse(any(action[0] == "stop" for action in self.host.actions))
 
     def test_policy_manifest_is_valid(self):
-        site = AGENT / "deploy/sites/server29"
-        policy = deploy.read_policy(site / "worker-policy.json")
-        runtime = (site / f"systemd/{deploy.RUNTIME}.d/95-validation-compute.conf").read_text()
+        policy = deploy.read_policy(AGENT / "deploy/worker/sites/server29/worker-policy.json")
+        runtime_site = AGENT / "deploy/runtime/sites/server29"
+        runtime = (runtime_site / f"systemd/{deploy.RUNTIME}.d/95-validation-compute.conf").read_text()
         for flag, value in zip(("--compute-cpus", "--compute-memory-mib", "--compute-pids"), policy[1:4]):
             self.assertIn(f"{flag}={value}", runtime)
 
@@ -166,6 +169,28 @@ class Server29DeployTests(unittest.TestCase):
         with self.assertRaisesRegex(deploy.DeploymentError, "unconfirmed Runtime lease"):
             self.host.switch(self.new)
         self.assertEqual(self.host.current(), self.old)
+
+    def test_profile_validation_rejects_another_host_and_unsafe_paths(self):
+        profile = self.root / "deployment.json"
+        site = {**self.host.site, "hostname": "test-host"}
+        with mock.patch.object(deploy.socket, "gethostname", return_value="test-host.example.test"):
+            profile.write_text(json.dumps(site))
+            self.assertEqual(deploy.read_site(profile), site)
+            profile.write_text(json.dumps({**site, "hostname": "another-host"}))
+            with self.assertRaisesRegex(deploy.DeploymentError, "does not match this host"):
+                deploy.read_site(profile)
+            profile.write_text(json.dumps({**site, "systemd": ["../other.service"]}))
+            with self.assertRaisesRegex(deploy.DeploymentError, "invalid deployment profile systemd"):
+                deploy.read_site(profile)
+
+    def test_rollback_refuses_changed_site_paths_before_stopping_services(self):
+        self.host.switch(self.new)
+        self.host.actions.clear()
+        self.host.site["environment"] = ["another.env"]
+        with self.assertRaisesRegex(deploy.DeploymentError, "destinations differ"):
+            self.host.switch()
+        self.assertFalse(any(action[0] == "stop" for action in self.host.actions))
+        self.assertEqual(self.host.current(), self.new)
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@ from tests.gitsupport import git
 from tests.test_opencode import PipelineFixture, ScriptedModel, event_stream
 from tests.test_compute_environments import FakeEnvironment
 
-PLATFORM_RULES = Path(__file__).resolve().parents[1] / "deploy/worker-instructions.md"
+PLATFORM_RULES = Path(__file__).resolve().parents[1] / "deploy/worker/Agent.md"
 
 
 class PodmanFixture(FakeEnvironment):

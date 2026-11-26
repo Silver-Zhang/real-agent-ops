@@ -9,21 +9,32 @@ expected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["bina
     "$agent/real_agent/opencode.lock.json")
 printf '%s  %s\n' "$RA_TEST_VM_IMAGE_SHA256" "$RA_TEST_VM_IMAGE" \
     "$expected" "$RA_TEST_OPENCODE_BIN" | sha256sum -c -
+if [[ -n ${RA_DEPLOY_SITE:-} ]]; then
+    [[ $RA_DEPLOY_SITE =~ ^[a-z0-9][a-z0-9_-]*$ ]]
+    profile="$agent/deploy/control/sites/$RA_DEPLOY_SITE/deployment.json"
+else
+    profiles=("$agent/deploy/control/sites/"*/deployment.json)
+    [[ ${#profiles[@]} == 1 && -f ${profiles[0]} ]] || { echo 'Select a site with RA_DEPLOY_SITE'; exit 1; }
+    profile=${profiles[0]}
+fi
+guest_hostname=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hostname"])' "$profile")
 lab=$(mktemp -d /tmp/real-agent-deploy-vm.XXXXXXXX)
 printf 'VM rehearsal evidence: %s\n' "$lab"
 inputs=$lab/inputs
 mkdir -p "$inputs"/{archives,foundation/usr/bin} "$lab/source/agent"
 cp "$agent/tests/fixtures/deployment-vm/"{guest.sh,site.py} "$inputs/"
+cp "$profile" "$inputs/deployment.json"
 cp "$RA_TEST_OPENCODE_BIN" "$inputs/opencode"
 cp -R "$agent/"{real_agent,deploy,tools} "$lab/source/agent/"
 git -C "$lab/source" init -q --object-format=sha1
 git -C "$lab/source" config user.name 'REAL Agent fixture'
 git -C "$lab/source" config user.email fixture@example.invalid
 for version in one two unhealthy; do
-    printf '\nDeployment rehearsal %s.\n' "$version" >> "$lab/source/agent/deploy/worker-instructions.md"
-    printf '\nRelease fixture revision %s.\n' "$version" >> "$lab/source/agent/deploy/skills/gitlab-job-diagnosis/SKILL.md"
+    printf '\nDeployment rehearsal %s.\n' "$version" >> "$lab/source/agent/deploy/worker/Agent.md"
+    printf '\nRelease fixture revision %s.\n' "$version" >> "$lab/source/agent/deploy/worker/skills/gitlab-job-diagnosis/SKILL.md"
     if [[ $version == unhealthy ]]; then
-        printf 'RA_LISTEN_PORT=18082\n' >> "$lab/source/agent/deploy/sites/server29/rmc-validation-time.env"
+        sed -i 's|^ExecStart=.*|ExecStart=/usr/bin/sleep infinity|' \
+            "$lab/source/agent/deploy/control/real-agent-control.service"
     fi
     git -C "$lab/source" add agent
     git -C "$lab/source" commit -qm "$version"
@@ -46,10 +57,9 @@ truncate -s 512M "$lab/input.ext4"
 mkfs.ext4 -q -d "$inputs" "$lab/input.ext4"
 truncate -s 4M "$lab/seed.img"
 mkfs.vfat -n CIDATA "$lab/seed.img" >/dev/null
-printf 'instance-id: real-agent-deployment-rehearsal\nlocal-hostname: server29\n' > "$lab/meta-data"
+printf 'instance-id: real-agent-deployment-rehearsal\nlocal-hostname: %s\n' "$guest_hostname" > "$lab/meta-data"
 cat > "$lab/user-data" <<'YAML'
 #cloud-config
-hostname: server29
 preserve_hostname: false
 bootcmd:
   - [systemctl, mask, --runtime, snapd.seeded.service, snapd.service, serial-getty@ttyS0.service]

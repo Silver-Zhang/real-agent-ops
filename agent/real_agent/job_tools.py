@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .handoff import export_source, source_name, unpack_source
 from .local_docker import STANDARD_IMAGE
-from .local_runtime import SERVER_29, _publish_source, _write_json
+from .local_runtime import LOCAL_NODE_POLICY, _publish_source, _write_json
 from .remote import BuildSpec, ImageRef, ResourceLimits, SourceSnapshot, plan_remote_task
 from .runtime_socket import RuntimeServer, receive, send
 from .storage import StorageExceeded, tree_bytes
@@ -196,7 +196,7 @@ class JobTools:
                 raise ValueError("invalid compute request id")
             snapshot = self.manager.snapshot(self.identity)
             task = plan_remote_task(
-                run_id=self.job_id + "-" + request_id, identity=self.identity, policy=SERVER_29,
+                run_id=self.job_id + "-" + request_id, identity=self.identity, policy=LOCAL_NODE_POLICY,
                 image=ImageRef.from_spec(STANDARD_IMAGE), build=BuildSpec(),
                 limits=ResourceLimits(cpus=arguments.get("cpus", 1), memory_mb=arguments.get("memory_mb", 512),
                                       pids=arguments.get("pids", 64), timeout_seconds=arguments.get("timeout_seconds", 60)),

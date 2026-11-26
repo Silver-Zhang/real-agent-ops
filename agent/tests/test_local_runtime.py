@@ -15,7 +15,7 @@ from unittest import mock
 
 from real_agent.handoff import export_source, unpack_source, LocalComputeTool
 from real_agent.local_docker import DockerAdapter, DockerError, STANDARD_IMAGE
-from real_agent.local_runtime import LocalRuntime, RuntimeRejected, SERVER_29, request_for
+from real_agent.local_runtime import LocalRuntime, RuntimeRejected, LOCAL_NODE_POLICY, request_for
 from real_agent.remote import (BuildSpec, ImageRef, ResourceLimits,
                                SourceSnapshot, plan_remote_task)
 from real_agent.runtime_socket import RuntimeServer, RuntimeClient
@@ -80,7 +80,7 @@ class ComputeTestCase(WorkspaceTestCase):
     def request(self, run_id="run-1", **limits):
         snapshot = self.manager.snapshot(self.identity())
         task = plan_remote_task(
-            run_id=run_id, identity=self.identity(), policy=SERVER_29,
+            run_id=run_id, identity=self.identity(), policy=LOCAL_NODE_POLICY,
             image=ImageRef.from_spec(STANDARD_IMAGE), build=BuildSpec(),
             limits=ResourceLimits(cpus=1, memory_mb=128, pids=32,
                                   timeout_seconds=limits.get("timeout_seconds", 3)),
@@ -457,7 +457,7 @@ class SocketTests(WorkspaceTestCase):
 
     def task(self):
         return plan_remote_task(
-            run_id="socket-job", identity=self.identity(), policy=SERVER_29,
+            run_id="socket-job", identity=self.identity(), policy=LOCAL_NODE_POLICY,
             image=ImageRef.from_spec(STANDARD_IMAGE), build=BuildSpec(),
             limits=ResourceLimits(cpus=1, memory_mb=128, pids=32, timeout_seconds=3),
             snapshot=SourceSnapshot(**self.manager.snapshot(self.identity()).as_dict()))

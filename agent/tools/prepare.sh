@@ -41,17 +41,17 @@ prepare_rootfs() {
         fail "OpenCode checksum does not match the release lock"
     [[ ! -e $root/opt/real-agent && ! -L $root/opt/real-agent ]] || fail "existing Worker payload"
     install -d -o 0 -g 0 -m 0755 -- "$root/opt/real-agent/bin" "$root/opt/real-agent/lib/real_agent"
-    local file name
+    local file name worker_config=$agent/deploy/worker
     for file in __init__.py worker_runner.py agent_backend.py sandbox_client.py compute_terminal.py; do
         install -o 0 -g 0 -m 0444 -- "$agent/real_agent/$file" "$root/opt/real-agent/lib/real_agent/$file"
     done
     install -d -o 0 -g 0 -m 0755 -- "$root/opt/real-agent/share/skills"
-    install -o 0 -g 0 -m 0444 -- "$agent/deploy/worker-instructions.md" "$root/opt/real-agent/share/AGENTS.md"
-    if [[ -d $agent/deploy/skills ]]; then
+    install -o 0 -g 0 -m 0444 -- "$worker_config/Agent.md" "$root/opt/real-agent/share/AGENTS.md"
+    if [[ -d $worker_config/skills ]]; then
         local unsupported
-        unsupported=$(find "$agent/deploy/skills" ! -type d ! -type f -print -quit)
+        unsupported=$(find "$worker_config/skills" ! -type d ! -type f -print -quit)
         [[ -z $unsupported ]] || fail "shared Skills must contain only directories and regular files"
-        cp -R -- "$agent/deploy/skills/." "$root/opt/real-agent/share/skills/"
+        cp -R -- "$worker_config/skills/." "$root/opt/real-agent/share/skills/"
         find "$root/opt/real-agent/share/skills" -type d -exec chmod 0555 {} +
         find "$root/opt/real-agent/share/skills" -type f -perm /111 -exec chmod 0555 {} +
         find "$root/opt/real-agent/share/skills" -type f ! -perm /111 -exec chmod 0444 {} +

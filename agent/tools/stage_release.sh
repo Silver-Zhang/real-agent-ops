@@ -35,8 +35,35 @@ cp -R "$stage/agent/real_agent" "$stage/product/"
 cp -R "$stage/agent/tools" "$stage/product/"
 # Keep the installer's relative agent/{tools,deploy,real_agent} relationship.
 cp -R "$stage/agent/deploy" "$stage/product/"
-for unit in real-agent-control.service real-agent-runtime.service real-agent-worker@.service real-agent-workers.slice real-agent-worker-launch@.service real-agent-worker-launch.socket real-agent-retention.service real-agent-retention.timer; do
-    sed "s/RELEASE_COMMIT/$commit/g" "$stage/agent/deploy/$unit.example" > "$stage/product/units/$unit"
+deploy=$stage/product/deploy
+# Publish site overrides at the established location in the release.
+cp -- "$deploy/control/gitconfig" "$deploy/gitconfig.example"
+site=${RA_DEPLOY_SITE:-}
+if [[ -z $site ]]; then
+    profiles=("$deploy/control/sites/"*/deployment.json)
+    [[ ${#profiles[@]} == 1 && -f ${profiles[0]} ]] || die "select the deployment site with RA_DEPLOY_SITE"
+    profile_dir=${profiles[0]%/deployment.json}
+    site=${profile_dir##*/}
+fi
+[[ $site =~ ^[a-z0-9][a-z0-9_-]*$ && -f $deploy/control/sites/$site/deployment.json ]] || die "unknown deployment site"
+install -d "$deploy/sites/$site"
+for component in control worker runtime; do
+    source=$deploy/$component/sites/$site
+    if [[ -d $source ]]; then
+        cp -R -- "$source/." "$deploy/sites/$site/"
+    fi
+done
+for template in \
+    control/real-agent-control.service \
+    control/real-agent-retention.service \
+    control/real-agent-retention.timer \
+    runtime/real-agent-runtime.service \
+    worker/real-agent-worker@.service \
+    worker/real-agent-workers.slice \
+    worker/real-agent-worker-launch@.service \
+    worker/real-agent-worker-launch.socket; do
+    unit=${template##*/}
+    sed "s/RELEASE_COMMIT/$commit/g" "$deploy/$template" > "$stage/product/units/$unit"
 done
 guest=$stage/product/worker-root
 # Use only the installed base OS and offline loader data. No old /opt payload,

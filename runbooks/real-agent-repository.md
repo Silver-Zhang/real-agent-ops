@@ -35,7 +35,9 @@
 
 ## 一键部署与回退
 
-以下是以后获准首次上线时的操作。部署入口为 `agent/tools/deploy_server29.py`，首次由管理员从审查后的源码安装为 root 拥有的 `/usr/local/sbin/real-agent-deploy`。运维用户目录可克隆并更新仓库，以 GitLab 默认分支通过的制品为交接。管理员核对制品所在流水线及完整 SHA 后，将归档放进 root 专用的接收目录。运维员可写的工作树用来审阅和形成制品，特权入口只接收 root 管理的归档、Ubuntu 底座和已固定摘要的 OpenCode。
+以下是以后获准首次上线时的操作。部署入口为 `agent/tools/deploy_agent.py`，首次由管理员从审查后的源码安装为 root 拥有的 `/usr/local/sbin/real-agent-deploy`。运维用户目录可克隆并更新仓库，以 GitLab 默认分支通过的制品为交接。管理员核对制品所在流水线及完整 SHA 后，将归档放进 root 专用的接收目录。运维员可写的工作树用来审阅和形成制品，特权入口只接收 root 管理的归档、Ubuntu 底座和已固定摘要的 OpenCode。
+
+在部署主机将经审查的站点配置安装到 `/etc/real-agent-platform/deployment.json`。Server 29 的配置位于 `agent/deploy/control/sites/server29/deployment.json`。
 
 新主机先按[现有账户和目录契约](real-agent.md)准备三账户、共享组、Rootless Docker、TLS 信任和计算镜像。使用同一手册的「独立重建 Worker 系统底座」构建 `noble-rootfs`，下载并核对固定的 OpenCode 1.19.5，分别置于以下 `build-inputs` 路径。按发布中的 `control.env.example` 和 `worker.example.json` 准备 `/etc/real-agent-platform/` 中的现场文件，并填写经批准的项目登记及依赖镜像来源。Control 令牌、Webhook 密钥、模型凭据和 Worker GitLab 认证头仍按现场约定安装，正式接单前确认 `RA_DRY_RUN=false`。已有安装沿用这些现场文件。全新安装可从空的 Agent 发布目录开始。
 
@@ -59,6 +61,6 @@ sudo real-agent-deploy rollback
 
 ## AGENTS.md 和 Skills
 
-运行时公共指令来自 `agent/deploy/worker-instructions.md`，构建后为 Worker 中的 `/opt/real-agent/share/AGENTS.md`。公共 Skills 是 `agent/deploy/skills/<名称>/SKILL.md` 及其普通附属文件，发布时安装到同一 RootFS 的 `/opt/real-agent/share/skills/`，归入版本校验清单。项目自身的指令继续从 `/workspace/AGENTS.md` 和 `/workspace/.opencode/skills/` 加载。
+运行时公共指令来自 `agent/deploy/worker/Agent.md`，构建后为 Worker 中的 `/opt/real-agent/share/AGENTS.md`。公共 Skills 是 `agent/deploy/worker/skills/<名称>/SKILL.md` 及其普通附属文件，发布时安装到同一 RootFS 的 `/opt/real-agent/share/skills/`，归入版本校验清单。项目自身的指令继续从 `/workspace/AGENTS.md` 和 `/workspace/.opencode/skills/` 加载。
 
 首个公共 Skill 用于 GitLab CI 日志诊断，接替现场的独立 OpenCode 指令覆盖。Worker 继续使用标准 `curl` 及当前站点 TLS 通道。切换和回退时公共指令、Skills 与 Agent 程序使用同一版本。

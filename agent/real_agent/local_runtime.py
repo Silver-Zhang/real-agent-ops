@@ -25,7 +25,8 @@ from .remote import (BuildSpec, ImageRef, NodePolicy, RemoteError, RemoteTask, R
 from .workspace import WorkspaceIdentity
 from .storage import StorageBudget, StoragePolicy
 
-SERVER_29 = NodePolicy(name="server29-local", address="192.168.9.29",
+# Keep the existing node identifier in persisted legacy compute requests.
+LOCAL_NODE_POLICY = NodePolicy(name="server29-local", address="127.0.0.1",
                        workspace_root="/data/real-agent-runtime/jobs",
                        max_concurrent=1, max_cpus=2, max_memory_mb=2048,
                        max_timeout_seconds=300)
@@ -154,9 +155,9 @@ class LocalRuntime:
     restarts Runtime. Persist before touching Docker so crash recovery knows
     every possible container name. IDs are permanent within this state root.
     """
-    name = "server29-local"
+    name = LOCAL_NODE_POLICY.name
 
-    def __init__(self, root: str | Path, docker, *, policy=SERVER_29,
+    def __init__(self, root: str | Path, docker, *, policy=LOCAL_NODE_POLICY,
                  allowed_images=(STANDARD_IMAGE,), poll_seconds=1.0, log_seconds=5.0,
                  storage_policy: StoragePolicy | None = None):
         if any(not math.isfinite(value) or value <= 0 for value in (poll_seconds, log_seconds)):

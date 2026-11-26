@@ -339,8 +339,8 @@ class NegativeWorkerTests(PipelineFixture):
 
 class TemplateTests(WorkspaceTestCase):
     def test_worker_and_runtime_socket_boundaries(self):
-        deploy = Path(__file__).parents[1] / "deploy"
-        worker = (deploy / "real-agent-worker@.service.example").read_text()
+        deploy = Path(__file__).parents[1] / "deploy/worker"
+        worker = (deploy / "real-agent-worker@.service").read_text()
         self.assertIn("User=real-agent-worker", worker)
         self.assertIn("PrivateNetwork=yes", worker)
         self.assertIn("RootDirectory=/data/real-agent-compute/releases/RELEASE_COMMIT/worker-root", worker)
@@ -349,7 +349,7 @@ class TemplateTests(WorkspaceTestCase):
         self.assertNotIn("/run/user/994", worker)
         self.assertNotIn("/data/real-agent-exec", worker)
         self.assertIn("BindPaths=/data/real-agent-worker/workspaces/%I/repo:/workspace", worker)
-        listener = (deploy / "real-agent-worker-launch.socket.example").read_text()
+        listener = (deploy / "real-agent-worker-launch.socket").read_text()
         self.assertIn("SocketMode=0660", listener)
         self.assertIn("SocketGroup=real-agent-control\n", listener)
 

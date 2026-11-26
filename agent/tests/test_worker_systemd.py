@@ -31,19 +31,19 @@ class WorkerSystemdSandboxTests(unittest.TestCase):
             [*cli, "info", "--format", "{{.Host.Security.Rootless}}"], text=True).strip(), "true")
         with tempfile.TemporaryDirectory(prefix="worker-systemd-") as temporary:
             fixture = Path(temporary)
-            worker = (AGENT / "deploy/real-agent-worker@.service.example").read_text()
+            worker = (AGENT / "deploy/worker/real-agent-worker@.service").read_text()
             template = fixture / "units"
             template.mkdir()
             template.joinpath("real-agent-worker@.service").write_text(worker)
             for name in ("real-agent-workers.slice", "real-agent-worker-launch.socket",
                          "real-agent-worker-launch@.service"):
-                shutil.copyfile(AGENT / "deploy" / (name + ".example"), template / name)
-            pilot = (AGENT / "deploy/real-agent-control.service.example").read_text().splitlines()
+                shutil.copyfile(AGENT / "deploy/worker" / name, template / name)
+            pilot = (AGENT / "deploy/control/real-agent-control.service").read_text().splitlines()
             pilot = [line for line in pilot if not line.startswith(("EnvironmentFile=", "ExecStart="))]
             pilot[pilot.index("Type=simple")] = (
                 f"Type=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/python3 {RELEASE}/pilot-probe.py")
             (template / "real-agent-control.service").write_text("\n".join(pilot) + "\n")
-            runtime = (AGENT / "deploy/real-agent-runtime.service.example").read_text().splitlines()
+            runtime = (AGENT / "deploy/runtime/real-agent-runtime.service").read_text().splitlines()
             runtime = [line if not line.startswith("ExecStart=")
                        else f"ExecStart=/usr/bin/python3 {RELEASE}/runtime-probe.py" for line in runtime]
             (template / "real-agent-runtime.service").write_text("\n".join(runtime) + "\n")
@@ -82,10 +82,10 @@ class WorkerSystemdSandboxTests(unittest.TestCase):
                 guest("/usr/bin/python3", "/fixture/setup.py")
                 share = "/staged/opt/real-agent/share"
                 self.assertEqual(guest("cat", share + "/AGENTS.md").rstrip("\n"),
-                                 (AGENT / "deploy/worker-instructions.md").read_text().rstrip("\n"))
+                                 (AGENT / "deploy/worker/Agent.md").read_text().rstrip("\n"))
                 skill = "/skills/gitlab-job-diagnosis/SKILL.md"
                 self.assertEqual(guest("cat", share + skill).rstrip("\n"),
-                                 (AGENT / f"deploy{skill}").read_text().rstrip("\n"))
+                                 (AGENT / f"deploy/worker{skill}").read_text().rstrip("\n"))
                 self.assertEqual(guest("stat", "-c", "%u:%g:%a", share + skill).strip(), "0:0:444")
                 worker_root = RELEASE + "/worker-root"
                 layout_command = ("find", worker_root, "-xdev", "-printf", "%y %m %U:%G %P %l\\n")
@@ -447,7 +447,6 @@ import subprocess
 import time
 from real_agent.deployment import WORKER_WORKSPACES
 from real_agent.worker_execution import SystemWorker
-from real_agent.opencode import OPENCODE_VERSION
 from real_agent.worker_launch import unit_name
 
 worker = SystemWorker(WORKER_WORKSPACES, 993)

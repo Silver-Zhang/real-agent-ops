@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Stage and switch an approved REAL Agent release on Server 29."""
+"""Stage and switch an approved REAL Agent release at the configured site."""
 from __future__ import annotations
 
 import argparse
@@ -20,6 +20,7 @@ import tarfile
 import tempfile
 import time
 import urllib.request
+from urllib.parse import urlsplit
 
 CONTROL = "real-agent-control.service"
 RUNTIME = "real-agent-runtime.service"
@@ -27,16 +28,11 @@ LAUNCH = "real-agent-worker-launch.socket"
 HTTPS = "real-agent-gitlab-https.socket"
 PROXY = "real-agent-gitlab-https.service"
 TIMER = "real-agent-retention.timer"
-WORKER = r"real-agent-worker@468-mr\x2d21.service"
+WORKER = "real-agent-worker@deployment-probe.service"
 UNITS = (CONTROL, RUNTIME, LAUNCH, "real-agent-worker-launch@.service",
          "real-agent-worker@.service", "real-agent-workers.slice",
          "real-agent-retention.service", TIMER)
-SITE_UNITS = (HTTPS, PROXY,
-              f"{CONTROL}.d/90-rmc-validation-time.conf",
-              f"{RUNTIME}.d/95-validation-compute.conf",
-              "real-agent-worker@.service.d/60-gitlab-https.conf",
-              "real-agent-worker@.service.d/90-validation-time.conf")
-ENVIRONMENT = "rmc-validation-time.env"
+SITE_PROFILE = Path("/etc/real-agent-platform/deployment.json")
 POLICY_FIELDS = (
     ("max_workers",), ("compute", "cpus"), ("compute", "memory_mib"), ("compute", "pids"),
     ("backends", "opencode", "provider", "max_calls"), ("backends", "opencode", "provider", "timeout"),
@@ -61,6 +57,35 @@ def trusted(path):
         info = item.stat()
         require(info.st_uid == 0 and not info.st_mode & 0o022, f"untrusted input: {item}")
     return path
+
+
+def read_site(path):
+    site = json.loads(trusted(path).read_text())
+    require(isinstance(site, dict) and set(site) == {
+        "site", "hostname", "health_url", "webhook_url", "systemd", "environment"
+    }, "invalid deployment profile keys")
+    require(isinstance(site["site"], str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", site["site"]),
+            "invalid deployment site")
+    require(site["hostname"] == socket.gethostname().split(".")[0],
+            "deployment profile does not match this host")
+    for key, route in (("health_url", "/healthz"), ("webhook_url", "/webhook/gitlab")):
+        value = site[key]
+        require(isinstance(value, str), f"invalid deployment profile {key}")
+        url = urlsplit(value)
+        require(url.scheme in ("http", "https") and url.hostname and url.username is None
+                and not url.query and not url.fragment and url.path == route,
+                f"invalid deployment profile {key}")
+    unit = r"[A-Za-z0-9][A-Za-z0-9_.@-]*\.(?:service|socket|slice|timer)"
+    for key, pattern in (
+        ("systemd", rf"{unit}(?:\.d/[A-Za-z0-9][A-Za-z0-9_.-]*\.conf)?"),
+        ("environment", r"[A-Za-z0-9][A-Za-z0-9_.-]*\.env"),
+    ):
+        entries = site[key]
+        require(isinstance(entries, list)
+                and all(isinstance(name, str) and re.fullmatch(pattern, name) for name in entries)
+                and len(entries) == len(set(entries)), f"invalid deployment profile {key}")
+    require(not set(UNITS).intersection(site["systemd"]), "site cannot replace a base unit")
+    return site
 
 
 def read_policy(path):
@@ -117,8 +142,9 @@ def atomic_write(path, data, mode, uid=0, gid=0):
             pending.unlink(missing_ok=True)
 
 
-class Server29:
-    def __init__(self):
+class Deployment:
+    def __init__(self, site):
+        self.site = site
         self.releases = Path("/data/real-agent-compute/releases")
         self.systemd = Path("/etc/systemd/system")
         self.config = Path("/etc/real-agent-platform")
@@ -174,17 +200,21 @@ class Server29:
     def settings(self):
         return json.loads(self.worker_settings.read_text())
 
+    def release_site(self, release):
+        return release / "deploy/sites" / self.site["site"]
+
     def files(self, release):
-        site = release / "deploy/sites/server29"
+        site = self.release_site(release)
         sources = {self.systemd / name: release / "units" / name for name in UNITS}
-        sources.update({self.systemd / name: site / "systemd" / name for name in SITE_UNITS})
-        sources[self.config / ENVIRONMENT] = site / ENVIRONMENT
+        sources.update({self.systemd / name: site / "systemd" / name for name in self.site["systemd"]})
+        sources.update({self.config / name: site / name for name in self.site["environment"]})
         sources[self.config / "gitconfig"] = release / "deploy/gitconfig.example"
         return sources
 
     def checkpoint(self, path, release):
+        destinations = self.files(release)
         present = []
-        for index, destination in enumerate(self.files(release)):
+        for index, destination in enumerate(destinations):
             require(not destination.is_symlink(), f"managed destination is a symlink: {destination}")
             entry = None
             if destination.exists():
@@ -196,6 +226,7 @@ class Server29:
         settings = self.settings()
         metadata = {"release": release.name if self.installed() else None,
                     "timer_active": self.active(TIMER), "files": present,
+                    "destinations": [str(dest) for dest in destinations],
                     "worker_policy": [policy_value(settings, key) for key in POLICY_FIELDS]}
         metadata["backend_paths"] = {name: entry["binary"] for name, entry in settings["backends"].items()}
         (path / "state.json").write_text(json.dumps(metadata))
@@ -209,12 +240,18 @@ class Server29:
         atomic_write(self.worker_settings, (json.dumps(updated, ensure_ascii=False, indent=2) + "\n").encode(),
                      stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid)
 
-    def restore(self, snapshot, metadata):
+    def rollback_layout(self, metadata):
         commit = metadata["release"]
         require(commit is None or FULL_SHA.fullmatch(commit) is not None, "invalid rollback release")
         release = self.releases / commit if commit else None
         destinations = self.files(release or self.releases)
         require(len(destinations) == len(metadata["files"]), "rollback snapshot layout mismatch")
+        require("destinations" not in metadata or metadata["destinations"] == list(map(str, destinations)),
+                "rollback snapshot destinations differ from the deployment profile")
+        return release, destinations
+
+    def restore(self, snapshot, metadata):
+        release, destinations = self.rollback_layout(metadata)
         for index, (dest, entry) in enumerate(zip(destinations, metadata["files"])):
             if entry is None:
                 dest.unlink(missing_ok=True)
@@ -224,7 +261,7 @@ class Server29:
         return release
 
     def install_release(self, release):
-        site = release / "deploy/sites/server29"
+        site = self.release_site(release)
         policy = read_policy(site / "worker-policy.json")
         sources = self.files(release)
         require(all(source.is_file() and not source.is_symlink() for source in sources.values()),
@@ -247,7 +284,8 @@ class Server29:
     def stop(self):
         self.ctl("stop", TIMER, CONTROL)
         self.quiescent()
-        self.ctl("stop", RUNTIME, LAUNCH, HTTPS, PROXY)
+        site_services = [unit for unit in (HTTPS, PROXY) if (self.systemd / unit).is_file()]
+        self.ctl("stop", RUNTIME, LAUNCH, *site_services)
 
     def start(self, release, timer_active, receipts):
         self.ctl("daemon-reload")
@@ -264,7 +302,7 @@ class Server29:
         self.ctl("start", CONTROL)
         for _ in range(20):
             try:
-                with urllib.request.urlopen("http://192.168.9.29:18081/healthz", timeout=2) as response:
+                with urllib.request.urlopen(self.site["health_url"], timeout=2) as response:
                     if response.status == 200:
                         break
             except OSError:
@@ -334,13 +372,11 @@ class Server29:
             if pending.exists():
                 require(target is None, "unfinished switch; run rollback first")
                 meta = json.loads((pending / "state.json").read_text())
-                if meta["release"] is None:
+                wanted, _ = self.rollback_layout(meta)
+                if wanted is None:
                     self.undo_bootstrap(pending, meta)
                     print("Restored configuration before interrupted initial deployment")
                     return
-                wanted = self.releases / meta["release"]
-                require(wanted.parent == self.releases and FULL_SHA.fullmatch(wanted.name) is not None,
-                        "invalid pending rollback release")
                 verify_release(wanted)
                 self.quiescent()
                 receipts = self.receipts()
@@ -354,8 +390,8 @@ class Server29:
             if target is None:
                 require((previous / "state.json").is_file(), "no recorded rollback point")
                 prior = json.loads((previous / "state.json").read_text())
-            wanted = target if target is not None else self.releases / prior["release"]
-            require(wanted.parent == self.releases and FULL_SHA.fullmatch(wanted.name) is not None,
+            wanted = target if target is not None else self.rollback_layout(prior)[0]
+            require(wanted is not None and wanted.parent == self.releases and FULL_SHA.fullmatch(wanted.name) is not None,
                     "invalid requested release")
             verify_release(wanted)
             if not self.installed():
@@ -427,15 +463,17 @@ def stage(host, archive, digest, commit, base, binary):
         with tempfile.TemporaryDirectory(dir=host.releases.parent, prefix="trusted-stage-") as temporary:
             script = Path(temporary) / "stage_release.sh"
             script.write_bytes(contents)
-            subprocess.run(["/bin/bash", script, archive, digest, commit, base, binary], check=True)
+            subprocess.run(["/bin/bash", script, archive, digest, commit, base, binary],
+                           env={**os.environ, "RA_DEPLOY_SITE": host.site["site"]}, check=True)
     verify_release(release)
     require(all(source.is_file() and not source.is_symlink() for source in host.files(release).values()),
             "release lacks required unit or site files")
-    site = release / "deploy/sites/server29"
+    site = host.release_site(release)
     read_policy(site / "worker-policy.json")
+    site_units = [site / "systemd" / name for name in host.site["systemd"] if "/" not in name]
     subprocess.run(["systemd-analyze", "verify", "--man=no", "--recursive-errors=no",
                     *(release / "units" / unit for unit in (CONTROL, RUNTIME, LAUNCH, TIMER)),
-                    site / "systemd" / HTTPS, site / "systemd" / PROXY], check=True)
+                    *site_units], check=True)
     return release
 
 
@@ -455,9 +493,9 @@ def parse_args():
 
 def main():
     args = parse_args()
-    require(os.geteuid() == 0 and socket.gethostname().split(".")[0] == "server29", "run as root on Server 29")
+    require(os.geteuid() == 0, "run as root on the configured deployment host")
     trusted(Path(__file__).absolute())
-    host = Server29()
+    host = Deployment(read_site(SITE_PROFILE))
     if args.action == "rollback":
         host.switch()
         return

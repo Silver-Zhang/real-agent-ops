@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-time Server 29 data cutover. Run as the owner, once for each role."""
+"""One-time legacy data cutover. Run as the data owner for each role."""
 import argparse
 from contextlib import closing
 import fcntl
@@ -220,9 +220,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=("check","apply","rollback"))
     p.add_argument("role", choices=("control","runtime"))
+    p.add_argument("--host", required=True, help="expected short name of the approved host")
     args = p.parse_args()
     try:
-        require(socket.gethostname().split(".")[0] == "server29", "Server 29 only")
+        require(socket.gethostname().split(".")[0] == args.host, "requested hostname does not match this host")
         role = args.role
         uid, gid = (997,983) if role == "control" else (994,981)
         require((os.getuid(), os.getgid()) == (uid, gid), f"run as real-agent-{role}")
