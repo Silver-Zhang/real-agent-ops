@@ -51,6 +51,7 @@ class Worker(threading.Thread):
         workspace_manager: WorkspaceManager | None = None,
         baseline_resolver=None,
         stop_event: threading.Event | None = None,
+        dispatch_file=None,
         reconcile=True,
         on_task_done: Callable[[Task, ExecutionResult | None], None] | None = None,
         on_task_settled: Callable[[Task], None] | None = None,
@@ -76,6 +77,7 @@ class Worker(threading.Thread):
         self.processed = 0
         self.next_delivery_check = 0.0
         self.reconcile = reconcile
+        self.dispatch_file = dispatch_file
 
     # -- loop -------------------------------------------------------------
 
@@ -107,7 +109,19 @@ class Worker(threading.Thread):
         if self.reconcile and not self.dry_run and self.gitlab and time.monotonic() >= self.next_delivery_check:
             self.next_delivery_check = time.monotonic() + 300
             self.reconcile_deliveries()
-        task = self.store.claim_next(self.max_attempts)
+        project = None
+        if self.dispatch_file is not None:
+            try:
+                selection = self.dispatch_file.read_text().strip()
+            except FileNotFoundError:
+                pass  # Normal operation serves every registered project.
+            else:
+                if selection == "pause":
+                    return False
+                if not selection.isascii() or not selection.isdigit() or int(selection) < 1:
+                    raise ValueError("invalid deployment dispatch selection")
+                project = int(selection)
+        task = self.store.claim_next(self.max_attempts, project)
         if task is None:
             return False
         try:

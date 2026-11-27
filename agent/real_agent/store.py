@@ -391,19 +391,19 @@ class Store:
 
     # -- queue ------------------------------------------------------------
 
-    def claim_next(self, max_attempts: int) -> Task | None:
+    def claim_next(self, max_attempts: int, project_id: int | None = None) -> Task | None:
         """Claim the oldest task for execution or, once exhausted, failure delivery."""
         conn = self._connect()
         try:
             while True:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    "SELECT * FROM tasks t WHERE state = ? AND NOT EXISTS (SELECT 1 FROM workspace_cleanup c "
+                    "SELECT * FROM tasks t WHERE state = ? AND (? IS NULL OR t.project_id=?) AND NOT EXISTS (SELECT 1 FROM workspace_cleanup c "
                     "WHERE c.workspace_key=t.workspace_key) AND NOT EXISTS (SELECT 1 FROM tasks busy "
                     "WHERE busy.workspace_key = t.workspace_key AND (busy.state IN ('running','sending') OR "
                     "(busy.state='needs_review' AND busy.send_target IS NOT NULL AND busy.reply_note_id IS NULL))) "
                     "ORDER BY note_id LIMIT 1",
-                    (STATE_QUEUED,),
+                    (STATE_QUEUED, project_id, project_id),
                 ).fetchone()
                 if row is None:
                     conn.execute("COMMIT")

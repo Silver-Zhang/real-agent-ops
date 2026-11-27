@@ -162,8 +162,20 @@ class Deployment:
         with sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True, timeout=5) as db:
             return db.execute(query).fetchall()
 
+    def dispatch(self, selection):
+        gate = self.config / "dispatch-project"
+        if selection == "all":
+            gate.unlink(missing_ok=True)
+        else:
+            require(selection == "pause" or (selection.isascii() and selection.isdigit()
+                    and selection in self.settings()["projects"]), "choose a registered project, pause or all")
+            atomic_write(gate, (selection + "\n").encode(), 0o644)
+        print(f"Candidate task dispatch: {selection}")
+
     def quiescent(self):
-        busy = self.rows("SELECT state, COUNT(*) FROM tasks WHERE state IN ('queued','running','sending') "
+        # A staged dispatch gate deliberately keeps other assignments queued.
+        states = "'running','sending'" if (self.config / "dispatch-project").is_file() else "'queued','running','sending'"
+        busy = self.rows(f"SELECT state, COUNT(*) FROM tasks WHERE state IN ({states}) "
                          "OR (send_target IS NOT NULL AND reply_note_id IS NULL) "
                          "GROUP BY state")
         require(not busy, f"drain the queue and confirm pending sends first: {busy}")
@@ -551,6 +563,13 @@ class Deployment:
                 changed = False
                 try:
                     self.stop()
+                    # Freeze a coherent recovery copy after the last Control writer exits.
+                    # A normal rollback continues to use the live database and its new receipts.
+                    with sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True) as source:
+                        with sqlite3.connect(pending / "agent.sqlite3") as destination:
+                            source.backup(destination)
+                    (pending / "agent.sqlite3").chmod(0o600)
+                    receipts = self.receipts()
                     if target is not None:
                         self.check_retired_files(current, target)
                     changed = True
@@ -624,6 +643,7 @@ def parse_args():
         action.add_argument("worker_base", type=Path)
         action.add_argument("opencode", type=Path)
     actions.add_parser("rollback")
+    actions.add_parser("dispatch", help="select candidate projects for acceptance").add_argument("selection")
     return parser.parse_args()
 
 
@@ -632,6 +652,9 @@ def main():
     require(os.geteuid() == 0, "run as root on the configured deployment host")
     trusted(Path(__file__).absolute())
     host = Deployment(read_site(SITE_PROFILE))
+    if args.action == "dispatch":
+        host.dispatch(args.selection)
+        return
     if args.action == "rollback":
         host.switch()
         return

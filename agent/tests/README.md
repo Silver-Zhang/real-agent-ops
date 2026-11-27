@@ -29,3 +29,5 @@ python3 -B -m unittest discover -s tests -t . -v
 第一个命令验证发布切换、回退和服务路径。完整回归会报告需要专用 OpenCode、OCI 或 CMake 夹具的跳过项。
 
 [rehearse_deployment_vm.sh](rehearse_deployment_vm.sh) 在隔离虚拟机中演练安装、升级、健康检查失败和回退。入口参数在脚本开头，OpenCode 版本和摘要来自 [发布锁](../real_agent/opencode.lock.json)。
+
+完整计算演练另设 `RA_TEST_COMPUTE_DIR`，其中 `engine.tgz` 与 `rootless.tgz` 为相同版本的 Docker Linux/amd64 静态包，`registry/` 放单架构 Docker v2 schema 2 镜像的 manifest 和以 SHA-256 命名的 blob。可用 `skopeo copy --format v2s2` 的 `dir:` 目标生成，然后将 `manifest.json` 更名为 `manifest`。`image` 文件写 `127.0.0.1:5000/lab/compile@sha256:<manifest 摘要>`。镜像应包含 sh、C++、CMake、Make 和 CTest。虚拟机内的 GitLab、模型与镜像服务仅供演练。加上这个输入才会执行 Docker 编译、cgroup 读回、结果保存与重试、MR 清理及回退后复算。[进程中断测试](test_compute_results.py) 另用 SIGKILL 检查批次复制中途和更名后丢失回执的恢复。

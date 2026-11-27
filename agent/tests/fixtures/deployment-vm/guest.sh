@@ -7,7 +7,11 @@ finish_rehearsal() {
     if (( result )); then
         journalctl --no-pager -n 75 -u real-agent-control.service -u real-agent-runtime.service \
             -u real-agent-gitlab-https.service -u 'real-agent-worker@*.service' || true
-        tail -25 "${CONTROL_STATE:-/nonexistent}/logs/service.log" /var/lib/ra-fixture/site.log 2>/dev/null || true
+        tail -n 25 "${RUNTIME_STATE:-/nonexistent}/service.log" "${CONTROL_STATE:-/nonexistent}/logs/service.log" /var/lib/ra-fixture/site.log 2>/dev/null || true
+        if [[ -d /fixture/compute ]]; then
+            journalctl --no-pager -n 20 _SYSTEMD_USER_UNIT=fixture-docker.service || true
+        fi
+        tail -n 12 "${CONTROL_STATE:-/nonexistent}"/tasks/jobs/note-*/agent.stderr.log 2>/dev/null | tail -32 || true
         find "${CONTROL_STATE:-/nonexistent}/tasks/jobs" -name state.json -exec cat {} \; 2>/dev/null | tail -c 3000 || true
     fi
     echo "RA_REHEARSAL_RESULT=$result"
@@ -63,13 +67,34 @@ openssl req -x509 -nodes -days 2 -newkey rsa:2048 -subj "/CN=$gitlab_host" \
 cat /var/lib/ra-fixture/tls.crt >> "$GITLAB_CA"
 git init -q -b main /var/lib/ra-fixture/repo
 printf '%s\n' 'synthetic source' > /var/lib/ra-fixture/repo/README.md
-git -C /var/lib/ra-fixture/repo -c user.name=Fixture -c user.email=fixture@example.invalid add README.md
+cat >/var/lib/ra-fixture/repo/check.cpp <<'CPP'
+extern "C" int puts(const char *);
+int main() { puts("17"); }
+CPP
+cat >/var/lib/ra-fixture/repo/CMakeLists.txt <<'CMAKE'
+cmake_minimum_required(VERSION 3.16)
+project(check LANGUAGES CXX)
+enable_testing()
+add_executable(check check.cpp)
+add_test(NAME output COMMAND check)
+CMAKE
+git -C /var/lib/ra-fixture/repo add README.md check.cpp CMakeLists.txt
 git -C /var/lib/ra-fixture/repo -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm synthetic
 git -C /var/lib/ra-fixture/repo rev-parse HEAD > /var/lib/ra-fixture/head
 git clone -q --bare /var/lib/ra-fixture/repo /opt/fixture.git
+git --git-dir=/opt/fixture.git update-ref refs/merge-requests/1/head "$(cat /var/lib/ra-fixture/head)"
+git --git-dir=/opt/fixture.git update-ref refs/heads/topic/publish "$(cat /var/lib/ra-fixture/head)"
 chown -R "$CONTROL_UID:$CONTROL_GID" /opt/fixture.git
+# A separate fixture Git service owns the remote. The Agent keeps ProtectSystem=strict.
+runuser -u "$CONTROL_USER" -- /usr/lib/git-core/git-daemon --listen=127.0.0.1 --port=9418 \
+    --base-path=/opt --strict-paths --export-all --enable=receive-pack /opt/fixture.git &
+
 export DOCKER_SOCKET RUNTIME_UID RUNTIME_GID GITLAB_UPSTREAM GITLAB_URL CONTROL_STATE
 python3 -B /fixture/site.py > /var/lib/ra-fixture/site.log 2>&1 &
+if [[ -d /fixture/compute ]]; then
+    export RUNTIME_USER
+    bash /fixture/compute.sh
+fi
 for _ in {1..30}; do
     [[ -S "$DOCKER_SOCKET" ]] && break
     sleep .2
@@ -82,7 +107,7 @@ RA_MODEL_API_KEY=fixture-model
 ENV
 cat > "$CONFIG_DIR/worker.json" <<'JSON'
 {"backend":"opencode","backends":{"opencode":{"binary":"RELEASE_MANAGED"}},
-"projects":{"496":{"path":"lab/fixture","remote":"/opt/fixture.git","allow_developer_members":true}}}
+"projects":{"496":{"path":"lab/fixture","remote":"git://127.0.0.1/fixture.git","allow_developer_members":true}}}
 JSON
 chmod 0600 "$CONFIG_DIR/control.env"
 chown "root:$CONTROL_GID" "$CONFIG_DIR/worker.json"
@@ -132,17 +157,31 @@ assert all(secret not in public for secret in ("fixture-webhook", "fixture-gitla
     ! systemctl is-active --quiet real-agent-retention.timer
 }
 note() {
-    python3 -B - "$1" "$WEBHOOK_URL" <<'PY'
+    python3 -B - "$1" "$WEBHOOK_URL" "${2:-1}" "${3:-normal}" "${4:-$1}" <<'PY'
 import json, os, sqlite3, sys, time
 from urllib import request
-note = int(sys.argv[1])
-thread = "a"*37 + f"{note:03d}"
+note, iid = int(sys.argv[1]), int(sys.argv[3])
+prompt = ("workspace: none\n" if sys.argv[4]=="query" else "") + "@real-agent diagnose the CI trace"
+expected = "fixture compiler failed at step 42"
+if sys.argv[4] in ("keep", "keep-fault"):
+    expected = f"results/496/mr-{iid}/note-{note}/tally.csv"
+    prompt = "@real-agent ACCEPT_KEEP"
+    if sys.argv[4] == "keep-fault":
+        expected = "原构建文件已保留"
+if sys.argv[4] == "publish":
+    expected = "Verified requested file"
+    prompt = 'publish-source: ["publication.txt"]\n@real-agent ACCEPT_PUBLICATION'
+if sys.argv[4].startswith("compile"):
+    expected = "REAL_RESULT=" + sys.argv[4].removeprefix("compile")
+    prompt = "@real-agent ACCEPT_COMPILE_" + expected.split("=")[1]
+branch = "topic/publish" if iid == 5 else "main"
+thread = "a"*37 + f"{int(sys.argv[5]):03d}"
 body = {"object_kind":"note","event_type":"note","user":{"id":99,"username":"developer"},
         "project_id":496,"project":{"id":496,"path_with_namespace":"lab/fixture"},
-        "object_attributes":{"id":note,"note":"@real-agent diagnose the CI trace","noteable_type":"MergeRequest",
-          "noteable_id":123,"author_id":99,"project_id":496,"discussion_id":thread,"system":False,"action":"create",
+        "object_attributes":{"id":note,"note":prompt,"noteable_type":"MergeRequest",
+          "noteable_id":122+iid,"author_id":99,"project_id":496,"discussion_id":thread,"system":False,"action":"create",
           "created_at":"2026-11-23T00:00:00Z","updated_at":"2026-11-23T00:00:00Z"},
-        "merge_request":{"id":123,"iid":1,"state":"opened","source_branch":"main","target_branch":"main",
+        "merge_request":{"id":122+iid,"iid":iid,"state":"opened","source_branch":branch,"target_branch":"main",
             "source_project_id":496,"target_project_id":496}}
 url=sys.argv[2]
 headers={"Content-Type":"application/json","X-Gitlab-Token":"fixture-webhook","X-Gitlab-Event":"Note Hook"}
@@ -153,19 +192,20 @@ assert response["status"]=="queued", response
 for _ in range(90):
     with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3?mode=ro",uri=True) as db:
         state,reply=db.execute("SELECT state,reply_note_id FROM tasks WHERE note_id=?",(note,)).fetchone()
-    if state=="replied":
+    if state=="replied" or (sys.argv[4]=="keep-fault" and state=="failed" and reply):
         break
     if state in ("failed","needs_review"):
         raise AssertionError(state)
     time.sleep(1)
 else:
     raise RuntimeError("Worker reply did not settle")
-req=request.Request(os.environ["GITLAB_URL"] + "/api/v4/projects/496/merge_requests/1/discussions/" + thread,
+req=request.Request(os.environ["GITLAB_URL"] + f"/api/v4/projects/496/merge_requests/{iid}/discussions/" + thread,
                     headers={"PRIVATE-TOKEN":"fixture-gitlab"})
 notes=json.load(request.urlopen(req,timeout=5))["notes"]
-assert len(notes)==1 and notes[0]["id"]==reply and "fixture compiler failed at step 42" in notes[0]["body"], notes
+assert [(n["id"], expected in n["body"]) for n in notes if n["id"] == reply] == [(reply, True)], notes
 assert send()["status"]=="duplicate"
-print(f"RA_REHEARSAL_NOTE={note} reply={reply}")
+assert json.load(request.urlopen(req,timeout=5))["notes"] == notes
+print(f"RA_REHEARSAL_NOTE={note} reply={reply}", flush=True)
 PY
 }
 read -r first < "$incoming/one.sha"
@@ -175,25 +215,204 @@ test ! -e "$RELEASES"
 apply one
 check one
 echo RA_REHEARSAL_FRESH=ok
+# Preserve old user and build content through every switch.
 note 101
-apply two
-check two
-echo RA_REHEARSAL_UPGRADE=ok
-note 102
+legacy="$WORKER_WORKSPACES/496/mr-1/repo"
+runuser -u "$WORKER_USER" -- sh -c 'cd "$1"; printf legacy > local.txt; git add local.txt; printf dirty >> local.txt' sh "$legacy"
+printf 29 > "$RUNTIME_ENVIRONMENTS/496/mr-1/build/saved-output"
+# Install the candidate's administrative entry point before attempting the switch.
+tar -xOf "$incoming/two.tar" agent/tools/deploy_agent.py > /usr/local/sbin/real-agent-deploy
+tar -xOf "$incoming/two.tar" agent/real_agent/site_settings.py > /usr/local/sbin/site_settings.py
 if apply unhealthy; then
     echo 'unhealthy deployment unexpectedly passed'
     exit 1
 fi
+check one
+echo RA_REHEARSAL_BASELINE_AUTO_RECOVERY=ok
+if apply bad-runtime; then
+    echo 'unresponsive Runtime unexpectedly passed'
+    exit 1
+fi
+check one
+echo RA_REHEARSAL_RUNTIME_AUTO_RECOVERY=ok
+real-agent-deploy dispatch 496
+apply two
 check two
-echo RA_REHEARSAL_AUTO_RECOVERY=ok
+active=$(systemctl show real-agent-control -p WorkingDirectory --value)
+bash "$active/tools/prepare.sh" project 496 --traversal-acl
+echo RA_REHEARSAL_UPGRADE=ok
+real-agent-deploy dispatch pause
+note 102 &
+waiting=$!
+for _ in {1..50}; do
+    queued=$(python3 -c 'import os,sqlite3;db=sqlite3.connect("file:"+os.environ["CONTROL_STATE"]+"/database/agent.sqlite3?mode=ro",uri=True);print(db.execute("SELECT state FROM tasks WHERE note_id=102").fetchone())')
+    [[ $queued == *queued* ]] && break
+    sleep .1
+done
+[[ $queued == *queued* ]]
+real-agent-deploy dispatch 496
+wait "$waiting"
+echo RA_REHEARSAL_CANARY=ok
+test ! -e "$CONTROL_STATE/tasks/repos"
+note 104 2
+note 105 3
+for mr in 2 3; do
+    repo="$WORKER_WORKSPACES/496/mr-$mr/repo"
+    test "$(cat "$repo/.git/objects/info/alternates")" = shared
+    runuser -u "$WORKER_USER" -- git -C "$repo" fsck --full
+    runuser -u "$WORKER_USER" -- sh -c 'printf "%s" "$2" > "$1/README.md"' sh "$repo" "$mr"
+done
+pack=$(find "$WORKER_WORKSPACES/496/mr-2/repo/.git/objects/shared/pack" -name '*.pack' -printf '%f')
+test -n "$pack"
+for mr in 2 3; do
+    path="$WORKER_WORKSPACES/496/mr-$mr/repo/.git/objects/shared/pack/$pack"
+    test "$path" -ef "$WORKER_HOME/cache/repos/496.git/objects/pack/$pack"
+    ! runuser -u "$WORKER_USER" -- test -w "$path"
+done
+echo "RA_REHEARSAL_SHARED_PACK=$(stat -c 'inode=%i links=%h bytes=%s blocks=%b' "$path")"
+note 106 4 query
+test ! -e "$WORKER_WORKSPACES/496/mr-4/repo/.git"
+test -z "$(ls -A "$WORKER_WORKSPACES/496/mr-4/repo")"
+echo RA_REHEARSAL_QUERY=ok
+note 110 5 publish
+remote_git() { runuser -u "$CONTROL_USER" -- git --git-dir=/opt/fixture.git "$@"; }
+published=$(remote_git rev-parse refs/heads/topic/publish)
+test "$published" != "$(remote_git rev-parse main)"
+test "$(remote_git rev-parse "$published^")" = "$(remote_git rev-parse main)"
+test "$(remote_git diff-tree --no-commit-id --name-only -r "$published")" = publication.txt
+test "$(remote_git show "$published:publication.txt")" = published
+python3 - "$CONTROL_STATE/tasks/jobs/note-110/state.json" "$published" <<'RECEIPT'
+import json, sys
+state = json.load(open(sys.argv[1]))
+assert state["result"]["metadata"]["publication"]["commit"] == sys.argv[2]
+RECEIPT
+echo "RA_REHEARSAL_PUBLICATION=$published"
+if [[ -d /fixture/compute ]]; then
+    active=$(systemctl show real-agent-control -p WorkingDirectory --value)
+    runuser -u "$RUNTIME_USER" -- env PYTHONPATH="$active" RA_SITE_PROFILE="$active/deployment.toml" \
+        python3 -B -c 'from real_agent.local_docker import DockerAdapter, STANDARD_IMAGE; DockerAdapter().preflight(STANDARD_IMAGE)'
+    note 107 2 compile17 104
+    runuser -u "$WORKER_USER" -- sed -i s/17/29/ "$WORKER_WORKSPACES/496/mr-2/repo/check.cpp"
+    note 108 2 compile29 104
+    grep -q '"resumed":true' "$CONTROL_STATE/tasks/jobs/note-108/agent.stderr.log"
+    python3 - "$CONTROL_STATE" "$RUNTIME_ENVIRONMENTS" <<'COMPUTE'
+from pathlib import Path
+import hashlib, json, sys
+root, builds = map(Path, sys.argv[1:])
+for note, expected in ((107, "17"), (108, "29")):
+    result = json.loads((root / f"tasks/jobs/note-{note}/state.json").read_text())["result"]
+    sessions = result["metadata"]["compute_results"]
+    assert sessions and all(s["exit_code"] == 0 for s in sessions), sessions
+    assert len(sessions) == 1, sessions
+    session = sessions[0]
+    log = builds / "496/mr-2/logs" / session["run_id"] / "stdout"
+    raw = log.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == session["log_sha256"]["stdout"]
+    assert ("REAL_RESULT=" + expected).encode() in raw and b"100% tests passed" in raw
+    print(f"RA_REHEARSAL_COMPUTE=note-{note} exit=0 output={expected} tests=1/1")
+build = builds / "496/mr-2/build"
+assert (build / "cmake/check").is_file()
+cpu, memory, pids = (build / "limits.txt").read_text().splitlines()
+quota, period = map(int, cpu.split())
+assert quota == period and int(memory) == 512 * 1024**2 and int(pids) == 96
+print(f"RA_REHEARSAL_CGROUP=cpu={cpu} memory={memory} pids={pids}")
+COMPUTE
+    active=$(systemctl show real-agent-control -p WorkingDirectory --value)
+    retention() {
+        runuser -u "$CONTROL_USER" -- env PYTHONPATH="$active" RA_SITE_PROFILE="$RA_SITE_PROFILE" \
+            python3 -B -m real_agent.retention "$@"
+    }
+    echo merged > /var/lib/ra-fixture/mr-2.state
+    retention --dry-run --project 496 --mr 2 | grep -q 'uncommitted'
+    echo opened > /var/lib/ra-fixture/mr-2.state
+    retention --legacy-builds | grep -q '496-mr-1'
+    clean="$WORKER_WORKSPACES/496/mr-3/repo"
+    runuser -u "$WORKER_USER" -- git -C "$clean" restore README.md
+    note 111 3 keep
+    result="$RUNTIME_HOME/results/496/mr-3/note-111/tally.csv"
+    test "$(cat "$result")" = 29
+    test -f "$RUNTIME_ENVIRONMENTS/496/mr-3/build/CMakeCache.txt"
+    # Prevent the Runtime account from removing an incomplete private batch.
+    # This injects a real filesystem error between journal creation and publication.
+    partial="$RUNTIME_HOME/results/496/mr-3/.note-112.pending"
+    install -d -m 0755 "$partial"  # Inventory can read it, Runtime cannot unlink its child.
+    touch "$partial/interrupted"
+    note 112 3 keep-fault
+    retry_result="$RUNTIME_HOME/results/496/mr-3/note-112/tally.csv"
+    test ! -e "$retry_result"
+    test "$(cat "$RUNTIME_ENVIRONMENTS/496/mr-3/build/run/tally.csv")" = 29
+    echo closed > /var/lib/ra-fixture/mr-3.state
+    retention --apply --project 496 --mr 3 | grep -q 'pending result delivery'
+    test -d "$clean"
+    rm "$partial/interrupted"
+    rmdir "$partial"
+    retention --retry-keep --project 496 --mr 3 | grep -q 'note-112/tally.csv'
+    inode=$(stat -c '%i' "$retry_result")
+    retention --retry-keep --project 496 --mr 3 | grep -q 'note-112/tally.csv'
+    test "$(stat -c '%i' "$retry_result")" = "$inode"
+    test "$(cat "$retry_result")" = 29
+    echo RA_KEEP_RETRY=ok
+    retention --dry-run --project 496 --mr 3 | grep -q 'MR data'
+    test -d "$clean"
+    systemctl start real-agent-retention.service
+    test ! -e "$clean"
+    test ! -e "$RUNTIME_ENVIRONMENTS/496/mr-3"
+    test "$(cat "$result")" = 29
+    echo RA_KEEP_SAVED_AND_BUILD_RETIRED=ok
+    test -e "$WORKER_WORKSPACES/496/mr-2/repo/.git"
+    echo opened > /var/lib/ra-fixture/mr-3.state
+    note 109 3
+    test -e "$clean/README.md"
+    echo merged > /var/lib/ra-fixture/mr-3.state
+    python3 -B - "$WEBHOOK_URL" <<'MERGE'
+import json, sys
+from urllib import request
+event = {"object_kind": "merge_request", "project": {"id": 496, "path_with_namespace": "lab/fixture"},
+         "object_attributes": {"action": "merge", "target_project_id": 496, "source_project_id": 496, "iid": 3}}
+headers = {"Content-Type": "application/json", "X-Gitlab-Token": "fixture-webhook",
+           "X-Gitlab-Event": "Merge Request Hook"}
+req = request.Request(sys.argv[1], json.dumps(event).encode(), headers)
+assert json.load(request.urlopen(req, timeout=10))["status"] == "queued"
+MERGE
+    for _ in {1..30}; do
+        [[ -e "$clean" || -e "$RUNTIME_ENVIRONMENTS/496/mr-3" ]] || break
+        sleep 1
+    done
+    test ! -e "$clean"
+    test ! -e "$RUNTIME_ENVIRONMENTS/496/mr-3"
+    test "$(cat "$result")" = 29
+    test "$(cat "$retry_result")" = 29
+    echo RA_KEEP_MERGE_WEBHOOK=ok
+    echo RA_REHEARSAL_RETENTION=ok
+fi
+real-agent-deploy dispatch all
 real-agent-deploy rollback
 check one
-note 103
+if [[ -d /fixture/compute ]]; then
+    test "$(cat "$result")" = 29
+    test "$(cat "$retry_result")" = 29
+fi
+test ! -e "$WORKER_HOME/cache/repos"
+test -d "$CONTROL_STATE/tasks/repos/496.git"
+test "$(cat "$legacy/local.txt")" = legacydirty
+test "$(runuser -u "$WORKER_USER" -- git -C "$legacy" show :local.txt)" = legacy
+test "$(cat "$RUNTIME_ENVIRONMENTS/496/mr-1/build/saved-output")" = 29
+if [[ -d /fixture/compute ]]; then
+    note 103 2 compile29 104
+else
+    note 103 2
+fi
 python3 -B - <<'PY'
-import os, sqlite3
+import json, os, sqlite3
 
 with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3?mode=ro", uri=True) as db:
-    assert db.execute("SELECT note_id, reply_note_id FROM tasks ORDER BY note_id").fetchall() == [
-        (101, 100), (102, 101), (103, 102)]
+    rows = db.execute("SELECT note_id, reply_note_id FROM tasks ORDER BY reply_note_id").fetchall()
+    notes = [101, 102, 104, 105, 106, 110]
+    if __import__("pathlib").Path("/fixture/compute").is_dir():
+        notes += [107, 108, 111, 112, 109]
+        for n in (111, 112):
+            receipt = json.loads(db.execute("SELECT result_json FROM tasks WHERE note_id=?", (n,)).fetchone()[0])
+            assert receipt["kept_results"] == [f"results/496/mr-3/note-{n}/tally.csv"], receipt
+    assert rows == [(note, 100 + i) for i, note in enumerate(notes + [103])], rows
 PY
 echo RA_REHEARSAL_ROLLBACK=ok

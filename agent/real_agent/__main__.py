@@ -10,6 +10,7 @@ Modes:
 
 from __future__ import annotations
 
+from pathlib import Path
 import argparse
 import logging
 from logging.handlers import WatchedFileHandler
@@ -156,8 +157,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     retention = executor.retention(store) if hasattr(executor, "retention") and not args.once else None
 
+    dispatch_file = None
+    if config.executor_name == "worker":
+        from .deployment import SETTINGS
+        dispatch_file = Path(SETTINGS["CONFIG_DIR"]) / "dispatch-project"
+
     def consumer(assigned_executor, *, reconcile):
-        return Worker(store=store, executor=assigned_executor, gitlab=gitlab, reconcile=reconcile,
+        return Worker(store=store, executor=assigned_executor, gitlab=gitlab, reconcile=reconcile, dispatch_file=dispatch_file,
                       poll_interval=config.poll_interval, max_attempts=config.max_attempts, dry_run=config.dry_run,
                       timeout_seconds=config.executor_timeout_seconds, workspace_manager=workspace_manager,
                       on_task_settled=retention.settled if retention else None)

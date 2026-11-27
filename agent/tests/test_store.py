@@ -53,6 +53,14 @@ class StoreTests(unittest.TestCase):
     def setUp(self):
         self.store = make_store()
 
+    def test_deployment_canary_preserves_other_projects_in_queue(self):
+        enqueue(self.store, note_id=1, project_id=98)
+        enqueue(self.store, note_id=2, project_id=496)
+        self.assertEqual(self.store.claim_next(3, 496).note_id, 2)
+        self.assertIsNone(self.store.claim_next(3, 496))
+        self.assertEqual(self.store.get_task(1).state, "queued")
+        self.assertEqual(self.store.claim_next(3).note_id, 1)
+
     def test_enqueue_is_idempotent_per_note(self):
         self.assertTrue(enqueue(self.store, note_id=1))
         self.assertFalse(enqueue(self.store, note_id=1))
