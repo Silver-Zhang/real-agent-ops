@@ -323,9 +323,9 @@ COMPUTE
             python3 -B -m real_agent.retention "$@"
     }
     echo merged > /var/lib/ra-fixture/mr-2.state
-    retention --dry-run --project 496 --mr 2 | grep -q 'uncommitted'
+    retention --dry-run --project 496 --mr 2 | grep -q 'MR data'
     echo opened > /var/lib/ra-fixture/mr-2.state
-    retention --legacy-builds | grep -q '496-mr-1'
+    test ! -e "$RUNTIME_STATE/legacy-builds.json"
     clean="$WORKER_WORKSPACES/496/mr-3/repo"
     runuser -u "$WORKER_USER" -- git -C "$clean" restore README.md
     note 111 3 keep
@@ -363,6 +363,13 @@ COMPUTE
     echo opened > /var/lib/ra-fixture/mr-3.state
     note 109 3
     test -e "$clean/README.md"
+    runuser -u "$WORKER_USER" -- sh -c 'printf "local edit\\n" >> "$1/README.md"' sh "$clean"
+    python3 -B - "$CONTROL_STATE/database/agent.sqlite3" <<'REVIEW'
+import sqlite3, sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE tasks SET state='needs_review' WHERE note_id=109 AND reply_note_id IS NOT NULL")
+REVIEW
     echo merged > /var/lib/ra-fixture/mr-3.state
     python3 -B - "$WEBHOOK_URL" <<'MERGE'
 import json, sys

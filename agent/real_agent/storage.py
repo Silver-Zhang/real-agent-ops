@@ -201,10 +201,6 @@ class StorageBudget:
                 if (not re.fullmatch(r"[1-9][0-9]{0,14}-mr-[1-9][0-9]{0,14}", record.parent.name)
                         or record.parent.is_symlink() or any(part.is_symlink() for part in (path, *path.parents)) or not path.is_dir()):
                     raise StorageExceeded("unsafe environment cache")
-                if self.shared_environments is not None and any(path.iterdir()):
-                    policy_file = self.root / "legacy-builds.json"
-                    if not policy_file.is_file() or record.parent.name in json.loads(policy_file.read_text()):
-                        continue
                 material = inventory(path, self.policy.max_entries)
                 base = self.shared_environments or self.root
                 target = {"path": str(path.relative_to(base)),

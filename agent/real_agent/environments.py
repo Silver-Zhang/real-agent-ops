@@ -80,17 +80,7 @@ class Environments:
                 except ValueError:
                     if record.parent not in self.quarantined:
                         raise
-        self.legacy_file = runtime.root / "legacy-builds.json"
         if self.data_root is not None:
-            if not self.legacy_file.exists():
-                legacy = []
-                for build in self.data_root.glob("*/mr-*/build"):
-                    key = f"{build.parent.parent.name}-{build.parent.name}"
-                    if ENV_KEY.fullmatch(key):
-                        with open_directory(build) as fd:
-                            if os.listdir(fd):
-                                legacy.append(key)
-                _write_json(self.legacy_file, sorted(legacy))
             for record in self.root.glob("*/environment.json"):
                 state = self.load(record.parent)
                 if state.get("keep_pending") and record.parent not in self.quarantined:
@@ -662,9 +652,7 @@ class Environments:
                     except (DockerError, OSError, ValueError, KeyError):
                         result["inventory_unavailable"] = True
                 return result
-            if action == "legacy-builds":
-                return {"builds": json.loads(self.legacy_file.read_text())}
-            if action not in ("workspace", "review-build", "retry-keep"):
+            if action not in ("workspace", "retry-keep"):
                 raise ValueError("unknown Runtime retention action")
             directory = self.directory(key)
             record = directory / "environment.json"
@@ -680,14 +668,6 @@ class Environments:
                 return self.finish_keep(directory, state)
             if state and state.get("keep_pending"):
                 return {"skip": "pending result delivery; retry keep before cleaning the build"}
-            if self.data_root is not None and not self.legacy_file.is_file():
-                return {"skip": "legacy build inventory unavailable; restart Runtime to inventory existing data"}
-            legacy = json.loads(self.legacy_file.read_text()) if self.legacy_file.exists() else []
-            if action == "review-build":
-                if key in legacy:
-                    legacy.remove(key)
-                    _write_json(self.legacy_file, legacy)
-                return {"reviewed": key}
             names = self.docker.labeled_environments() if hasattr(self.docker, "labeled_environments") else ()
             expected_name = "real-agent-env-" + hashlib.sha256(str(directory).encode()).hexdigest()[:24]
             if not state and expected_name in names:
@@ -696,9 +676,6 @@ class Environments:
             build = data / "build"
             if os.path.lexists(build) and (build.is_symlink() or not build.is_dir()):
                 return {"skip": "invalid build directory requires review"}
-            retained = key in legacy and build.exists() and any(build.iterdir())
-            if retained and apply:
-                return {"skip": "legacy build requires review before cleanup"}
             orphan = bool(state and (state["id"] or state["status"] in RUNNING or state["lease"] or state["name"] in names))
             if orphan and apply:
                 self.cleanup(directory, state, "temporary")
@@ -707,10 +684,7 @@ class Environments:
             size = slot_files(data, apply=apply)
             if data != directory:
                 size += slot_files(directory, apply=apply)
-            if apply and key in legacy:
-                legacy.remove(key)
-                _write_json(self.legacy_file, legacy)
-            result = {"bytes": size, "container": orphan, "retained_outputs": retained}
+            result = {"bytes": size, "container": orphan}
             if apply and self.data_root is not None:
                 root = self.runtime.storage.results_root
                 location = root / mr_path(key)

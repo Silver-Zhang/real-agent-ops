@@ -420,15 +420,9 @@ class Deployment:
         self.locate_worker_cache(release, apply=True)
         runtime_home = Path(self.site["paths"]["runtime_home"])
         account = self.site["accounts"]["runtime"]
-        # Create only as the Runtime owner. On returning to the old build policy,
-        # the next compatible activation must inventory all then-existing builds again.
-        inventory = self.runtime_environments.parent / "legacy-builds.json"
         if (release / "real_agent/compute_results.py").is_file():
             subprocess.run(["/usr/bin/mkdir", "-m", "0700", "-p", "--", runtime_home / "results"],
                            user=account["uid"], group=account["gid"], extra_groups=[], check=True)
-        elif inventory.exists():
-            subprocess.run(["/usr/bin/rm", "-f", "--", inventory], user=account["uid"], group=account["gid"],
-                           extra_groups=[], check=True)
         self.ctl("daemon-reload")
         self.start_unit(RUNTIME)
         if (self.systemd / HTTPS).is_file():

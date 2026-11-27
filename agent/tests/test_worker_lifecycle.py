@@ -1089,7 +1089,7 @@ for event in events:
         self.assertEqual(self.store.get_task(1).reply_note_id, receipt)
         self.assertEqual(self.ingress.handle_payload(old_payload)[1]["status"], "duplicate")
 
-    def test_cleanup_recognizes_published_automatic_stash_and_protects_private_head(self):
+    def test_merge_cleanup_discards_local_branches_and_stashes(self):
         self.retention_fixture()
         self.retained_note(1, "thread")
         (self.source / "main.c").write_text("published C source\n")
@@ -1103,8 +1103,8 @@ for event in events:
         self.retained_note(2, "thread")
         self.metadata.merge_request_state.return_value = "merged"
         git("branch", "private", "refs/stash", cwd=self.source)
-        self.assertIn("unpublished Git history", self.retention.run(project=98, mr=1)["items"][0]["skip"])
-        git("branch", "-D", "private", cwd=self.source)
+        self.assertEqual(self.retention.run(project=98, mr=1)["items"][0]["kind"], "MR data")
+        self.assertTrue(self.source.exists())
         (self.backend.directory(2) / "source.tar").unlink()
         report = self.retention.run(project=98, mr=1, apply=True)["items"][0]
         self.assertTrue(report.get("applied"), report)
@@ -1299,6 +1299,7 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         outside.write_text("do not touch")
         (self.build / "link").symlink_to(outside)
         (self.build / "CMakeCache.txt").write_text("ordinary build state")
+        (self.runtime.root / "legacy-builds.json").write_text('["98-mr-1"]')
         activation = self.unit.activation.call.side_effect
         queued = note_payload(note_id=2, project_id=98, project_path="lab/synthetic", iid=1, discussion_id="thread",
                               body="@real-agent fixture follow-up")
@@ -1351,28 +1352,40 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.assertIn("MR is open", self.retention.run(project=98, mr=1, apply=True)["items"][0]["skip"])
         self.assertTrue(self.backend.artifact(2))
 
-    def test_mr_cleanup_preserves_unpushed_work_and_unconfirmed_delivery(self):
+    def test_close_clears_pending_review_and_uncommitted_files_and_keeps_receipts(self):
         self.retention_fixture()
-        self.retained_note(1, "thread", fail=True)
-        self.metadata.merge_request_state.return_value = "merged"
-        git("commit", "--allow-empty", "-qm", "unpublished", cwd=self.source)
-        local = git("rev-parse", "HEAD", cwd=self.source).stdout
-        result = self.retention.run(project=98, mr=1, apply=True)
-        self.assertIn("unpublished", result["items"][0]["skip"])
-        self.assertTrue(self.build.exists())
-        self.assertTrue(self.backend.artifact(1))
-        self.metadata.merge_request_state.return_value = "opened"
-        self.retention.run(project=98, mr=1, apply=True)
+        self.retained_note(1, "thread")
         self.retained_note(2, "thread")
-        self.assertEqual(git("rev-parse", "HEAD", cwd=self.source).stdout, local)
-
+        confirmed_reply = self.store.get_task(1).reply_note_id
+        git("commit", "--allow-empty", "-qm", "unpublished", cwd=self.source)
+        (self.source / "main.c").write_text("uncommitted edits")
+        (self.build / "CMakeCache.txt").write_text("ordinary build state")
+        journal = self.backend.directory(2)
+        (journal / "WORKSPACE-REVIEW.json").write_text('{}')
+        (journal / "state.json").write_text('{')
+        (self.control / "worker.stderr").write_text("stale handoff log")
+        workspace = self.identity().key
+        self.backend.blocked_workspaces.add(workspace)
         self.metadata.merge_request_state.return_value = "closed"
         with closing(self.store._connect()) as db:
-            db.execute("UPDATE tasks SET state='needs_review', send_target='replied', reply_note_id=NULL WHERE note_id=2")
-        result = self.retention.run(project=98, mr=1, apply=True)
-        self.assertIn("unconfirmed reply", result["items"][0]["skip"])
-        self.assertTrue(self.build.exists())
-        self.assertTrue(self.backend.artifact(2))
+            db.execute("UPDATE tasks SET state='needs_review' WHERE note_id=1")
+            db.execute("UPDATE tasks SET state='needs_review', send_target='replied', send_rejected=1, "
+                       "reply_note_id=NULL WHERE note_id=2")
+        self.assertEqual(self.mr_hook("close")[1]["status"], "queued")
+        self.assertFalse(self.store.claim_refused_delivery(2))
+        cleanup = self.retention.run(project=98, mr=1, apply=True)["items"][0]
+        self.assertTrue(cleanup.get("applied"), cleanup)
+        self.assertFalse(self.source.exists() or self.build.exists() or self.control.exists())
+        self.assertEqual({p.name for p in journal.iterdir()}, {"state.json"})
+        self.assertEqual(self.store.get_task(1).reply_note_id, confirmed_reply)
+        with closing(self.store._connect()) as db:
+            rows = db.execute("SELECT workspace_retired, send_target FROM tasks ORDER BY note_id")
+            self.assertEqual([tuple(row) for row in rows], [(1, None), (1, None)])
+        self.assertNotIn(workspace, self.backend.blocked_workspaces)
+        self.metadata.merge_request_state.return_value = "opened"
+        self.retention.run(project=98, mr=1, apply=True)
+        self.retained_note(3, "thread")
+        self.assertEqual(self.store.get_task(3).state, "replied")
 
     def test_close_webhook_cancels_active_task_and_finishes_queued_work(self):
         self.retention_fixture()

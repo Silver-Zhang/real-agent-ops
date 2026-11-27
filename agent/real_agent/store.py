@@ -505,7 +505,9 @@ class Store:
         try:
             return conn.execute("""UPDATE tasks SET state='sending', send_rejected=0, updated_at=?
                                    WHERE note_id=? AND state='needs_review' AND send_rejected=1
-                                   AND send_target IS NOT NULL AND reply_note_id IS NULL""",
+                                   AND send_target IS NOT NULL AND reply_note_id IS NULL
+                                   AND NOT EXISTS (SELECT 1 FROM workspace_cleanup c
+                                                   WHERE c.workspace_key=tasks.workspace_key)""",
                                 (utc_now(), note_id)).rowcount == 1
         finally:
             conn.close()

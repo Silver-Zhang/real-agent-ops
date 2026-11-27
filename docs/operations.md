@@ -72,25 +72,23 @@ sudo journalctl -u real-agent-control.service -u real-agent-runtime.service --si
 
 ## 清理与恢复
 
-磁盘空间不足时，分别检查构建目录、缓存和任务日志的占用。清理前与项目负责人核对使用情况。保留未发送回复、未提交改动及归属不明的任务目录。
+磁盘空间不足时，分别检查构建目录、缓存和任务日志的占用。清理前与项目负责人核对使用情况。MR 打开期间保留未发送回复和未提交改动。
 
 重启、切换发布或回退前，排空 Worker 和 Runtime 租约，并核对待发送回复。继续使用当前任务库和回执。 [部署与回退](deployment.md)
 
 ### MR 与发布的留存
 
-MR 合并或关闭后，Agent 自动回收干净的检出、会话、执行日志和普通 `build/`，包括 CMake 缓存与二进制。日常定时任务补查遗漏事件。活动任务、待确认回复或发布、未提交改动以及未完成的结果保存都会阻止回收。Control 保留评论 ID、回复 ID、发布回执和已交付结果的路径。
+GitLab 确认 MR 合并或关闭后，Agent 取消在途任务，确认执行进程停止后自动清理本机检出、OpenCode 会话、执行日志和 `build/`。本机未提交的改动和未推送的提交也随检出删除。历史任务的待复核状态留在任务库，未确认的回复停止重送。Control 保留评论 ID、已确认的回复 ID、发布回执和已交付结果的路径。GitLab 讨论里的提问和回复可继续查阅。日常定时任务补查遗漏事件。
 
 需要长期保留的文件，由 Agent 在计算结束时一次选齐，例如 `ra-compute keep run/tally.csv report.pdf`。管理员可在 `<runtime_home>/results/<项目>/mr-<iid>/note-<评论 ID>/` 按文件名取回。整个批次写完后才对外可见，重复保存同一批次会返回原路径。该目录由 Runtime 账号管理，独立于 MR 清理和构建缓存回收。大文件保存时需为原件和交付副本同时预留空间。
 
 以下命令在当前发布目录以 Control 账号运行，使用该站点的 `RA_SITE_PROFILE`。将项目和 MR 编号换成实际值。
 
 ```bash
-python3 -m real_agent.retention --legacy-builds
 python3 -m real_agent.retention --dry-run --project 98 --mr 889
 python3 -m real_agent.retention --retry-keep --project 98 --mr 889
-python3 -m real_agent.retention --review-build --project 98 --mr 889
 ```
 
-首次启用时，Runtime 登记已有的非空 `build/`。管理员用 `--legacy-builds` 查看清单，确认旧产物已另行保存或可以删除，再用 `--review-build` 解除该 MR 的保护。此命令仅更新清单，下次自动清理仍会检查 MR 状态与未完成的工作。保存中断时保留原文件，Runtime 启动时重试。也可排除磁盘空间或权限问题后执行 `--retry-keep`，成功时返回路径并更新原任务回执。
+结果保存完成后即可回收原文件。保存中断时 Runtime 保留选中的文件并在启动时重试。也可排除磁盘空间或权限问题后执行 `--retry-keep`，成功时返回路径并更新原任务回执。
 
 发布切换与历史发布清理分开安排。常态保留当前版和上一可用版。先核对 `deployment/previous`、`pending`、在用进程、后续构建引用的 Worker RootFS 及运维归档中的保留记录。独立检出和旧任务的源码证据随兼容版保留。共享对象仍有 MR 使用时保持原 pack。最后一个工作区释放后解除这份 pack 的保护，Git 可按正常维护周期重打包。为兼容回退保留的基线引用继续有效。

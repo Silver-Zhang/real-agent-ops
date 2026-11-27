@@ -33,7 +33,7 @@ class KeepTests(unittest.TestCase):
         self.build = self.data / "98/mr-889/build"
         self.legacy = self.data / "98/mr-891/build"
         self.legacy.mkdir(mode=0o700, parents=True)
-        (self.legacy / "old-result").write_text("needs review")
+        (self.legacy / "old-object.o").write_text("existing before startup")
         self.docker = FakeEnvironment()
         self.runtime = LocalRuntime(root / "runtime-state", self.docker,
                                    storage_policy=StoragePolicy.for_shared_workspace(site["resources"]["storage"]))
@@ -101,13 +101,14 @@ class KeepTests(unittest.TestCase):
     def test_process_kill_after_publish_reuses_complete_directory(self):
         self.interrupted(True)
 
-    def test_legacy_review_is_scoped_and_survives_restart(self):
-        self.assertEqual(self.env.retention("legacy-builds")["builds"], ["98-mr-891"])
+    def test_existing_build_uses_regular_cleanup_after_upgrade(self):
+        inventory = self.runtime.root / "legacy-builds.json"
+        self.assertFalse(inventory.exists())
+        inventory.write_text('["98-mr-891"]')  # Left behind by the previous release.
         self.env.close()
         self.env = self.start()
-        self.assertIn("legacy", self.env.retention("workspace", key="98-mr-891", apply=True)["skip"])
-        self.env.retention("review-build", key="98-mr-891")
-        self.assertTrue((self.legacy / "old-result").is_file())
+        self.assertGreater(self.env.retention("workspace", key="98-mr-891")["bytes"], 0)
+        self.assertTrue((self.legacy / "old-object.o").is_file())
         self.env.retention("workspace", key="98-mr-891", apply=True)
         self.assertFalse(self.legacy.parent.exists())
         self.assertTrue(self.build.is_dir())
@@ -121,13 +122,8 @@ class KeepTests(unittest.TestCase):
         self.assertFalse(self.dest.exists())
         self.assertIn("pending", self.env.retention("workspace", key=self.key, apply=True)["skip"])
 
-    def test_missing_legacy_inventory_prevents_deletion(self):
-        self.env.legacy_file.unlink()
-        self.assertIn("inventory unavailable", self.env.retention("workspace", key="98-mr-891", apply=True)["skip"])
-        self.assertTrue((self.legacy / "old-result").is_file())
-
     def test_invalid_selection_and_disk_budget_keep_originals(self):
-        (self.build / "link").symlink_to(self.legacy / "old-result")
+        (self.build / "link").symlink_to(self.legacy / "old-object.o")
         for files in (["link"], ["../old-result"], ["."], ["/etc/passwd"], ["missing"], ["a", "run/a"]):
             self.assertIn("error", self.keep(*files))
         self.assertNotIn("keep_pending", self.env.load(self.env.directory(self.key)))

@@ -6,7 +6,6 @@ import json
 import logging
 from pathlib import Path
 import subprocess
-import tempfile
 import threading
 
 from . import evidence, worker_objects
@@ -15,7 +14,6 @@ from .local_runtime import _write_json
 from .retention_files import rotate_service_log, slot_files
 from .runtime_socket import RuntimeClient, RuntimeServer
 from .store import utc_now
-from .worker_source import stable_capture
 from .workspace import MergeRequestBaseline
 
 SOCKET = Path(SETTINGS["RETENTION_SOCKET"])
@@ -121,11 +119,12 @@ class Retention:
         with closing(self.store._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("""UPDATE tasks SET workspace_retired=1, materials_expired_at=COALESCE(materials_expired_at, ?),
-                          body='', reply_body=NULL, last_error=NULL,
+                          body='', reply_body=NULL, send_target=NULL, send_rejected=0,
+                          last_error=CASE WHEN state='needs_review' THEN last_error END,
                           result_json=NULLIF(json_patch('{}',json_object(
                             'kept_results',json_extract(result_json,'$.kept_results'),
                             'publication',json_extract(result_json,'$.publication'))),'{}')
-                          WHERE workspace_key=? AND state IN ('replied','simulated','failed')""", (stamp, workspace))
+                          WHERE workspace_key=? AND state IN ('replied','simulated','failed','needs_review')""", (stamp, workspace))
             db.execute("DELETE FROM sessions WHERE session_key=? OR session_key IN "
                        "(SELECT session_key FROM tasks WHERE workspace_key=?)", (workspace, workspace))
             db.execute("DELETE FROM workspaces WHERE workspace_key=?", (workspace,))
@@ -139,82 +138,59 @@ class Retention:
         for row in rows:
             note = row["note_id"]
             directory = self.manager.directory(note)
-            if directory.is_symlink() or self.manager.requires_review(directory):
-                raise ValueError("retained task requires review")
+            if directory.is_symlink():
+                raise ValueError("unsafe task directory")
             path = directory / "state.json"
             if path.is_symlink():
-                raise ValueError("invalid task journal")
+                continue
             try:
                 state = json.loads(path.read_text())
-                if not isinstance(state, dict) or "status" not in state:
-                    raise ValueError("invalid task journal")
-            except FileNotFoundError:
-                if directory.exists() and any(directory.iterdir()):
-                    raise ValueError("task materials have no journal")
+            except (FileNotFoundError, ValueError):
                 continue
-            if state["status"] not in ("completed", "interrupted"):
-                raise ValueError("task journal still active or needs review")
-            states[note] = state
+            if isinstance(state, dict):
+                states[note] = state
         return states
 
-    def clean_source(self, key, channel, states):
-        if any((channel / name).exists() for name in ("request.json", "seed.bundle", "job.sock", "worker.stdout", "worker.stderr")):
-            return "Worker handoff needs review"
-        pointer_path = channel / "workspace.json"
-        try:
-            _, src = self.launcher.paths(key)
-        except FileNotFoundError:
-            # A missing repo with an existing pointer or leftover slot is an
-            # incomplete workspace rather than a never-initialized one.
-            if pointer_path.exists() or self.launcher.activation.call("measure", key=key)["bytes"]:
-                return "workspace identity could not be confirmed"
-            return None
-        if not pointer_path.exists():
-            return "workspace has no verified pointer" if any(src.iterdir()) else None
-        try:
-            pointer = json.loads(pointer_path.read_text())
-            state = states.get(pointer["note"], {})
-            base = pointer["base"]
-            baseline = pointer.get("baseline") or state["request"]["baseline"]
-            project_id, iid = (int(part) for part in key.split("-mr-"))
-            if (baseline["project_id"], baseline["iid"], baseline["head_sha"]) != (project_id, iid, base):
-                raise ValueError("workspace baseline scope mismatch")
-            profile = pointer.get("source_profile", state.get("source_profile", "default"))
-            cache = self.manager.repo_cache
-            repo = cache.repo_path(MergeRequestBaseline(**baseline).cache_project_id)
-            entries, pins = evidence.baseline_tree(cache, repo, base, profile)
-            info = src.stat()
-            with evidence.capture_lock, tempfile.TemporaryFile(dir=self.manager.jobs) as archive:
-                stable_capture(src, expected=(info.st_dev, info.st_ino), git_dir=repo, base_sha=base,
-                               source_profile=profile, gitlinks=pins, clean=True, output=archive)
-                if not evidence.matches_baseline(archive, entries, pins, profile, base):
-                    return "workspace has uncommitted or untracked changes"
-        except FAILURES:
-            return "workspace cleanliness or unpublished Git history could not be confirmed"
-        return None
+    def release_shared_packs(self, pid, iid, states):
+        cache_projects = {pid}
+        for state in states.values():
+            try:
+                baseline = MergeRequestBaseline(**state["request"]["baseline"])
+            except (KeyError, TypeError, ValueError, RuntimeError):
+                continue
+            if (baseline.project_id, baseline.iid) == (pid, iid):
+                cache_projects.add(baseline.cache_project_id)
+        for project in cache_projects:
+            worker_objects.release_unused(self.manager.repo_cache.repo_path(project))
 
     def compact(self, row, state, stamp, kept=None):
         directory = self.manager.directory(row["note_id"])
         state = state or {}
         digest = state.get("archive_sha")
-        if not state.get("materials_expired_at") and state.get("evidence"):
-            candidate = state["evidence"]["source_sha256"]
+        evidence_record = state.get("evidence")
+        candidate = evidence_record.get("source_sha256") if isinstance(evidence_record, dict) else None
+        if (not state.get("materials_expired_at") and isinstance(candidate, str)
+                and len(candidate) == 64 and all(c in "0123456789abcdef" for c in candidate)):
             archive = directory.parent / ".source-archives" / candidate
             source = directory / "source.tar"
             if archive.exists() and source.exists() and source.samefile(archive):
                 digest = candidate
         directory.mkdir(exist_ok=True, mode=0o700)
-        publication = state.get("result", {}).get("metadata", {}).get("publication") or state.get("publication_receipt")
+        result = state.get("result")
+        result = result if isinstance(result, dict) else {}
+        metadata = result.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        publication = metadata.get("publication") or state.get("publication_receipt")
         receipt = {key: publication[key] for key in ("status", "branch", "commit", "draft_mr", "expected")
-                   if key in publication} if publication else {}
-        kept = kept or state.get("result", {}).get("metadata", {}).get("kept_results") or state.get("kept_results")
+                   if key in publication} if isinstance(publication, dict) else {}
+        kept = kept or metadata.get("kept_results") or state.get("kept_results")
         _write_json(directory / "state.json", {
             **({"kept_results": kept} if kept else {}),
             **({"publication_receipt": receipt} if receipt else {}),
             "status": "completed", "fingerprint": state.get("fingerprint"), "mr_cleaned_at": stamp,
             "archive_sha": digest, "request": {"task": {key: row[key] for key in
                 ("note_id", "project_id", "noteable_type", "noteable_iid", "discussion_id")}},
-            "result": {"status": state.get("result", {}).get("status", "failed"),
+            "result": {"status": result.get("status", "failed"),
                        "metadata": {"materials_removed": True}},
         })
         for path in directory.iterdir():
@@ -267,24 +243,13 @@ class Retention:
                     self.manager.fence(row["note_id"])
             if running or sending:
                 return {**item, "skip": "waiting for active task cancellation or delivery"}
-            if workspace in self.manager.blocked_workspaces or any(
-                    row["state"] == "needs_review" or row["send_target"] and row["reply_note_id"] is None for row in rows):
-                return {**item, "skip": "unconfirmed reply or task requires review"}
-
             self.launcher.require_quiescent(key)
             rows = [row for row in rows if row["state"] != "queued"]
             channel = self.control_state / "channels" / mr_path(key)
             states = self.journals(rows)
-            if phase != RETIRING:
-                reason = self.clean_source(key, channel, states)
-                if reason:
-                    return {**item, "skip": reason}
             compute = self.runtime("workspace", key=key)
             if compute.get("skip"):
                 return {**item, "skip": compute["skip"]}
-            if compute.get("retained_outputs"):
-                reason = self.confirmed_state(pid, iid, workspace, apply)
-                return {**item, "skip": reason or "legacy build requires review before cleanup"}
             worker = self.launcher.activation.call("measure", key=key)
             size = worker["bytes"] + compute["bytes"] + slot_files(channel)
             size += sum(slot_files(self.manager.directory(row["note_id"])) for row in rows)
@@ -304,16 +269,14 @@ class Retention:
                 return {**item, "skip": removed["skip"]}
             self.launcher.activation.call("retire", key=key)
             slot_files(channel, apply=True)
-            cache_projects = {MergeRequestBaseline(**baseline).cache_project_id for state in states.values()
-                              if (baseline := state.get("request", {}).get("baseline"))}
-            for project in cache_projects:
-                worker_objects.release_unused(self.manager.repo_cache.repo_path(project))
+            self.release_shared_packs(pid, iid, states)
             for row in rows:
                 note = row["note_id"]
                 kept = removed.get("kept_results", {}).get(f"note-{note}")
                 if kept:
                     self.store.record_kept_results(workspace, note, kept)
                 self.compact(row, states.get(note), observed, kept)
+            self.manager.blocked_workspaces.discard(workspace)
             if self.finish(workspace, observed):
                 self.notify(pid, iid)
             return {**preview, "applied": True}
@@ -322,15 +285,13 @@ class Retention:
 
     def run(self, *, project=None, mr=None, apply=False, build_action=None):
         with self.lock:
-            if build_action == "legacy-builds":
-                return self.runtime("legacy-builds")
             scopes, inventory = self.scopes(project, mr)
             if build_action is not None:
-                if build_action not in ("retry-keep", "review-build") or mr is None or project is None:
+                if build_action != "retry-keep" or mr is None or project is None:
                     raise ValueError("a project and MR are required for build maintenance")
                 key = f"{project}-mr-{mr}"
                 result = self.runtime(build_action, key=key)
-                if build_action == "retry-keep" and result.get("paths"):
+                if result.get("paths"):
                     note = int(Path(result["paths"][0]).parent.name.removeprefix("note-"))
                     self.store.record_kept_results(f"{project}:MergeRequest:{mr}", note, result["paths"])
                 return result
@@ -380,14 +341,13 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", action="store_true")
-    for action in ("legacy-builds", "review-build", "retry-keep"):
-        mode.add_argument("--" + action, dest="build_action", action="store_const", const=action)
+    mode.add_argument("--retry-keep", dest="build_action", action="store_const", const="retry-keep")
     parser.add_argument("--project", type=int)
     parser.add_argument("--mr", type=int)
     args = parser.parse_args()
     if args.mr is not None and args.project is None:
         parser.error("--mr requires --project")
-    if args.build_action in ("review-build", "retry-keep") and args.mr is None:
+    if args.build_action == "retry-keep" and args.mr is None:
         parser.error("build maintenance requires --project and --mr")
     result = RuntimeClient(SOCKET, expected_uid=control_uid()).call(
         "cleanup", project=args.project, mr=args.mr, apply=args.apply, build_action=args.build_action)
