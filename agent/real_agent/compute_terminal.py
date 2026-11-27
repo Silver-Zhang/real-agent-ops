@@ -77,6 +77,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list")
+    keep = commands.add_parser("keep", help="finish compute and save selected /build files as one result batch")
+    keep.add_argument("files", nargs="+", help="relative regular file paths under /build")
     commands.add_parser("info", help="show the compute image, limits and available dependency support")
     commands.add_parser("prepare", help="prepare the pinned dependency files without opening a container")
     commands.add_parser("sources", help="list this project's approved software sources")
@@ -98,6 +100,9 @@ def main():
     attach.add_argument("--offset", type=int, default=0)
     attach.add_argument("--no-input", action="store_true", help="wait for output and exit status without sending input")
     args = parser.parse_args()
+    if args.command == "keep":
+        print("\n".join(request("keep", files=args.files)["paths"]))
+        return 0
     if args.command == "sources":
         print("\n".join(request("sources")["sources"]))
         return 0

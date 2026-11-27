@@ -42,7 +42,7 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| [compute_terminal.py](compute_terminal.py) | 实现 `ra-compute` 的终端命令 |
+| [compute_terminal.py](compute_terminal.py)、[compute_results.py](compute_results.py) | `ra-compute` 命令与结果保存 |
 | [dependencies.py](dependencies.py) | 准备固定的 Git 子模块和获准软件包 |
 | [runtime_socket.py](runtime_socket.py) | 提供 Runtime 的本地 socket 服务和客户端 |
 | [local_runtime.py](local_runtime.py) | 管理 Runtime 状态目录、所有者锁及历史计算任务恢复 |

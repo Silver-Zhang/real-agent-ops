@@ -123,6 +123,7 @@ class Retention:
             db.execute("""UPDATE tasks SET workspace_retired=1, materials_expired_at=COALESCE(materials_expired_at, ?),
                           body='', reply_body=NULL, last_error=NULL,
                           result_json=NULLIF(json_patch('{}',json_object(
+                            'kept_results',json_extract(result_json,'$.kept_results'),
                             'publication',json_extract(result_json,'$.publication'))),'{}')
                           WHERE workspace_key=? AND state IN ('replied','simulated','failed')""", (stamp, workspace))
             db.execute("DELETE FROM sessions WHERE session_key=? OR session_key IN "
@@ -192,7 +193,7 @@ class Retention:
             return "workspace cleanliness or unpublished Git history could not be confirmed"
         return None
 
-    def compact(self, row, state, stamp):
+    def compact(self, row, state, stamp, kept=None):
         directory = self.manager.directory(row["note_id"])
         state = state or {}
         digest = state.get("archive_sha")
@@ -206,7 +207,9 @@ class Retention:
         publication = state.get("result", {}).get("metadata", {}).get("publication") or state.get("publication_receipt")
         receipt = {key: publication[key] for key in ("status", "branch", "commit", "draft_mr", "expected")
                    if key in publication} if publication else {}
+        kept = kept or state.get("result", {}).get("metadata", {}).get("kept_results") or state.get("kept_results")
         _write_json(directory / "state.json", {
+            **({"kept_results": kept} if kept else {}),
             **({"publication_receipt": receipt} if receipt else {}),
             "status": "completed", "fingerprint": state.get("fingerprint"), "mr_cleaned_at": stamp,
             "archive_sha": digest, "request": {"task": {key: row[key] for key in
@@ -279,6 +282,9 @@ class Retention:
             compute = self.runtime("workspace", key=key)
             if compute.get("skip"):
                 return {**item, "skip": compute["skip"]}
+            if compute.get("retained_outputs"):
+                reason = self.confirmed_state(pid, iid, workspace, apply)
+                return {**item, "skip": reason or "legacy build requires review before cleanup"}
             worker = self.launcher.activation.call("measure", key=key)
             size = worker["bytes"] + compute["bytes"] + slot_files(channel)
             size += sum(slot_files(self.manager.directory(row["note_id"])) for row in rows)
@@ -303,16 +309,31 @@ class Retention:
             for project in cache_projects:
                 worker_objects.release_unused(self.manager.repo_cache.repo_path(project))
             for row in rows:
-                self.compact(row, states.get(row["note_id"]), observed)
+                note = row["note_id"]
+                kept = removed.get("kept_results", {}).get(f"note-{note}")
+                if kept:
+                    self.store.record_kept_results(workspace, note, kept)
+                self.compact(row, states.get(note), observed, kept)
             if self.finish(workspace, observed):
                 self.notify(pid, iid)
             return {**preview, "applied": True}
         except FAILURES as exc:
             return {**item, "skip": "cleanup requires retry or operator review", "error": type(exc).__name__}
 
-    def run(self, *, project=None, mr=None, apply=False):
+    def run(self, *, project=None, mr=None, apply=False, build_action=None):
         with self.lock:
+            if build_action == "legacy-builds":
+                return self.runtime("legacy-builds")
             scopes, inventory = self.scopes(project, mr)
+            if build_action is not None:
+                if build_action not in ("retry-keep", "review-build") or mr is None or project is None:
+                    raise ValueError("a project and MR are required for build maintenance")
+                key = f"{project}-mr-{mr}"
+                result = self.runtime(build_action, key=key)
+                if build_action == "retry-keep" and result.get("paths"):
+                    note = int(Path(result["paths"][0]).parent.name.removeprefix("note-"))
+                    self.store.record_kept_results(f"{project}:MergeRequest:{mr}", note, result["paths"])
+                return result
             output = [self.workspace(pid, iid, apply) for pid, iid in scopes]
             if project is None:
                 if inventory.get("unconfirmed"):
@@ -359,13 +380,17 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", action="store_true")
+    for action in ("legacy-builds", "review-build", "retry-keep"):
+        mode.add_argument("--" + action, dest="build_action", action="store_const", const=action)
     parser.add_argument("--project", type=int)
     parser.add_argument("--mr", type=int)
     args = parser.parse_args()
     if args.mr is not None and args.project is None:
         parser.error("--mr requires --project")
+    if args.build_action in ("review-build", "retry-keep") and args.mr is None:
+        parser.error("build maintenance requires --project and --mr")
     result = RuntimeClient(SOCKET, expected_uid=control_uid()).call(
-        "cleanup", project=args.project, mr=args.mr, apply=args.apply)
+        "cleanup", project=args.project, mr=args.mr, apply=args.apply, build_action=args.build_action)
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 

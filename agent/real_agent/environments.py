@@ -5,6 +5,7 @@ import base64
 import errno
 import hashlib
 import json
+import logging
 import os
 import stat
 import re
@@ -16,6 +17,7 @@ from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 
+from . import compute_results
 from .evidence import durable_bytes
 from .handoff import MAX_ARCHIVE_BYTES, unpack_source
 from .local_docker import COMPUTE_POLICY, ComputeLimits, DEFAULT_COMPUTE_LIMITS, DockerError, STANDARD_IMAGE
@@ -78,6 +80,24 @@ class Environments:
                 except ValueError:
                     if record.parent not in self.quarantined:
                         raise
+        self.legacy_file = runtime.root / "legacy-builds.json"
+        if self.data_root is not None:
+            if not self.legacy_file.exists():
+                legacy = []
+                for build in self.data_root.glob("*/mr-*/build"):
+                    key = f"{build.parent.parent.name}-{build.parent.name}"
+                    if ENV_KEY.fullmatch(key):
+                        with open_directory(build) as fd:
+                            if os.listdir(fd):
+                                legacy.append(key)
+                _write_json(self.legacy_file, sorted(legacy))
+            for record in self.root.glob("*/environment.json"):
+                state = self.load(record.parent)
+                if state.get("keep_pending") and record.parent not in self.quarantined:
+                    try:
+                        self.finish_keep(record.parent, state)
+                    except (OSError, RuntimeError, ValueError):
+                        logging.getLogger(__name__).warning("Result delivery for %s needs retry", record.parent.name)
         self.watcher = None
         if watch:
             self.watcher = threading.Thread(target=self.watch, daemon=True)
@@ -168,6 +188,47 @@ class Environments:
         if policy is not None:
             paths["/ra-packages"] = str(package_directory(directory.name, policy))
         return {"dependencies": paths}
+
+    def finish_keep(self, directory, state):
+        pending = state["keep_pending"]
+        if state["status"] not in ("paused", "destroyed") or state["lease"] is not None:
+            raise ValueError("stop the computing environment before saving results")
+        files = pending["files"]
+        if "sources" not in pending:
+            pending["sources"] = compute_results.source_identities(self.data_directory(directory) / "build", files)
+            self.save(directory, state)
+        paths = compute_results.publish(self.runtime.storage, directory.name, pending["note"], files, pending["sources"])
+        state["kept_results"] = {"note": pending["note"], "files": files, "paths": paths}
+        del state["keep_pending"]
+        self.save(directory, state)
+        return {"paths": paths}
+
+    def keep(self, directory, state, lease, files):
+        files = compute_results.selection(files)
+        if self.data_root is None or state["last_lease"] != lease:
+            raise ValueError("keep requires the current shared Runtime lease")
+        request = {"note": lease, "files": files}
+        saved = state.get("kept_results", {})
+        if saved.get("note") == lease:
+            if saved["files"] != files:
+                raise ValueError("a different selection was already saved for this comment")
+            return {"paths": saved["paths"]}
+        pending = state.get("keep_pending")
+        if pending and (pending["note"] != lease or pending["files"] != files):
+            raise ValueError("retry the original selection first")
+        if not state.get("keep_pending"):
+            if state["lease"] != lease or state["status"] != "running":
+                raise ValueError("keep requires an active compute task")
+            if any(key[0] == directory and terminal.thread.is_alive() for key, terminal in self.terminals.items()):
+                return {"error": "Wait for the running compute command to finish before keep."}
+            for name in files:
+                with compute_results.source_file(self.data_directory(directory) / "build", name):
+                    pass  # An invalid selection must not fence later compute tasks.
+            state["keep_pending"] = request
+            self.save(directory, state)
+        if state["lease"] == lease:
+            self.cleanup(directory, state, "temporary" if state["mode"] == "temporary" else "paused")
+        return self.finish_keep(directory, state)
 
     def compute_budget(self, overrides):
         ceiling = asdict(getattr(self.docker, "compute_limits", DEFAULT_COMPUTE_LIMITS))
@@ -276,6 +337,8 @@ class Environments:
             raise ValueError("compute admission blocked")
         if directory in self.quarantined:
             raise ValueError("environment requires operator review")
+        if (directory / "environment.json").exists() and self.load(directory).get("keep_pending"):
+            raise ValueError("pending result delivery protects the build")
         used = len(self.quarantined) + sum(
             path.parent != directory and self.load(path.parent)["status"] in RUNNING
             for path in self.root.glob("*/environment.json"))
@@ -370,8 +433,10 @@ class Environments:
                     self.docker.prepare_dependency_view(state["id"], mounts)
             state["status"] = "running"
             self.save(directory, state)
-        except Exception:
+        except Exception as exc:
             self.cleanup(directory, state, "temporary")
+            if isinstance(exc, DockerError):
+                logging.getLogger(__name__).warning("compute startup failed: %s", exc.diagnostic)
             raise ValueError("persistent environment startup failed") from None
         return self.summary(state)
 
@@ -449,6 +514,17 @@ class Environments:
                 if not (directory / "environment.json").exists():
                     return {"status": "absent", "lease": None}
             state = self.load(directory)
+            if action == "keep":
+                if directory in self.quarantined or fence.exists() or params.keys() != {"files"}:
+                    raise ValueError("keep unavailable")
+                try:
+                    return self.keep(directory, state, lease, params["files"])
+                except (OSError, ValueError, RuntimeError) as exc:
+                    if state.get("keep_pending"):
+                        return {"error": "Saving results is pending. Original build retained; retry keep with the same files."}
+                    if isinstance(exc, (FileNotFoundError, NotADirectoryError, OSError)):
+                        return {"error": "Select existing regular files under /build; links are refused."}
+                    return {"error": str(exc)}
             if action == "status":
                 return self.summary(state)
             if action == "report":
@@ -466,7 +542,12 @@ class Environments:
                                      "exit_code": observed.get("exit_code"), "source_sha256": binding["source_sha256"],
                                      "truncated": observed.get("truncated", False) or bool(terminal and terminal.truncated),
                                      "log_sha256": observed.get("log_sha256")})
-                return {"sessions": sessions}
+                report = {"sessions": sessions}
+                if state.get("keep_pending"):
+                    report["keep_pending"] = True
+                if state.get("kept_results", {}).get("note") == lease:
+                    report["kept_results"] = state["kept_results"]["paths"]
+                return report
             if action == "abort":
                 if state["last_lease"] != lease:
                     # This lease is fenced even if admission never reached the
@@ -581,7 +662,9 @@ class Environments:
                     except (DockerError, OSError, ValueError, KeyError):
                         result["inventory_unavailable"] = True
                 return result
-            if action != "workspace":
+            if action == "legacy-builds":
+                return {"builds": json.loads(self.legacy_file.read_text())}
+            if action not in ("workspace", "review-build", "retry-keep"):
                 raise ValueError("unknown Runtime retention action")
             directory = self.directory(key)
             record = directory / "environment.json"
@@ -591,20 +674,51 @@ class Environments:
                            for (path, _), deadline in self.waiting.items())
                     or state and state["lease"] and (not state["deadline"] or state["deadline"] > self.clock())):
                 return {"skip": "active or unconfirmed Runtime lease"}
+            if action == "retry-keep":
+                if not state or not state.get("keep_pending"):
+                    return {"paths": (state or {}).get("kept_results", {}).get("paths", [])}
+                return self.finish_keep(directory, state)
+            if state and state.get("keep_pending"):
+                return {"skip": "pending result delivery; retry keep before cleaning the build"}
+            if self.data_root is not None and not self.legacy_file.is_file():
+                return {"skip": "legacy build inventory unavailable; restart Runtime to inventory existing data"}
+            legacy = json.loads(self.legacy_file.read_text()) if self.legacy_file.exists() else []
+            if action == "review-build":
+                if key in legacy:
+                    legacy.remove(key)
+                    _write_json(self.legacy_file, legacy)
+                return {"reviewed": key}
             names = self.docker.labeled_environments() if hasattr(self.docker, "labeled_environments") else ()
             expected_name = "real-agent-env-" + hashlib.sha256(str(directory).encode()).hexdigest()[:24]
             if not state and expected_name in names:
                 return {"skip": "container ownership has no matching Runtime journal"}
+            data = self.data_directory(directory)
+            build = data / "build"
+            if os.path.lexists(build) and (build.is_symlink() or not build.is_dir()):
+                return {"skip": "invalid build directory requires review"}
+            retained = key in legacy and build.exists() and any(build.iterdir())
+            if retained and apply:
+                return {"skip": "legacy build requires review before cleanup"}
             orphan = bool(state and (state["id"] or state["status"] in RUNNING or state["lease"] or state["name"] in names))
             if orphan and apply:
                 self.cleanup(directory, state, "temporary")
             if apply:
                 self.waiting = {ticket: deadline for ticket, deadline in self.waiting.items() if ticket[0] != directory}
-            data = self.data_directory(directory)
             size = slot_files(data, apply=apply)
             if data != directory:
                 size += slot_files(directory, apply=apply)
-            return {"bytes": size, "container": orphan}
+            if apply and key in legacy:
+                legacy.remove(key)
+                _write_json(self.legacy_file, legacy)
+            result = {"bytes": size, "container": orphan, "retained_outputs": retained}
+            if apply and self.data_root is not None:
+                root = self.runtime.storage.results_root
+                location = root / mr_path(key)
+                if location.exists():
+                    result["kept_results"] = {batch.name: [str(p.relative_to(root.parent)) for p in sorted(batch.iterdir())]
+                                              for batch in location.iterdir() if LEASE.fullmatch(batch.name)
+                                              and batch.is_dir() and not batch.is_symlink()}
+            return result
 
     def close(self):
         self.closed.set()

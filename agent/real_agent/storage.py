@@ -92,12 +92,16 @@ def inventory(root: Path, max_entries=None):
     return sorted(entries)
 
 
-def tree_bytes(path, limit):
+def tree_usage(path, limit):
     if not path.exists():
-        return 0
-    sizes = {(dev, inode): size for _, mode, size, _, dev, inode in inventory(path, limit)
-             if not stat.S_ISDIR(mode)}
-    return sum(sizes.values())
+        return 0, 0
+    entries = inventory(path, limit)
+    sizes = {(dev, inode): size for _, mode, size, _, dev, inode in entries if not stat.S_ISDIR(mode)}
+    return sum(sizes.values()), len(entries)
+
+
+def tree_bytes(path, limit):
+    return tree_usage(path, limit)[0]
 
 
 class StorageBudget:
@@ -105,6 +109,10 @@ class StorageBudget:
         self.root = Path(root)
         self.policy = policy or StoragePolicy()
         self.shared_environments = Path(shared_environments) if shared_environments else None
+
+    @property
+    def results_root(self):
+        return self.shared_environments.parent / "results"
 
     def environment_build(self, key):
         if self.shared_environments is None:
@@ -117,25 +125,38 @@ class StorageBudget:
             if any(path.is_symlink() for path in (self.shared_environments, *self.shared_environments.parents)):
                 raise StorageExceeded("unsafe shared environment root")
             free = min(free, shutil.disk_usage(self.shared_environments).free)
+            if self.results_root.exists():
+                free = min(free, shutil.disk_usage(self.results_root).free)
         return free
 
     def report(self):
         policy = self.policy
         cache_paths = [self.root / "cache", *(self.root / "environments").glob("*/build")]
         free = self.free_bytes()
-        total = tree_bytes(self.root, policy.max_entries)
+        roots = [self.root]
         if self.shared_environments is not None:
-            total += tree_bytes(self.shared_environments, policy.max_entries)
+            roots.extend((self.shared_environments, self.results_root))
             cache_paths.extend(path for path in self.shared_environments.glob("*/mr-*/build")
                                if not any(parent.is_symlink() for parent in (path, path.parent, path.parent.parent)))
+        total, remaining = 0, policy.max_entries
+        for root in roots:
+            size, count = tree_usage(root, remaining)
+            total += size
+            if remaining is not None:
+                remaining -= count
+                if remaining < 0:
+                    raise StorageExceeded("storage entry budget exceeded")
         return {"total_bytes": total, "cache_bytes": sum(tree_bytes(path, policy.max_entries) for path in cache_paths),
                 "free_bytes": free, "policy": asdict(policy),
                 "enforcement": "application sampling, not hard quota"}
 
     def check(self, task=None, reserve=0):
-        if (task is not None and self.policy.task_bytes is not None
-                and tree_bytes(Path(task), self.policy.max_entries) > self.policy.task_bytes):
-            raise StorageExceeded("task disk budget exceeded")
+        if task is not None and self.policy.task_bytes is not None:
+            used = tree_bytes(Path(task), self.policy.max_entries)
+            if self.shared_environments and Path(task).is_relative_to(self.shared_environments):
+                used += tree_bytes(self.results_root / Path(task).relative_to(self.shared_environments), self.policy.max_entries)
+            if used + reserve > self.policy.task_bytes:
+                raise StorageExceeded("task disk budget exceeded")
         if all(limit is None for limit in (self.policy.total_bytes, self.policy.cache_bytes, self.policy.max_entries)):
             if self.free_bytes() - reserve < self.policy.min_free_bytes:
                 raise StorageExceeded("insufficient free disk space")
@@ -171,6 +192,8 @@ class StorageBudget:
                                     "fingerprint": hashlib.sha256(json.dumps(material).encode()).hexdigest()})
         for record in sorted((self.root / "environments").glob("*/environment.json")):
             data = json.loads(record.read_text())
+            if data.get("keep_pending"):
+                raise StorageExceeded("pending result delivery protects build files")
             if data["status"] not in ("destroyed", "paused") or data["lease"] is not None:
                 raise StorageExceeded("unfinished environments protect all caches")
             path = self.environment_build(record.parent.name)
@@ -178,6 +201,10 @@ class StorageBudget:
                 if (not re.fullmatch(r"[1-9][0-9]{0,14}-mr-[1-9][0-9]{0,14}", record.parent.name)
                         or record.parent.is_symlink() or any(part.is_symlink() for part in (path, *path.parents)) or not path.is_dir()):
                     raise StorageExceeded("unsafe environment cache")
+                if self.shared_environments is not None and any(path.iterdir()):
+                    policy_file = self.root / "legacy-builds.json"
+                    if not policy_file.is_file() or record.parent.name in json.loads(policy_file.read_text()):
+                        continue
                 material = inventory(path, self.policy.max_entries)
                 base = self.shared_environments or self.root
                 target = {"path": str(path.relative_to(base)),

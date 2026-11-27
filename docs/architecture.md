@@ -17,6 +17,8 @@ Control 接收 GitLab 事件，检查项目和发起人，按评论 ID 登记任
 <runtime_home>/environments/<项目>/mr-<iid>/
   build/                             MR 打开期间复用的构建目录
   logs/                              计算输出及退出状态
+<runtime_home>/results/<项目>/mr-<iid>/
+  note-<评论 ID>/<文件名>             显式交付的结果，MR 清理后保留
 <release_home>/
   releases/<提交>/                   程序、Worker RootFS、公共指令和 Skills
   dependencies/                      已获准的构建依赖

@@ -88,6 +88,6 @@ test -n "$control" && test "$control" = "$runtime" &&
 sudo real-agent-deploy rollback
 ```
 
-正常回退读取 `<release_home>/deployment/previous/`。切换中断时优先使用 `pending/`。单独核对恢复到的提交，再按同一验收流程查服务和新评论。过程中继续使用当前任务库、回复回执、工作区和 build。
+正常回退读取 `<release_home>/deployment/previous/`。切换中断时优先使用 `pending/`。单独核对恢复到的提交，再按同一验收流程查服务和新评论。过程中继续使用当前任务库、回复回执、工作区和 build。已交付的 `results/` 独立保留。有结果正在保存时，先完成重试再切换。回退到旧版后再次启用新版，会重新登记当时的非空 build。
 
 若回退点已清理，先在隔离环境验证候选旧版能读取当前数据库与证据，再按完整发布流程恢复兼容版本。旧 SQLite 副本可能缺少新增回执，直接覆盖会造成状态回退或重复回复。

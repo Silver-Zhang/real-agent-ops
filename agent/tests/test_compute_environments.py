@@ -394,7 +394,9 @@ class EnvironmentTests(unittest.TestCase):
             self.call("acquire", seconds=0)
 
     def test_mr_retirement_removes_all_runtime_data_and_legacy_logs(self):
-        self.envs.data_root = self.root / "shared"
+        self.envs.close()
+        self.envs = Environments(self.runtime, self.docker, data_root=self.root / "shared",
+                                 watch=False, max_lease_seconds=300)
         (self.envs.data_root / "496/mr-1").mkdir(parents=True)
         self.call("acquire")
         self.call("open", session="test", argv=["/bin/echo", "recorded"], tty=False)
@@ -442,8 +444,9 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(self.call("release")["status"], "destroyed")
 
     def test_missing_build_is_recreated_without_a_container(self):
-        self.envs.data_root = self.root / "shared"
-        self.envs.shared_workspaces = self.root
+        self.envs.close()
+        self.envs = Environments(self.runtime, self.docker, shared_workspaces=self.root,
+                                 data_root=self.root / "shared", watch=False, max_lease_seconds=300)
         mr = self.envs.data_root / "496/mr-1"
         (mr / "logs").mkdir(parents=True)
         mr.chmod(0o700)

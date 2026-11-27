@@ -433,6 +433,15 @@ class Store:
         finally:
             conn.close()
 
+    def record_kept_results(self, workspace, note_id, paths):
+        conn = self._connect()
+        try:
+            conn.execute("UPDATE tasks SET result_json=json_set(coalesce(result_json,'{}'), "
+                         "'$.kept_results',json(?)) WHERE note_id=? AND workspace_key=?",
+                         (json.dumps(paths), note_id, workspace))
+        finally:
+            conn.close()
+
     def record_publication(self, note_id, receipt):
         """Reconcile a remote write without changing delivery state or reply ID."""
         conn = self._connect()

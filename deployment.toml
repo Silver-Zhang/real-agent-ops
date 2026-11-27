@@ -132,7 +132,7 @@ workspace_command_seconds = 300 # 独立旧工作区工具执行单次 Git 命�
 [resources.storage]
 task_start_reserve_mib = 16     # Control 接受任务时，需额外预留的磁盘空间；0 表示仅保留 min_free_mib
 min_free_mib = 1024          # 写入后需要保留的磁盘可用空间
-task_mib = 0                 # 每个 MR 的 Runtime 目录额度（含 build、终端日志）；以下四项为 0 时不限
+task_mib = 0                 # 每个 MR 的 Runtime 目录额度（含 build、日志和已交付结果，复制期间两份均计入）；以下四项为 0 时不限
 cache_mib = 0                # 缓存预算
 total_mib = 0                # Runtime 总存储预算
 max_entries = 0              # 存储目录允许的条目数

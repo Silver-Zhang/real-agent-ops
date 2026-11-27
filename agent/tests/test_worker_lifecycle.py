@@ -1298,6 +1298,7 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         outside = self.tmp / "keep"
         outside.write_text("do not touch")
         (self.build / "link").symlink_to(outside)
+        (self.build / "CMakeCache.txt").write_text("ordinary build state")
         activation = self.unit.activation.call.side_effect
         queued = note_payload(note_id=2, project_id=98, project_path="lab/synthetic", iid=1, discussion_id="thread",
                               body="@real-agent fixture follow-up")

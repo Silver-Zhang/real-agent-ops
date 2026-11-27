@@ -315,9 +315,11 @@ class WorkerExecutor:
             return {"image": self.compute_image, **self.environment("limits", **self.compute_limits),
                     "seconds_remaining": seconds,
                     "can_prepare_dependencies": bool(self.dependencies and self.dependencies.remotes and self.gitlinks)}
-        if (action not in ("open", "read", "write", "resize", "sessions", "fetch", "prepare")
+        if (action not in ("open", "read", "write", "resize", "sessions", "fetch", "prepare", "keep")
                 or set(message) & {"key", "lease", "archive", "image", "dependencies", "package_policy", "limits"}):
             raise ValueError("Worker operation refused")
+        if action == "keep" and (set(message) != {"files"} or task is None or task.mode != "live"):
+            raise ValueError("keep requires a live assignment and selected files")
         if action in ("read", "write", "resize", "sessions"):
             if time.monotonic() >= self.compute_deadline:
                 raise ValueError("Worker compute deadline reached")
@@ -588,6 +590,8 @@ class WorkerExecutor:
         seed_written = False
         start_confirmed = False
         body, session, compute, truncated_logs = "", None, [], []
+        kept_results = []
+        keep_pending = False
         reply_incomplete = False
         status = ExecutionStatus.FAILED
         error = "Worker execution failed"
@@ -728,16 +732,24 @@ class WorkerExecutor:
                 attempt("handoff-cleanup", retire_handoff)
             if self.lease_attempted:
                 def release():
+                    nonlocal keep_pending
                     if status is not ExecutionStatus.SUCCEEDED or cleanup or not self.lease_acquired:
                         state = self.environment("abort")
                     else:
                         state = self.environment("release")
                     if self.lease_acquired:
-                        compute.extend(self.environment("report")["sessions"])
+                        report = self.environment("report")
+                        compute.extend(report["sessions"])
+                        kept_results.extend(report.get("kept_results", []))
+                        keep_pending = report.get("keep_pending", False)
                     if state["lease"] is not None or state["status"] == "cleanup_blocked":
                         raise ValueError("compute lease release unconfirmed")
                 attempt("compute-release", release)
+            if keep_pending:
+                status, error, body = ExecutionStatus.FAILED, "result delivery pending; build retained for retry", ""
             if body and not cleanup:
+                if kept_results:
+                    body += "\n\n已保存的计算结果\n\n" + "\n".join("    " + path for path in kept_results)
                 if self.lease_attempted and not self.lease_acquired:
                     body += "\n\n本轮未能启动计算环境。请求的编译或测试尚未执行。"
                 if any(item["truncated"] for item in compute):
@@ -760,5 +772,7 @@ class WorkerExecutor:
                                          "compute_unavailable": self.lease_attempted and not self.lease_acquired,
                                          "truncated_worker_logs": truncated_logs,
                                          **({"reply_incomplete": True} if reply_incomplete else {}),
-                                         "compute_results": compute, **({"compute_dependencies": self.dependency_manifest}
+                                         "compute_results": compute,
+                                         **({"admission_reason": "keep_pending"} if keep_pending else {}),
+                                         **({"kept_results": kept_results} if kept_results else {}), **({"compute_dependencies": self.dependency_manifest}
                                                                      if self.dependency_manifest else {}), **unit_diagnostic})

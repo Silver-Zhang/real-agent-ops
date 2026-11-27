@@ -300,6 +300,7 @@ class Worker(threading.Thread):
             return
         # Only publish reply text explicitly recovered and verified by the Worker.
         reasons = {
+            "keep_pending": "计算结果尚未保存完成，原构建文件已保留，等待重试。",
             "backend_not_authorized": "所选执行后端未在本项目启用。",
             "baseline_changed": "MR 基线已变化，已保留原工作区。",
             "baseline_unverified": "当前 MR 源提交未经确认。",
@@ -354,6 +355,8 @@ def _result_json(result: ExecutionResult) -> str:
     value = result.as_dict()
     if result.metadata.get("history_source") == "gitlab-query":
         value["history_source"] = "gitlab-query"
+    if result.metadata.get("kept_results"):
+        value["kept_results"] = result.metadata["kept_results"]
     if "publication" in result.metadata:
         value["publication"] = result.metadata["publication"]
     if result.metadata.get("workspace_verified"):

@@ -140,6 +140,7 @@ def values(site, path=PROFILE, commit=None):
         "CONTROL_TASK_ROOT": Path(result["CONTROL_HOME"]) / "state/tasks",
         "WORKER_WORKSPACES": Path(result["WORKER_HOME"]) / "workspaces",
         "RUNTIME_STATE": Path(result["RUNTIME_HOME"]) / "runtime-state",
+        "RUNTIME_RESULTS": Path(result["RUNTIME_HOME"]) / "results",
         "RUNTIME_ENVIRONMENTS": Path(result["RUNTIME_HOME"]) / "environments",
         "RUNTIME_SOCKET": Path(result["RUNTIME_RUN"]) / "runtime.sock",
         "RELEASES": Path(result["RELEASE_HOME"]) / "releases",
