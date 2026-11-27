@@ -115,9 +115,30 @@ def sync_baseline(control, spec, deadline):
                               check=check, stdout=subprocess.PIPE, text=True, timeout=remaining(deadline))
 
     base = spec["base"]
-    git("fetch", "-q", "--no-tags", str(control / "seed.bundle"), "HEAD")
-    if git("rev-parse", "FETCH_HEAD").stdout.strip() != base:
-        raise ValueError("Worker baseline does not match seed")
+    use_bundle = True
+    if "object_owner" in spec:
+        from .sandbox_client import call
+        objects = Path(".git/objects")
+        shared = objects / "shared/pack"
+        shared.mkdir(parents=True, exist_ok=True)
+        # The trusted manager may insert immutable packs into this one directory.
+        subprocess.run(["/usr/bin/setfacl", "-m", f"u:{spec['object_owner']}:rwx", str(shared)],
+                       check=True, timeout=remaining(deadline))
+        installed = call({"kind": "install-objects"})
+        use_bundle = installed.get("bundle") is True
+        if not use_bundle:
+            if installed.get("installed") is not True:
+                raise ValueError("scoped Git objects unavailable")
+            alternate = objects / "info/alternates"
+            if spec["initialize"]:
+                with alternate.open("x") as stream:
+                    stream.write("shared\n")
+            if alternate.read_bytes() != b"shared\n" or git("cat-file", "-t", base).stdout.strip() != "commit":
+                raise ValueError("Worker shared baseline unavailable")
+    if use_bundle:
+        git("fetch", "-q", "--no-tags", str(control / "seed.bundle"), "HEAD")
+        if git("rev-parse", "FETCH_HEAD").stdout.strip() != base:
+            raise ValueError("Worker baseline does not match seed")
     if spec["initialize"]:
         git("checkout", "-q", "-b", "agent-work", base)
         return
@@ -178,22 +199,23 @@ def main():
         os.environ["RA_JOB_DEADLINE"] = str(deadline) if deadline is not None else "unlimited"
         report("REQUEST_LOADED")
         stage = "git"
-        initialize = spec["initialize"]
-        git_dir = Path(".git")
-        if initialize:
-            if any(Path.cwd().iterdir()):
-                raise ValueError("new Worker workspace is not empty")
-            subprocess.run(["git", "init", "-q"], check=True)
-        elif git_dir.is_symlink() or not git_dir.is_dir():
-            raise ValueError("existing Worker repository is missing")
-        report("GIT_INITIALIZED", reused=not initialize)
-        stage = "baseline"
-        if initialize or "advance" in spec:
-            sync_baseline(control, spec, deadline)
-        else:
-            subprocess.run(["git", "--no-replace-objects", "--git-dir=.git", "merge-base",
-                            "--is-ancestor", spec["base"], "HEAD"], check=True)
-        report("BASELINE_VERIFIED", source="seed" if initialize or "advance" in spec else "verified_ancestor")
+        if not spec.get("query_only"):
+            initialize = spec["initialize"]
+            git_dir = Path(".git")
+            if initialize:
+                if any(Path.cwd().iterdir()):
+                    raise ValueError("new Worker workspace is not empty")
+                subprocess.run(["git", "init", "-q"], check=True)
+            elif git_dir.is_symlink() or not git_dir.is_dir():
+                raise ValueError("existing Worker repository is missing")
+            report("GIT_INITIALIZED", reused=not initialize)
+            stage = "baseline"
+            if initialize or "advance" in spec:
+                sync_baseline(control, spec, deadline)
+            else:
+                subprocess.run(["git", "--no-replace-objects", "--git-dir=.git", "merge-base",
+                                "--is-ancestor", spec["base"], "HEAD"], check=True)
+            report("BASELINE_VERIFIED", source="seed" if initialize or "advance" in spec else "verified_ancestor")
         stage = "cli"
         returncode, timed_out = run_agent(spec, deadline)
         exit_code = int(returncode != 0)

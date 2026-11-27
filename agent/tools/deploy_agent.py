@@ -326,19 +326,90 @@ class Deployment:
         site_services = [unit for unit in (HTTPS, PROXY) if (self.systemd / unit).is_file()]
         self.ctl("stop", RUNTIME, LAUNCH, *site_services)
 
-    def start(self, release, timer_active, receipts):
-        self.ctl("daemon-reload")
+    def locate_worker_cache(self, release, *, apply):
+        """Carry the same pinned Git objects across switches in either direction."""
+        old = Path(self.site["paths"]["control_home"]) / "state/tasks/repos"
+        home = Path(self.site["paths"]["worker_home"])
+        current = home / "cache/repos"
+        # The rendered unit declares whether this release needs the execution-side cache.
+        expects_cache = release is not None and f"ReadWritePaths={home}\n" in (release / "units" / CONTROL).read_text()
+        source, target = (old, current) if expects_cache else (current, old)
+        uid = self.site["accounts"]["control"]["uid"]
+        gid = self.site["accounts"]["control"]["gid"]
+        undo = self.state / "worker-home.acl"
+        if not expects_cache and not undo.exists() and not os.path.lexists(current):
+            return
+        trusted(home.parent)
+        require(home.is_dir() and not home.is_symlink(), "invalid Worker home")
+        worker = self.site["accounts"]["worker"]
+        if not undo.exists():
+            require(home.stat().st_uid == worker["uid"] and not os.path.lexists(current.parent),
+                    "unrecognized Worker home or cache")
+            require(stat.S_IMODE(home.stat().st_mode) == 0o710 and home.stat().st_gid == worker["gid"],
+                    "Worker home must be enrolled before relocation")
+            acl = subprocess.check_output(["getfacl", "-cpn", "--", home], text=True).split()
+            require(set(acl) == {"user::rwx", f"user:{uid}:--x", f"user:{self.site['accounts']['runtime']['uid']}:--x",
+                                 "group::---", "mask::--x", "other::---"}, "unexpected Worker home grants")
+            if apply:
+                atomic_write(undo, subprocess.check_output(["getfacl", "-pn", "--", home]), 0o600)
+        if os.path.lexists(current.parent):
+            info = current.parent.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o711,
+                    "untrusted Worker cache parent")
+        if expects_cache and apply:
+            os.chown(home, 0, worker["gid"])
+            home.chmod(0o1710)
+            subprocess.run(["setfacl", "-m", f"u:{worker['uid']}:rwx", "--", home], check=True)
+            if not os.path.lexists(current.parent):
+                current.parent.mkdir(mode=0o700)
+                current.parent.chmod(0o711)
+            info = current.parent.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o711,
+                    "unexpected Worker cache parent after protection")
+        for path in (source, target):
+            if os.path.lexists(path):
+                info = path.lstat()
+                require(path.resolve(strict=True) == path and stat.S_ISDIR(info.st_mode)
+                        and info.st_uid == uid and not info.st_mode & 0o077, f"unexpected Git cache: {path}")
+        if release is None and source.exists() and not any(source.iterdir()):
+            source.rmdir()  # Empty cache from an unsuccessful first installation.
+        if source.exists():
+            require(not target.exists(), "both Git cache layouts exist; reconcile before switching")
+            parent = target.parent if target.parent.exists() else target.parent.parent
+            require(parent.resolve(strict=True) == parent and source.stat().st_dev == parent.stat().st_dev, "Git cache relocation requires the same filesystem")
+            if apply:
+                source.rename(target)
+                for parent in (source.parent, target.parent):
+                    fd = os.open(parent, os.O_DIRECTORY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+        elif apply and expects_cache and not target.exists():
+            target.mkdir(mode=0o700)
+            os.chown(target, uid, gid)
+        if apply and not expects_cache and undo.exists():
+            if current.parent.exists():
+                current.parent.rmdir()
+            subprocess.run(["setfacl", "--restore", undo], check=True)
+            undo.unlink()
+
+    def start_unit(self, unit):
         try:
-            self.ctl("start", RUNTIME)
+            self.ctl("start", unit)
         except subprocess.CalledProcessError:
-            # Upgrades and rollback can use up the Runtime start quota.
-            if self.ctl("show", "-p", "Result", "--value", RUNTIME) != "start-limit-hit":
+            if self.ctl("show", "-p", "Result", "--value", unit) != "start-limit-hit":
                 raise
-            self.ctl("reset-failed", RUNTIME)
-            self.ctl("start", RUNTIME)
+            self.ctl("reset-failed", unit)
+            self.ctl("start", unit)
+
+    def start(self, release, timer_active, receipts):
+        self.locate_worker_cache(release, apply=True)
+        self.ctl("daemon-reload")
+        self.start_unit(RUNTIME)
         if (self.systemd / HTTPS).is_file():
             self.ctl("start", HTTPS)
-        self.ctl("start", CONTROL)
+        self.start_unit(CONTROL)
         # A rollback can restore an earlier listen address. Use this release's
         # endpoint whenever it has a deployment snapshot.
         snapshot = release / "deployment.toml"
@@ -407,6 +478,8 @@ class Deployment:
                    if self.ctl("show", "-p", "UnitFileState", "--value", unit) == "enabled"]
         if enabled:
             self.ctl("disable", *enabled)
+        if (self.state / "worker-home.acl").exists():
+            self.locate_worker_cache(None, apply=True)
         self.restore(pending, meta)
         self.ctl("daemon-reload")
         shutil.rmtree(pending)
@@ -452,6 +525,7 @@ class Deployment:
             if current != wanted:
                 verify_release(current)
             self.quiescent()
+            self.locate_worker_cache(wanted, apply=False)
             if wanted == current:
                 print(f"Already running {current.name}")
                 return

@@ -23,6 +23,7 @@ ProtectSystem=strict
 ProtectHome=tmpfs
 PrivateTmp=yes
 ReadWritePaths=@CONTROL_STATE@
+ReadWritePaths=@WORKER_HOME@
 ReadWritePaths=-@DEPENDENCIES@
 MemoryMax=@RESOURCE_CONTROL_MEMORY_MIB@M
 CPUQuota=@RESOURCE_CONTROL_CPU_PERCENT@%

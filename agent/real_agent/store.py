@@ -433,6 +433,15 @@ class Store:
         finally:
             conn.close()
 
+    def record_publication(self, note_id, receipt):
+        """Reconcile a remote write without changing delivery state or reply ID."""
+        conn = self._connect()
+        try:
+            conn.execute("UPDATE tasks SET result_json=json_set(coalesce(result_json,'{}'), "
+                         "'$.publication',json(?)) WHERE note_id=?", (json.dumps(receipt), note_id))
+        finally:
+            conn.close()
+
     def begin_send(self, note_id: int, reply_body: str, *, target: str | None = None,
                    result_json: str | None = None, error: str | None = None) -> bool:
         """Persist the exact outgoing text and outcome before the first POST."""
@@ -653,7 +662,7 @@ class Store:
                 scope).fetchone()
             turns = conn.execute(
                 """SELECT note_id FROM tasks WHERE project_id=? AND noteable_type=? AND noteable_iid=?
-                   AND json_extract(result_json, '$.history_source') IS NULL
+                   AND COALESCE(json_extract(result_json, '$.history_source'), '') IN ('','gitlab-query')
                    AND workspace_retired=0 AND context_expired_at IS NULL AND materials_expired_at IS NULL
                    AND discussion_id=? AND (state='replied' OR (state='simulated' AND ?='dry_run')
                        OR (state='failed' AND json_extract(result_json, '$.workspace_verified')=1))

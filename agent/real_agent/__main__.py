@@ -70,7 +70,10 @@ def build_executor(config: Config, *, check_only=False) -> Executor:
         from .control_worker import build_worker_executor
         if config.workspace_root or config.repo_cache_root:
             raise ConfigError("Worker task manager owns Workspace roots")
-        return build_worker_executor(config, check_only=check_only)
+        if check_only:
+            return build_worker_executor(config, check_only=True)
+        from .worker_host import start_worker_host
+        return start_worker_host(config)
     if config.executor_name != "mock":
         raise ConfigError(
             f"executor {config.executor_name!r} is not available in this build; "
@@ -173,7 +176,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     stop = threading.Event()
     if config.executor_name == "worker":
         workers.extend(consumer(executor.new_consumer(), reconcile=False)
-                       for _ in range(executor.manager.max_workers - 1))
+                       for _ in range(executor.max_workers - 1))
 
     def _shutdown(signum, _frame):
         logging.getLogger(__name__).info("signal %s received, stopping", signum)
@@ -186,8 +189,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     server = AgentHTTPServer((config.listen_host, config.listen_port), ingress, store, config)
     maintenance = None
     if retention:
-        from .retention import serve
-        maintenance = serve(retention)
+        maintenance = retention.serve()
     for worker in workers:
         worker.start()
     server.timeout = 0.5
@@ -195,6 +197,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                                      config.listen_host, config.listen_port)
     try:
         while not stop.is_set():
+            if config.executor_name == "worker" and not executor.is_alive():
+                raise RuntimeError("Worker supervisor exited")
             server.handle_request()
     finally:
         server.server_close()

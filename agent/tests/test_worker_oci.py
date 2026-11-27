@@ -405,7 +405,8 @@ printf 'plain response from workspace %s' "$(pwd)"
         config = replace(make_config(allowed_projects=("98",), dry_run=True), task_root=str(self.tmp / "control-jobs"), worker_settings=settings)
         # The test release is owned by the invoking developer. The real binary
         # path, mode and digest checks, Control factory, Git, Runner and OCI run.
-        with (mock.patch.object(control_worker, "WORKER_ROOT", launcher.root / "worker-root"),
+        with (mock.patch.dict(control_worker.SETTINGS, WORKER_REPOS=str(self.tmp / "worker-repos")),
+              mock.patch.object(control_worker, "WORKER_ROOT", launcher.root / "worker-root"),
               mock.patch.object(control_worker, "trusted_path"), mock.patch.object(control_worker, "worker_uid", return_value=WORKER_UID),
               mock.patch.object(control_worker, "WORKER_WORKSPACES", "/fixture"),
               mock.patch.object(control_worker, "SystemWorker", return_value=launcher),

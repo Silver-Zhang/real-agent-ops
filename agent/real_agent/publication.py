@@ -1,5 +1,6 @@
-"""Publish a verified Worker patch from Control using a pinned Git lease."""
+"""Publish a verified Worker patch using a pinned Git lease."""
 from dataclasses import dataclass
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -43,6 +44,20 @@ class Publication:
         elif title is not None or description != "":
             raise PublicationRefused("Draft MR fields require Draft publication mode")
         return cls(message, paths, title, description)
+
+
+def check_scope(goal, mode, proposal):
+    """Only the assigning comment can grant a branch operation and file list."""
+    first = goal.lstrip().splitlines()[:1]
+    header = f"publish-{mode}: "
+    if not first or not first[0].startswith(header):
+        raise PublicationRefused(f"the assigning comment must begin with {header}and a JSON file list")
+    try:
+        files = json.loads(first[0][len(header):])
+        if not isinstance(files, list) or not set(proposal.files) <= {source_name(name) for name in files}:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise PublicationRefused("selected files are outside the assigning comment's publication scope") from None
 
 
 def _api(client, path, data=None):
@@ -104,15 +119,14 @@ def _git_commit(source, directory, proposal, branch, note):
             raise PublicationRefused("the Draft MR branch already exists")
         # The generated commit has the verified head as its sole parent. The
         # lease also guards against a concurrent rewind or branch creation.
-        _write_json(directory / "PUBLICATION-REVIEW.json", {"note": note, "branch": branch, "commit": commit})
+        _write_json(directory / "PUBLICATION-REVIEW.json", {"note": note, "project": source.mr.project_id, "mr": source.mr.iid,
+                                                         "branch": branch, "expected": expected, "commit": commit})
         try:
             pushed = git("push", "--porcelain", "--no-follow-tags", "--no-recurse-submodules",
                          f"--force-with-lease={ref}:{expected}", "origin", f"{commit}:{ref}", check=False)
         except (OSError, subprocess.SubprocessError):
             pass
         else:
-            if pushed.returncode == 0:
-                return commit
             if b"\t[rejected] (stale info)" in pushed.stdout:
                 (directory / "PUBLICATION-REVIEW.json").unlink()
                 raise PublicationRefused("the source or publication branch moved during push")
@@ -126,6 +140,33 @@ def _git_commit(source, directory, proposal, branch, note):
             (directory / "PUBLICATION-REVIEW.json").unlink()
             raise PublicationRefused("GitLab refused the branch update")
         raise PublicationRefused("branch moved during the push; inspect before retrying")
+
+
+def confirm_interrupted(cache, remote, intent, task, baseline):
+    """Read the registered remote after a crash. Never replay a push or create an MR."""
+    if (intent.get("note") != task["note_id"] or intent.get("project") != baseline.project_id
+            or baseline.project_id != baseline.source_project_id or intent.get("mr") != baseline.iid
+            or intent.get("branch") not in (baseline.source_branch, f"real-agent/note-{task['note_id']}")
+            or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", intent.get("commit", ""))):
+        return None
+    repo = cache.repo_path(baseline.cache_project_id)
+    ref = "refs/heads/" + intent["branch"]
+    cache._git(["check-ref-format", ref], cwd=repo)
+    if intent.get("expected") != (baseline.head_sha if intent["branch"] == baseline.source_branch else ""):
+        return None
+    with repo.with_suffix(".lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        observed = cache._git(["ls-remote", "--refs", remote, ref], cwd=repo).stdout.split()
+        if len(observed) != 2 or observed[1] != ref:
+            return None
+        if observed[0] != intent["commit"]:
+            cache._git(["fetch", "--no-tags", "--no-recurse-submodules", remote, ref], cwd=repo)
+            if (cache._rev_parse(repo, "FETCH_HEAD") != observed[0] or
+                    cache._git(["--no-replace-objects", "merge-base", "--is-ancestor", intent["commit"],
+                                observed[0]], cwd=repo, check=False).returncode):
+                return None
+    return {"status": "published", "branch": intent["branch"], "commit": intent["commit"],
+            "expected": intent["expected"]}
 
 
 def publish(client, source, directory, task, mode, proposal):

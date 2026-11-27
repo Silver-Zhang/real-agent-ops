@@ -1,8 +1,10 @@
-"""Broker-side lifecycle for a task-scoped system Worker unit."""
+"""Supervise a task-scoped Worker unit and its authorized capabilities."""
 from __future__ import annotations
 
+import errno
 import json
 import math
+import logging
 import os
 import re
 import shutil
@@ -16,7 +18,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import evidence
+from . import evidence, worker_objects
 from .agent_backend import IncompleteReply, backend_for
 from .environments import MODES
 from .deployment import SITE, SETTINGS, CONTROL_STATE, checked_worker_directory, mr_path
@@ -24,7 +26,7 @@ from .executor import ExecutionArtifacts, ExecutionResult, ExecutionStatus
 from .local_docker import STANDARD_IMAGE
 from .local_runtime import _write_json
 from .opencode import ModelGatewayRefused, model_gateway_failure
-from .publication import Publication, PublicationRefused
+from .publication import Publication, PublicationRefused, check_scope
 from .runtime_socket import MAX_FRAME, RuntimeClient, RuntimeServer, receive, send
 from .source_limits import check_source_profile
 from .storage import available_storage
@@ -231,6 +233,9 @@ class WorkerExecutor:
         self.lease_lock = threading.Lock()
         self.lease_attempted = self.lease_acquired = False
         self.publication = None
+        self.share_pending = False
+        self.fallback_seed = False
+        self.query_only = False
 
     def cancel(self):
         self.cancelled.set()
@@ -242,6 +247,28 @@ class WorkerExecutor:
         if self.cancelled.is_set():
             raise ValueError("Worker canceled")
         kind = message.pop("kind")
+        if self.query_only and kind not in ("provider", "discussions"):
+            return {"error": "workspace: none permits GitLab queries only"}
+        if kind == "install-objects":
+            with self.lease_lock:
+                if message or not self.share_pending:
+                    raise ValueError("no object installation pending")
+                self.share_pending = False
+                try:
+                    worker_objects.install(self.baseline, self.src, self.source_identity)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    # Separate bind mounts can have the same device number.
+                    control = self.launcher.control_path(self.key)
+                    self.publish_seed(control, self.jobs / self.lease)
+                    self.fallback_seed = True
+                    return {"bundle": True}
+                except (ValueError, RuntimeError) as exc:
+                    logging.getLogger(__name__).error("scoped object installation %s failed: %s (%s)", self.key,
+                                                      type(exc).__name__, getattr(exc, "errno", None))
+                    raise
+            return {"installed": True}
         if kind == "publish":
             if not task or task.mode != "live":
                 return {"error": "GitLab publication is disabled for this task"}
@@ -250,6 +277,7 @@ class WorkerExecutor:
             mode = message.pop("mode", None)
             try:
                 plan = Publication.parse(mode=mode, **message)
+                check_scope(json.loads(task.body)["current_goal"], mode, plan)
             except (PublicationRefused, TypeError) as exc:
                 return {"error": str(exc) if isinstance(exc, PublicationRefused) else "Invalid publication request"}
             with self.lease_lock:
@@ -373,6 +401,10 @@ class WorkerExecutor:
         context_data = json.loads(context.task.body)
         goal = context_data["current_goal"]
         lines = goal.splitlines()
+        if self.query_only:
+            return {"base": self.baseline.mr.head_sha, "goal": "\n".join(lines[1:]),
+                    "adapter": self.default_adapter, "initialize": False, "query_only": True,
+                    "previous_notes": context_data.get("previous_notes", [])}, "temporary", None
         header_lines = []
         prefixes = ("continue-note: ", "compute-mode: ", "agent-adapter: ")
         while lines and lines[0].startswith(prefixes):
@@ -508,6 +540,7 @@ class WorkerExecutor:
 
     def execute(self, context):
         task = context.task
+        self.query_only = json.loads(task.body)["current_goal"].splitlines()[:1] == ["workspace: none"]
         self.identity = WorkspaceIdentity(task.project_id, task.noteable_type, task.noteable_iid)
         if self.identity.noteable_type != "MergeRequest":
             return ExecutionResult(status=ExecutionStatus.FAILED, error="Worker currently supports MR workspaces")
@@ -515,7 +548,7 @@ class WorkerExecutor:
         self.lease = f"note-{task.note_id}"
         directory = self.jobs / self.lease
         try:
-            if self.source_profile != "default":
+            if not self.query_only and self.source_profile != "default":
                 self.gitlinks = evidence.baseline_gitlinks(self.baseline, source_profile=self.source_profile)
             if json.loads(task.body).get("workspace_reinitialized") == "repo":
                 self.policy(context, None)
@@ -563,9 +596,17 @@ class WorkerExecutor:
         try:
             if stdout_path.exists() or stderr_path.exists():
                 raise ValueError("pending Worker logs require review")
-            if existing is None or "advance" in spec:
-                self.publish_seed(control, directory)
-                seed_written = True
+            if not self.query_only and (existing is None or "advance" in spec):
+                release_root = Path(__file__).resolve().parents[1] / "worker-root"
+                shared = source / ".git/objects/shared"
+                if ((existing is None or shared.is_dir()) and isinstance(self.launcher, SystemWorker)
+                        and (release_root / "usr/bin/setfacl").is_file()
+                        and source.stat().st_dev == self.baseline.repo.stat().st_dev):
+                    spec["object_owner"] = os.getuid()
+                    self.share_pending = True
+                else:
+                    self.publish_seed(control, directory)
+                    seed_written = True
             if "advance" in spec:
                 _write_json(directory / "WORKSPACE-REVIEW.json", {
                     "reason": "baseline advancement not finalized", "slot": self.key,
@@ -676,11 +717,11 @@ class WorkerExecutor:
                         path.unlink()
                         evidence.sync_directory(control)
                     attempt("worker-log", retain)
-            if self.stopped and not cleanup:
+            if self.stopped and not cleanup and not self.query_only:
                 self.pending_pointer = control / "workspace.json", pointer
             if self.stopped:
                 def retire_handoff():
-                    if seed_written:
+                    if seed_written or self.fallback_seed:
                         (control / "seed.bundle").unlink()
                     (control / "request.json").unlink()
                     evidence.sync_directory(control)

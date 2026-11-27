@@ -75,3 +75,7 @@ sudo journalctl -u real-agent-control.service -u real-agent-runtime.service --si
 磁盘空间不足时，分别检查构建目录、缓存和任务日志的占用。清理前与项目负责人核对使用情况。保留未发送回复、未提交改动及归属不明的任务目录。
 
 重启、切换发布或回退前，排空 Worker 和 Runtime 租约，并核对待发送回复。继续使用当前任务库和回执。 [部署与回退](deployment.md)
+
+### MR 与发布的留存
+
+发布切换与历史发布清理分开安排。常态保留当前版和上一可用版。先核对 `deployment/previous`、`pending`、在用进程、后续构建引用的 Worker RootFS 及运维归档中的保留记录。独立检出和旧任务的源码证据随兼容版保留。共享对象仍有 MR 使用时保持原 pack。最后一个工作区释放后解除这份 pack 的保护，Git 可按正常维护周期重打包。为兼容回退保留的基线引用继续有效。

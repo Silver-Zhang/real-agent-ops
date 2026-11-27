@@ -8,8 +8,8 @@ import stat
 
 
 @contextmanager
-def open_directory(path):
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+def open_directory(path, *, traversal_only=False):
+    flags = (os.O_PATH if traversal_only else os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open("/", flags)
     try:
         for part in Path(path).absolute().parts[1:]:

@@ -67,10 +67,19 @@ def owned_slot(role, operation, key):
         home = base.parent if role != "control" else base.parent.parent
         for index, name in enumerate((*base.parts[1:], relative.parts[0]), start=1):
             system_path = index < len(home.parts) - 1
-            child = directory(parent, name, 0 if system_path else uid)
+            protected_home = role == "worker" and index == len(home.parts) - 1 and os.stat(
+                name, dir_fd=parent, follow_symlinks=False).st_uid == 0
+            if protected_home:
+                child = os.open(name, DIRECTORY, dir_fd=parent)
+                info = os.fstat(child)
+                if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o1770:
+                    os.close(child)
+                    raise ValueError("invalid protected Worker home")
+            else:
+                child = directory(parent, name, 0 if system_path else uid)
             os.close(parent)
             parent = child
-            if not system_path:
+            if not system_path and not protected_home:
                 mode = stat.S_IMODE(os.fstat(parent).st_mode)
                 expected = 0o710 if role == "worker" else 0o700
                 if mode != expected or "system.posix_acl_default" in os.listxattr(parent):

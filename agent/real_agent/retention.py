@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import threading
 
-from . import evidence
+from . import evidence, worker_objects
 from .deployment import SITE, SETTINGS, CONTROL_STATE, ENV_KEY, control_uid, mr_path
 from .local_runtime import _write_json
 from .retention_files import rotate_service_log, slot_files
@@ -121,7 +121,9 @@ class Retention:
         with closing(self.store._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("""UPDATE tasks SET workspace_retired=1, materials_expired_at=COALESCE(materials_expired_at, ?),
-                          body='', reply_body=NULL, result_json=NULL, last_error=NULL
+                          body='', reply_body=NULL, last_error=NULL,
+                          result_json=NULLIF(json_patch('{}',json_object(
+                            'publication',json_extract(result_json,'$.publication'))),'{}')
                           WHERE workspace_key=? AND state IN ('replied','simulated','failed')""", (stamp, workspace))
             db.execute("DELETE FROM sessions WHERE session_key=? OR session_key IN "
                        "(SELECT session_key FROM tasks WHERE workspace_key=?)", (workspace, workspace))
@@ -145,7 +147,9 @@ class Retention:
                 state = json.loads(path.read_text())
                 if not isinstance(state, dict) or "status" not in state:
                     raise ValueError("invalid task journal")
-            except (FileNotFoundError, ValueError):
+            except FileNotFoundError:
+                if directory.exists() and any(directory.iterdir()):
+                    raise ValueError("task materials have no journal")
                 continue
             if state["status"] not in ("completed", "interrupted"):
                 raise ValueError("task journal still active or needs review")
@@ -199,7 +203,11 @@ class Retention:
             if archive.exists() and source.exists() and source.samefile(archive):
                 digest = candidate
         directory.mkdir(exist_ok=True, mode=0o700)
+        publication = state.get("result", {}).get("metadata", {}).get("publication") or state.get("publication_receipt")
+        receipt = {key: publication[key] for key in ("status", "branch", "commit", "draft_mr", "expected")
+                   if key in publication} if publication else {}
         _write_json(directory / "state.json", {
+            **({"publication_receipt": receipt} if receipt else {}),
             "status": "completed", "fingerprint": state.get("fingerprint"), "mr_cleaned_at": stamp,
             "archive_sha": digest, "request": {"task": {key: row[key] for key in
                 ("note_id", "project_id", "noteable_type", "noteable_iid", "discussion_id")}},
@@ -290,6 +298,10 @@ class Retention:
                 return {**item, "skip": removed["skip"]}
             self.launcher.activation.call("retire", key=key)
             slot_files(channel, apply=True)
+            cache_projects = {MergeRequestBaseline(**baseline).cache_project_id for state in states.values()
+                              if (baseline := state.get("request", {}).get("baseline"))}
+            for project in cache_projects:
+                worker_objects.release_unused(self.manager.repo_cache.repo_path(project))
             for row in rows:
                 self.compact(row, states.get(row["note_id"]), observed)
             if self.finish(workspace, observed):

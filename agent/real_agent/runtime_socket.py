@@ -100,7 +100,9 @@ class _Handler(socketserver.BaseRequestHandler):
             runtime = self.server.runtime
             operation = message.pop("op")
             environments = getattr(runtime, "environments", None)
-            if operation == "environment" and environments is not None:
+            if operation == "health" and environments is not None and not message:
+                result = {"release": Path(__file__).resolve().parents[1].name}
+            elif operation == "environment" and environments is not None:
                 result = environments.call(**message)
             elif operation == "retention" and environments is not None:
                 result = environments.retention(**message)

@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 
 from real_agent.gitlab import GitLabClient
-from real_agent.publication import Publication, PublicationRefused, publish
+from real_agent.publication import Publication, PublicationRefused, check_scope, confirm_interrupted, publish
 from real_agent.worker_baseline import WorkerBaseline
 from real_agent.workspace import GitRepositoryCache, MergeRequestBaseline, WorkspaceIdentity
 from tests.gitsupport import Origin, git
@@ -65,6 +65,26 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(git("for-each-ref", "--format=%(refname:short)", "refs/heads", cwd=self.origin.bare).stdout.strip(),
                          self.origin.branch)
         self.assertEqual(self.writes, [])
+
+    def test_scope_and_recovery_after_a_successful_push_without_receipt(self):
+        plan = Publication.parse(mode="source", message="edit", files=["test[1].py"])
+        for denied in ("post a review", 'publish-source: ["other"]', 'publish-draft: ["test[1].py"]'):
+            with self.assertRaises(PublicationRefused):
+                check_scope(denied, "source", plan)
+        check_scope('publish-source: ["test[1].py"]\n@real-agent publish this file', "source", plan)
+        published = self.run_publish()
+        intent = json.loads((self.root / "PUBLICATION-REVIEW.json").read_text())
+        def confirmed():
+            return confirm_interrupted(self.source.cache, self.origin.url, intent, self.task, self.source.mr)
+        self.assertEqual(confirmed()["commit"], published["commit"])
+        git("fetch", self.origin.url, self.origin.branch, cwd=self.origin.work)
+        git("reset", "--hard", "FETCH_HEAD", cwd=self.origin.work)
+        tip = self.origin.commit({"later": "next"})
+        self.origin.push()
+        self.assertEqual(confirmed()["commit"], published["commit"])
+        self.assertEqual(git("rev-parse", self.origin.branch, cwd=self.origin.bare).stdout.strip(), tip)
+        git("update-ref", "refs/heads/" + self.origin.branch, self.base, cwd=self.origin.bare)
+        self.assertIsNone(confirmed())
 
     def test_draft_uses_agent_title_and_description_with_original_source_as_target(self):
         result = self.run_publish("draft", title="Exercise the new case", description="Verified with the focused test.")

@@ -19,9 +19,22 @@ for account_id in "${RA_WORKER_UID:?Worker UID required}" "${RA_WORKER_GID:?Work
     case "$account_id" in ''|0*|*[!0-9]*) exit 1;; esac
 done
 
+# The request is written by the supervisor and mounted read-only. An empty
+# bind hides the real MR tree even from a CLI that ignores its instructions.
+query=$(/usr/bin/setpriv --reuid="$RA_WORKER_UID" --regid="$RA_WORKER_GID" --clear-groups /usr/bin/python3 -I -c 'import json; print(int(json.load(open("/control/request.json")).get("query_only") is True))')
 exec /usr/bin/unshare --mount --pid --fork --kill-child --propagation private /bin/sh -ec '
     /usr/bin/mount -n -t proc -o ro,nosuid,nodev,noexec,subset=pid proc /proc
+    if [ "$3" = 1 ]; then
+        scratch=$(/usr/bin/mktemp -d /tmp/ra-query.XXXXXXXX)
+        for path in /workspace /build /home/agent; do
+            leaf="$scratch/${path##*/}"
+            /usr/bin/mkdir "$leaf"
+            /usr/bin/chmod 0777 "$leaf"
+            /usr/bin/mount --bind "$leaf" "$path"
+        done
+        cd /workspace
+    fi
     exec /usr/bin/setpriv --reuid="$1" --regid="$2" \
         --clear-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
         /usr/bin/python3 -B -s -P -m real_agent.worker_runner
-' bootstrap "$RA_WORKER_UID" "$RA_WORKER_GID"
+' bootstrap "$RA_WORKER_UID" "$RA_WORKER_GID" "$query"

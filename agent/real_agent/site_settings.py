@@ -143,6 +143,7 @@ def values(site, path=PROFILE, commit=None):
         "RUNTIME_ENVIRONMENTS": Path(result["RUNTIME_HOME"]) / "environments",
         "RUNTIME_SOCKET": Path(result["RUNTIME_RUN"]) / "runtime.sock",
         "RELEASES": Path(result["RELEASE_HOME"]) / "releases",
+        "WORKER_REPOS": Path(result["WORKER_HOME"]) / "cache/repos",
         "DEPENDENCIES": Path(result["RELEASE_HOME"]) / "dependencies",
         "RETENTION_SOCKET": Path(result["CONTROL_HOME"]) / "state/tasks/retention.sock",
     }.items():

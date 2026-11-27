@@ -51,6 +51,10 @@ test "$sha" = "$approved_sha" &&
 
 五份摘要均按旧版运行主机核对。Runtime 的 `95` 还引用 `/etc/real-agent-runtime-storage.json`。首次切换前，将旧策略的各项预算与 `resources.storage` 比对，并保留该 JSON 供回退。 [旧版文件校验清单](../agent/deploy/migrations/0599cab90f50ed83120a95a386cf18e685974bdd.json)
 
+## 从 fe9e6621 升级
+
+使用候选包中的 `deploy_agent.py` 及对应的 `site_settings.py` 安装运维入口。切换前确认旧项目缓存和 Worker 主目录在同一文件系统。升级工具在服务停止后将任务目录里的 `repos` 原地移动到 `<worker_home>/cache/repos`，保留原有对象及基线引用。Worker 主目录由 root 持有，sticky bit 和命名 ACL 保留账号访问权并保护缓存。原始 ACL 保存在部署目录中。回退会移回同一份缓存并还原 ACL。
+
 ## 切换
 
 维护开始前通知项目成员暂停发起任务。保持 Control 运行，等待已有任务及回复处理完成。记录当前提交和拟修改的配置。确认 Worker、计算租约和清理进程均已结束后，沿用上节参数执行。

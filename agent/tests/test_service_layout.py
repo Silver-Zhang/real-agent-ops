@@ -152,7 +152,8 @@ class DeploymentTests(unittest.TestCase):
         self.assertNotIn("worker", worker)
         self.assertEqual(deployment.WORKER_WORKSPACES, SLOT.rsplit("/", 1)[0])
         self.assertEqual(unit_file("real-agent-control.service")["ReadWritePaths"],
-                         [deployment.CONTROL_STATE, "-" + SETTINGS["DEPENDENCIES"]])
+                         [deployment.CONTROL_STATE, SETTINGS["WORKER_HOME"],
+                          "-" + SETTINGS["DEPENDENCIES"]])
         self.assertEqual(worker["backends"]["opencode"]["binary"], "RELEASE_MANAGED")
         for path in ("real-agent-runtime.service",
                      "prepare.sh rootfs", "prepare.sh project"):

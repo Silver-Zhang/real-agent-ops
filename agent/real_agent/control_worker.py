@@ -1,4 +1,4 @@
-"""In-process Control integration for an isolated system Worker."""
+"""Control admission and construction of the trusted Worker executor."""
 import hashlib
 import json
 import math
@@ -17,7 +17,7 @@ from .local_docker import ComputeLimits, STANDARD_IMAGE
 from .site_settings import COMPUTE_MINIMUMS
 from .opencode import OPENCODE_SHA256, worker_provider
 from .retention import Retention
-from .deployment import SITE, RUNTIME_UID, RUNTIME_SOCKET, WORKER_UID, WORKER_WORKSPACES, worker_uid
+from .deployment import SETTINGS, SITE, RUNTIME_UID, RUNTIME_SOCKET, WORKER_UID, WORKER_WORKSPACES, worker_uid
 from .runtime_socket import RuntimeClient
 from .source_limits import check_source_profile
 from .worker_execution import SystemWorker, WorkerExecutor
@@ -67,8 +67,10 @@ def configured_provider(name, entry):
 class ControlWorkerExecutor:
     name = "worker"
 
-    def __init__(self, manager, baseline_resolver=None):
+    def __init__(self, manager, baseline_resolver=None, *, projects=None, gitlab=None):
         self.manager = manager
+        self.projects = manager.projects if projects is None else projects
+        self.gitlab = manager.gitlab if gitlab is None else gitlab
         self.baseline_resolver = baseline_resolver
         self.active = None
         self.stopping = threading.Event()
@@ -80,12 +82,12 @@ class ControlWorkerExecutor:
         self.manager.task_store = store
 
     def new_consumer(self):
-        return ControlWorkerExecutor(self.manager, self.baseline_resolver)
+        return ControlWorkerExecutor(self.manager, self.baseline_resolver, projects=self.projects, gitlab=self.gitlab)
 
     def resolve_baseline(self, identity, context):
-        project = self.manager.projects.get(str(identity.project_id), {})
+        project = self.projects.get(str(identity.project_id), {})
         developer_members = project.get("allow_developer_members", False)
-        gitlab = self.manager.gitlab
+        gitlab = self.gitlab
         deadline = context.deadline_monotonic
         if developer_members and (
             identity.noteable_type != "MergeRequest"
@@ -232,7 +234,7 @@ def parse_settings(data, site):
         raise ConfigError("invalid root-managed Worker settings or project mapping") from None
 
 
-def build_worker_executor(config, *, check_only=False):
+def build_worker_executor(config, *, check_only=False, task_store=None):
     try:
         settings = config.worker_settings or read_settings(config.worker_config)
         timeout = config.executor_timeout_seconds
@@ -289,7 +291,7 @@ def build_worker_executor(config, *, check_only=False):
         manager = TaskManager(task_root, settings["projects"], runtime, factory, worker_workspace=True,
                               agent_commit=agent_commit, max_workers=resources["worker_policy"]["max_workers"], launcher=launcher,
                               gitlab=client,
-                              max_timeout=timeout)
+                              repo_cache_root=SETTINGS["WORKER_REPOS"], max_timeout=timeout, task_store=task_store)
         executor = ControlWorkerExecutor(manager)
         executor.retention = lambda store: Retention(store, manager, launcher, client, projects=config.allowed_projects)
         return executor

@@ -53,6 +53,7 @@ workspace = { group = "real-agent-workspace", gid = 978 } # 共享工作区的�
 config_dir = "/etc/real-agent-platform"        # 受限的 control.env、worker.json 和受管 gitconfig
 release_home = "/data/real-agent-compute"       # 程序发布、部署事务、依赖缓存
 control_home = "/data/real-agent-control"       # 任务库、通道、证据和回执
+# cache/repos 保存受信任的 Git 对象，workspaces 下按项目和 MR 隔离编辑现场。
 worker_home = "/data/real-agent-worker"         # 按项目和 MR 分配源码工作区
 runtime_home = "/data/real-agent-runtime"       # 运行状态和持久化构建目录
 runtime_run = "/run/real-agent-runtime"         # systemd 管理的 Runtime socket 目录

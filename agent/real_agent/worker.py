@@ -352,6 +352,10 @@ def _with_duration(result: ExecutionResult, elapsed_ms: int) -> ExecutionResult:
 
 def _result_json(result: ExecutionResult) -> str:
     value = result.as_dict()
+    if result.metadata.get("history_source") == "gitlab-query":
+        value["history_source"] = "gitlab-query"
+    if "publication" in result.metadata:
+        value["publication"] = result.metadata["publication"]
     if result.metadata.get("workspace_verified"):
         value["workspace_verified"] = True
     return json.dumps(value, ensure_ascii=False, sort_keys=True)

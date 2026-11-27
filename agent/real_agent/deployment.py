@@ -40,6 +40,8 @@ def checked_worker_directory(root, key, name, uid):
     target = root / relative / name
     for directory in (root.parent, root, root / relative.parent, root / relative, target):
         info = directory.lstat()
+        if directory == root.parent and stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o1770:
+            continue
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o027:
             raise ValueError("unsafe Worker directory")
     return target

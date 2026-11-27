@@ -16,8 +16,9 @@
 | [gitlab.py](gitlab.py) | 封装 GitLab API，包括成员、MR 和讨论 |
 | [store.py](store.py) | 用 SQLite 保存任务、会话与回复回执 |
 | [worker.py](worker.py) | 处理任务队列，向原讨论发送结果 |
-| [control_worker.py](control_worker.py) | 在 Control 中装配 systemd Worker、模型、项目和计算配置 |
-| [broker.py](broker.py) | 管理任务的准备、执行、恢复和收尾 |
+| [control_worker.py](control_worker.py) | 核验派单权限、MR 基线及 Worker 配置 |
+| [worker_host.py](worker_host.py) | 运行受信任的 Worker 管理进程，接收 Control 的派单和取消请求 |
+| [broker.py](broker.py) | Worker 侧的任务执行、持久记录及中断恢复 |
 | [executor.py](executor.py) | 定义执行器接口、结果和错误类型 |
 | [publication.py](publication.py) | 核验授权、补丁和源提交，再发布改动 |
 
@@ -28,9 +29,10 @@
 | [deployment.py](deployment.py) | 定义服务账号、工作区路径及目录检查 |
 | [workspace.py](workspace.py) | 管理 Git 工作区、基线和历史状态 |
 | [worker_slots.py](worker_slots.py) | 按服务账号创建 MR 目录和访问权限 |
+| [worker_objects.py](worker_objects.py) | 为 MR 安装只读的 Git 历史对象包 |
 | [worker_baseline.py](worker_baseline.py) | 校验 MR 提交并向 Worker 提供初始源码 |
 | [worker_launch.py](worker_launch.py) | 通过受限入口启动或停止指定 Worker 单元 |
-| [worker_execution.py](worker_execution.py) | 在 Control 管理单次 Worker 的生命周期和通信 |
+| [worker_execution.py](worker_execution.py) | 启动隔离的 Agent 进程，校验任务的计算、模型和发布请求 |
 | [worker_runner.py](worker_runner.py) | 在 Worker 中同步源码、调用后端并汇报执行结果 |
 | [agent_backend.py](agent_backend.py) | 构造 OpenCode 或文本后端的启动配置并解析输出 |
 | [sandbox_client.py](sandbox_client.py) | Worker 的任务通道客户端 |

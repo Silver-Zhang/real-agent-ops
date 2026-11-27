@@ -1168,7 +1168,8 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
             ActiveState="inactive", SubState="dead")
         def note(number, body, state="replied"):
             payload = note_payload(note_id=number, project_id=98, project_path="lab/synthetic", iid=1,
-                                   discussion_id="thread", body="@real-agent " + body)
+                                   discussion_id="thread", body=('publish-source: ["main.c"]\n' if number == 2 else "")
+                                   + "@real-agent " + body)
             self.assertEqual(self.ingress.handle_payload(payload)[1]["status"], "queued")
             self.assertTrue(self.consumer.process_one())
             self.assertEqual(self.store.get_task(number).state, state)
@@ -1188,6 +1189,19 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.assertFalse(self.consumer.process_one())
         self.assertEqual(len(transport.requests), 2)
         self.assertFalse((self.backend.directory(2) / "PUBLICATION-REVIEW.json").exists())
+        # A push succeeded immediately before its receipt was durably committed.
+        # Recovery must observe the branch once and release the source-write fence.
+        intent = self.backend.directory(2) / "PUBLICATION-REVIEW.json"
+        intent.write_text(json.dumps({"project": 98, "mr": 1, "note": 2, "branch": self.origin.branch,
+                                      "expected": before, "commit": sha}))
+        self.backend.task_store = self.store
+        reply_id = self.store.get_task(2).reply_note_id
+        self.backend.recover()
+        self.assertFalse(intent.exists())
+        self.assertEqual(self.backend.status(2)["publication_receipt"]["commit"], sha)
+        self.assertEqual(json.loads(self.store.get_task(2).result_json)["publication"]["expected"], before)
+        self.assertEqual(self.store.get_task(2).reply_note_id, reply_id)
+        self.assertEqual(len(transport.requests), 2)
         note(3, "Check the new version.")
         self.assertEqual(self.backend.status(3)["request"]["baseline"]["head_sha"], sha)
         self.consumer.dry_run = True

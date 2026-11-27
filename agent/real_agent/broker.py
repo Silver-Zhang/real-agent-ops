@@ -1,4 +1,4 @@
-"""Control task execution, durable task journals and recovery."""
+"""Trusted Worker task execution, durable journals and recovery."""
 from __future__ import annotations
 
 import base64
@@ -20,12 +20,20 @@ from . import evidence
 from .gitlab import GitLabError
 from .job_tools import recover_edits
 from .local_runtime import TERMINAL, _write_json
-from .publication import PublicationRefused, publish
+from .publication import PublicationRefused, check_scope, confirm_interrupted, publish
 from .storage import TASK_START_RESERVE_BYTES, StorageBudget, StorageExceeded, available_storage
 from .store import Store, Task
 from .worker_baseline import WorkerBaseline
 from .workspace import (GitRepositoryCache, MergeRequestBaseline, WorkspaceBaselineError,
                         WorkspaceGitError, WorkspaceIdentity, WorkspaceManager)
+
+
+def query_logs(directory):
+    digests = {}
+    for name in ("agent.stdout.log", "agent.stderr.log"):
+        with (directory / name).open("rb") as stream:
+            digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return digests
 
 
 def materials_removed(state):
@@ -62,7 +70,8 @@ class ActiveTask:
 class TaskManager:
     def __init__(self, root, projects, runtime_client, executor_factory, *, worker_workspace=True, agent_commit=None,
                  max_workers=SITE["resources"]["worker_policy"]["max_workers"],
-                 max_timeout=SITE["resources"]["worker_policy"]["executor_timeout_seconds"], launcher=None, gitlab=None):
+                 max_timeout=SITE["resources"]["worker_policy"]["executor_timeout_seconds"], launcher=None, gitlab=None,
+                 repo_cache_root=None, task_store=None):
         self.root, self.projects, self.client, self.factory = Path(root), projects, runtime_client, executor_factory
         self.agent_commit = agent_commit
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -79,7 +88,7 @@ class TaskManager:
         self.max_workers = max_workers
         self.max_timeout = max_timeout
         self.launcher, self.gitlab = launcher, gitlab
-        self.task_store = None
+        self.task_store = task_store
         self.blocked_workspaces = set()
         self.poisoned = False
         try:
@@ -88,7 +97,7 @@ class TaskManager:
             self.storage = None if worker_workspace else StorageBudget(self.root)
             self.repo_cache = self.manager = None
             if worker_workspace:
-                self.repo_cache = GitRepositoryCache(self.root / "repos")
+                self.repo_cache = GitRepositoryCache(repo_cache_root or self.root / "repos")
             else:
                 self.manager = WorkspaceManager(Store(str(self.root / "workspaces.sqlite3")),
                                                 workspace_root=self.root / "workspaces",
@@ -116,6 +125,26 @@ class TaskManager:
             if task:
                 identity = WorkspaceIdentity(task["project_id"], task["noteable_type"], task["noteable_iid"])
                 recover_edits(self.manager, identity, path.parent)
+            intent = path.parent / "PUBLICATION-REVIEW.json"
+            if task and self.repo_cache is not None and intent.is_file():
+                try:
+                    mr = MergeRequestBaseline(**state["request"]["baseline"])
+                    receipt = confirm_interrupted(self.repo_cache, self.projects[str(task["project_id"])]["remote"],
+                                                  json.loads(intent.read_text()), task, mr)
+                    if receipt:
+                        if receipt["branch"] != mr.source_branch:
+                            receipt["status"] = "partial"  # The branch alone cannot prove Draft MR creation.
+                        state["publication_receipt"] = receipt
+                        if state.get("result"):
+                            state["result"].setdefault("metadata", {})["publication"] = receipt
+                        _write_json(path, state)
+                        if self.task_store is not None:
+                            self.task_store.record_publication(task["note_id"], receipt)
+                        if receipt["status"] == "published":
+                            intent.unlink()
+                            evidence.sync_directory(path.parent)
+                except (OSError, ValueError, RuntimeError, KeyError):
+                    pass  # Unconfirmed effects remain fenced for review.
             if state["status"] == "cleanup_blocked" or self.requires_review(path.parent):
                 if self.repo_cache is not None and task:
                     self.blocked_workspaces.add(identity.key)
@@ -135,7 +164,8 @@ class TaskManager:
                     time.sleep(.1)
                     observed = self.client.call("status", run_id=run)
             state.update(status="interrupted", result=encode_result(ExecutionResult(
-                status=ExecutionStatus.FAILED, error="broker restarted; source/rescue retained, note not replayed")))
+                status=ExecutionStatus.FAILED, error="broker restarted; source/rescue retained, note not replayed",
+                metadata={"publication": state["publication_receipt"]} if state.get("publication_receipt") else {})))
             _write_json(path, state)
 
     def requires_review(self, directory):
@@ -215,6 +245,10 @@ class TaskManager:
             raise MaterialsExpired(state)
         try:
             task = state["request"]["task"]
+            if state.get("query_logs") and task["body"].splitlines()[:1] == ["workspace: none"]:
+                if state["query_logs"] != query_logs(directory):
+                    raise ValueError("query logs changed")
+                return {}, b""
             identity = WorkspaceIdentity(task["project_id"], task["noteable_type"], task["noteable_iid"])
             profile = state.get("source_profile", "default") if self.repo_cache is not None else None
             gitlinks = None
@@ -264,6 +298,7 @@ class TaskManager:
                 raise PublicationRefused("publication scope or Worker evidence could not be verified")
             if context.expired():
                 raise PublicationRefused("task deadline reached before publication")
+            check_scope(task["body"], *request)
             receipt = publish(self.gitlab, source, directory, task, *request)
         except PublicationRefused as exc:
             receipt = {"status": "failed", "reason": str(exc)}
@@ -419,11 +454,14 @@ class TaskManager:
             _write_json(directory / "state.json", state)
             active = self.active_tasks[task["note_id"]] = ActiveTask(identity.key)
         result = ExecutionResult(status=ExecutionStatus.FAILED, error="broker preparation failed")
+        query_only = self.repo_cache is not None and task["body"].splitlines()[:1] == ["workspace: none"]
         admitted = time.monotonic()
         source = self.manager
         workspace = None
         try:
-            if self.repo_cache is not None:
+            if query_only:
+                source = WorkerBaseline(self.repo_cache, self.repo_cache.repo_path(baseline.cache_project_id), baseline)
+            elif self.repo_cache is not None:
                 source = WorkerBaseline.prepare(self.repo_cache, identity, baseline, project["remote"])
             else:
                 workspace = self._prepare_legacy_workspace(identity, baseline, project["remote"])
@@ -433,7 +471,7 @@ class TaskManager:
             history = []
             session = None
             prior = request.get("prior", {})
-            reinitialized = self.reinitialize_missing_workspace(identity, task, prior.get("workspace_note"))
+            reinitialized = not query_only and self.reinitialize_missing_workspace(identity, task, prior.get("workspace_note"))
             if reinitialized:
                 prior = {"workspace_note": None, "discussion_notes": []}
                 state["workspace_reinitialized"] = True
@@ -523,7 +561,12 @@ class TaskManager:
                          ("EXECUTION-REVIEW.json", "BROKER-REVIEW.json", "CLEANUP-REVIEW.json"))
             try:
                 if blocked: raise ValueError("executor not quiescent")
-                if self.repo_cache is not None and source is None:
+                if query_only:
+                    if result.status is ExecutionStatus.SUCCEEDED:
+                        state["query_logs"] = query_logs(directory)
+                    result = replace(result, executor_session_id=None, metadata={**result.metadata,
+                                     "history_source": "gitlab-query"})
+                elif self.repo_cache is not None and source is None:
                     # Preparation ended before opening or changing a Worker slot.
                     # The task fails without evidence, but the next note can
                     # verify a fresh GitLab version after an ordinary fetch race.
@@ -545,7 +588,7 @@ class TaskManager:
                     with tools.lock if tools else nullcontext():
                         state["snapshot"], state["evidence"] = evidence.freeze(self.manager, identity, directory)
                 result = replace(result, metadata={**result.metadata,
-                                                   "evidence_verified": state.get("evidence") is not None,
+                                                   "evidence_verified": bool(state.get("query_logs")) or state.get("evidence") is not None,
                                                    "workspace_verified": state.get("evidence_source") == "worker"})
             except Exception:
                 state["artifact_error"] = "evidence freeze unavailable or unconfirmed"

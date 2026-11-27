@@ -154,6 +154,8 @@ check_unshared_entries() (
     local parent=$1 allowed=$2 path owner mode
     for path in "$parent"/*; do
         [[ $path == "$allowed" ]] && continue
+        if [[ $parent == "$worker_home" && $path == "$worker_home/cache" && ! -L $path &&
+              $(stat -c '%u:%a' -- "$path") == 0:711 ]]; then continue; fi
         [[ ! -L $path && ( -f $path || -d $path ) ]] || fail "unexpected unshared entry: $path"
         read -r owner mode < <(stat -c '%u %a' -- "$path")
         [[ $owner == 0 || $owner == "$WORKER_UID" ]] || fail "unexpected owner on unshared entry: $path"
@@ -175,7 +177,14 @@ if [[ ${1-} == enroll-owner ]]; then
         [[ $(id -u):$(id -g) == $WORKER_UID:$WORKER_GID ]] || fail "Worker credentials required"
         worker_home=$WORKER_HOME
         workspaces=$WORKER_WORKSPACES
-        check_traversal_dir "$worker_home"
+        if [[ $(stat -c '%u:%a' -- "$worker_home") == 0:1770 && ! -L $worker_home ]]; then
+            [[ $(getfacl -cpn -- "$worker_home" | sed '/^$/d' | sort) == "$(acl_text user::rwx \
+                "user:$WORKER_UID:rwx" "user:$CONTROL_UID:--x" "user:$RUNTIME_UID:--x" group::--- mask::rwx other::---)" ]] ||
+                fail "unexpected Worker home ACL"
+        else
+            check_traversal_dir "$worker_home"
+            setfacl -m "u:$CONTROL_UID:--x,u:$RUNTIME_UID:--x,g::---,o::---,m::--x" -- "$worker_home"
+        fi
         for parent in "$workspaces" "$workspaces/$3"; do
             if [[ ! -e $parent && ! -L $parent ]]; then mkdir -m 0700 -- "$parent"; fi
             check_traversal_dir "$parent"
@@ -183,7 +192,7 @@ if [[ ${1-} == enroll-owner ]]; then
         check_unshared_entries "$worker_home" "$workspaces"
         check_unshared_entries "$workspaces" "$workspaces/$3"
         check_unshared_entries "$workspaces/$3" ""
-        setfacl -m "u:$CONTROL_UID:--x,u:$RUNTIME_UID:--x,g::---,o::---,m::--x" -- "$worker_home" "$workspaces" "$workspaces/$3"
+        setfacl -m "u:$CONTROL_UID:--x,u:$RUNTIME_UID:--x,g::---,o::---,m::--x" -- "$workspaces" "$workspaces/$3"
         ;;
     runtime)
         [[ $(id -u):$(id -g) == $RUNTIME_UID:$RUNTIME_GID ]] || fail "Runtime credentials required"
