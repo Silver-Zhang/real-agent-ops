@@ -1,6 +1,6 @@
 # REAL Agent
 
-REAL Agent 是课题组 GitLab 代码仓库的工程协作助手。它帮助成员理解、审查和修改代码，并运行构建和测试。服务部署在 Server 29。
+REAL Agent 是课题组 GitLab 代码仓库的工程协作助手。它帮助成员理解、审查和修改代码，并运行构建和测试。部署主机、GitLab 地址和服务预算统一写在仓库根目录。[部署配置](deployment.toml)
 
 ## 快速开始
 
@@ -14,6 +14,7 @@ REAL Agent 是课题组 GitLab 代码仓库的工程协作助手。它帮助成�
 
 | 任务 | 文档 |
 | --- | --- |
+| 核对站点参数、资源上限和各项目的实际配置 | [配置参考](docs/configuration-reference.md) |
 | 检查服务状态，排查评论未回复 | [日常运维](docs/operations.md) |
 | 接入项目，配置成员权限和计算环境 | [项目接入与配置](docs/projects.md) |
 | 修改公共指令、后端配置或 Skills | [Agent 运行配置与工具](docs/agent-configuration.md) |

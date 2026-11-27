@@ -4,18 +4,22 @@
 
 ## 排查一条评论没有回复
 
-1. **检查投递。** 在项目或组的 Webhook 中找到对应的 Note Hook，查看状态码和响应正文。`ignored` 表示事件未入队，按 `reason` 检查项目、MR 或发起人权限。投递失败时先检查 Server 29 的服务状态。 [服务检查](#检查服务状态)
-2. **查询任务。** 响应为 `queued` 或 `duplicate` 时，在 Server 29 执行下方查询。用原评论链接中 `#note_<ID>` 的数字替换示例 ID。
+1. **检查投递。** 在项目或组的 Webhook 中找到对应的 Note Hook，查看状态码和响应正文。`ignored` 表示事件未入队，按 `reason` 检查项目、MR 或发起人权限。投递失败时先检查 Agent 主机的服务状态。 [服务检查](#检查服务状态)
+2. **查询任务。** 响应为 `queued` 或 `duplicate` 时，在 Agent 主机执行下方查询。用原评论链接中 `#note_<ID>` 的数字替换示例 ID。
 3. **核对回复。** 根据 `reply_note_id` 在原讨论定位回帖。字段为空时，按任务状态检查执行日志或发送记录。
 
 ```bash
 note_id=12345
-sudo python3 -I -B - "$note_id" <<'PY'
+release=$(systemctl show real-agent-control.service -p WorkingDirectory --value)
+state=$(python3 "$release/real_agent/site_settings.py" "$release/deployment.toml" get CONTROL_STATE)
+sudo python3 -I -B - "$note_id" "$state" <<'PY'
 import sqlite3
 import sys
 from contextlib import closing
 
-uri = "file:/data/real-agent-control/state/database/agent.sqlite3?mode=ro"
+from pathlib import Path
+
+uri = (Path(sys.argv[2]) / "database/agent.sqlite3").as_uri() + "?mode=ro"
 with closing(sqlite3.connect(uri, uri=True)) as db:
     row = db.execute(
         """SELECT note_id, project_path, noteable_iid, state, attempts,
@@ -43,20 +47,21 @@ PY
 
 ## 检查服务状态
 
-在 Server 29 执行。三个基础单元应显示 `active`，健康接口应返回 HTTP 200 和 `"status":"ok"`。Worker 实例随任务启动，队列空闲时可以没有活动实例。
+在 Agent 主机执行。三个基础单元应显示 `active`，健康接口应返回 HTTP 200 和 `"status":"ok"`。Worker 实例随任务启动，队列空闲时可以没有活动实例。
 
 ```bash
 systemctl is-active real-agent-control.service real-agent-runtime.service real-agent-worker-launch.socket
-health_url=$(sudo python3 -c 'import json; print(json.load(open("/etc/real-agent-platform/deployment.json"))["health_url"])')
+release=$(systemctl show real-agent-control.service -p WorkingDirectory --value)
+health_url=$(python3 "$release/real_agent/site_settings.py" "$release/deployment.toml" get HEALTH_URL)
 curl --fail --silent --show-error --max-time 5 "$health_url"
 sudo journalctl -u real-agent-control.service -u real-agent-runtime.service --since '30 minutes ago' --no-pager
 ```
 
-健康接口能确认 Control 响应和队列计数。Control 的应用日志在 `/data/real-agent-control/state/logs/service.log`。验收实际回复时，在批准的测试 MR 发一条新评论并查原讨论。[发布验收](deployment.md#验收)
+健康接口能确认 Control 响应和队列计数。Control 的应用日志在 `<control_home>/state/logs/service.log`。验收实际回复时，在批准的测试 MR 发一条新评论并查原讨论。[发布验收](deployment.md#验收)
 
 ## 查询任务日志
 
-任务目录是 `/data/real-agent-control/state/tasks/jobs/note-<ID>/`。查看 `agent.stderr.log` 中的错误，再用 `state.json` 核对执行阶段与发布版本。模型输出见 `agent.stdout.log`。共享日志时仅摘录相关的脱敏内容。
+任务目录是 `<control_home>/state/tasks/jobs/note-<ID>/`。查看 `agent.stderr.log` 中的错误，再用 `state.json` 核对执行阶段与发布版本。模型输出见 `agent.stdout.log`。共享日志时仅摘录相关的脱敏内容。
 
 | 问题 | 检查位置 |
 | --- | --- |

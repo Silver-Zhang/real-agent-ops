@@ -18,11 +18,11 @@ flowchart LR
 
 | 组件 | 入口和数据 |
 | --- | --- |
-| Control（997:983） | `real-agent-control.service`。在 `/data/real-agent-control/state/` 管理 SQLite 任务库、Git 基线、日志、任务证据及回复回执 |
-| Worker 启动器 | `real-agent-worker-launch.socket`。通过 `/run/real-agent-worker-launch.sock` 接收 Control 指定的 Worker 实例请求 |
-| Worker（993:979） | `real-agent-worker@.service`。在独立 RootFS 和网络中运行，在 `/data/real-agent-worker/workspaces/<项目>/mr-<IID>/` 保留 repo 和 home |
-| Runtime（994:981） | `real-agent-runtime.service`。通过 `/run/real-agent-runtime/runtime.sock` 接受计算请求。在 `/data/real-agent-runtime/environments/<项目>/mr-<IID>/` 保留 build 和日志 |
-| 完整发布 | `/data/real-agent-compute/releases/<完整提交>/`。root 管理同一版本的 Control、Runtime 程序和 Worker RootFS |
+| Control | `real-agent-control.service`。在 `<control_home>/state/` 管理 SQLite 任务库、Git 基线、日志、任务证据及回复回执 |
+| Worker 启动器 | `real-agent-worker-launch.socket`。通过 `paths.launcher_socket` 接收 Control 指定的 Worker 实例请求 |
+| Worker | `real-agent-worker@.service`。在独立 RootFS 和网络中运行，在 `<worker_home>/workspaces/<项目>/mr-<IID>/` 保留 repo 和 home |
+| Runtime | `real-agent-runtime.service`。通过 `<runtime_run>/runtime.sock` 接受计算请求。在 `<runtime_home>/environments/<项目>/mr-<IID>/` 保留 build 和日志 |
+| 完整发布 | `<release_home>/releases/<完整提交>/`。root 管理同一版本的 Control、Runtime 程序和 Worker RootFS |
 
 ## 任务与权限
 

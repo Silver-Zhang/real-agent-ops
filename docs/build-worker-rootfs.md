@@ -2,7 +2,7 @@
 
 首次安装或更新系统依赖时，在 Ubuntu 构建机准备 Ubuntu 24.04 amd64 根文件系统和锁定的 OpenCode 二进制。构建机需要 `mmdebstrap`、`ubuntu-keyring` 以及受信的 Ubuntu 软件源。以下命令使用已固定的 Ubuntu 签名快照，从发布锁读取 OpenCode 版本、下载地址和 SHA-256。 [OpenCode 发布锁](../agent/real_agent/opencode.lock.json)
 
-在构建机的管理员终端，从待发布提交的仓库根目录执行。
+在构建机的管理员终端，从已审查、由 root 管理的发布源码目录执行。使用另一份站点配置时，将 `RA_SITE_PROFILE` 指向 root 管理的绝对路径。
 
 ```bash
 set -eu
@@ -15,8 +15,9 @@ lock = json.load(open(sys.argv[1]))
 print(lock["version"], lock["archive_url"], lock["archive_sha256"], lock["binary_sha256"], sep="\t")
 PYCODE
 )
-install -d -m 0700 /data/real-agent-compute/build-inputs
-input=$(mktemp -d /data/real-agent-compute/build-inputs/worker-base.XXXXXXXX)
+release_home=$(python3 -I agent/real_agent/site_settings.py "${RA_SITE_PROFILE:-$PWD/deployment.toml}" get RELEASE_HOME)
+install -d -m 0700 "$release_home/build-inputs"
+input=$(mktemp -d "$release_home/build-inputs/worker-base.XXXXXXXX")
 snapshot=20261118T000000Z
 mirror="https://snapshot.ubuntu.com/ubuntu/$snapshot"
 
