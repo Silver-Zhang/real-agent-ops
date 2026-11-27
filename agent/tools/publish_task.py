@@ -43,7 +43,7 @@ def task_evidence(cfg, project, iid, note, paths):
                             (note, project, iid)).fetchone()
     if not record or type(record[3]) is not int or not cfg.project_allowed(record[0], project):
         raise ValueError("a confirmed live reply in the configured project is required")
-    directory = Path(cfg.worker_settings["root"]) / "jobs" / f"note-{note}"
+    directory = Path(cfg.task_root) / "jobs" / f"note-{note}"
     state = json.loads((directory / "state.json").read_bytes())
     meta = state["result"]["metadata"]
     baseline = MergeRequestBaseline(**state["request"]["baseline"])
@@ -164,12 +164,12 @@ def main():
         parser.error("root and positive project, MR, and note IDs required")
     try:
         cfg = Config.from_env(control_environment())
-        api = GitLab(cfg.gitlab_base_url, cfg.gitlab_token)
+        api = GitLab(cfg.gitlab_base_url, cfg.gitlab_token, timeout=cfg.http_timeout)
         baseline, author, reply, updates = task_evidence(cfg, args.project, args.mr, args.note,
                                                        approved_paths(args.paths))
-        if not GitLabClient(cfg.gitlab_base_url, cfg.gitlab_token).project_member_has_role(args.project, author):
+        if not GitLabClient(cfg.gitlab_base_url, cfg.gitlab_token, timeout=cfg.http_timeout).project_member_has_role(args.project, author):
             raise ValueError("the task author no longer has project Developer access")
-        with open("/run/lock/real-agent-publish.lock", "a") as lock:
+        with (Path(cfg.worker_config).parent / ".publish.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             print(json.dumps(draft(api, baseline, args.note, reply, updates, apply=args.apply), ensure_ascii=False))
     except (ValueError, RuntimeError, OSError, KeyError, TypeError, sqlite3.Error, tarfile.TarError) as exc:

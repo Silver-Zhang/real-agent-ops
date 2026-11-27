@@ -25,9 +25,9 @@ def make_config(**overrides: Any) -> Config:
         "gitlab_token": "test-token",
         "bot_username": "real-agent",
         "bot_user_id": 4242,
-        "allowed_projects": ("thu-real/RMC",),
+        "allowed_projects": ("lab/sample",),
         "allowed_author_ids": frozenset({7}),  # alice, the default author below
-        "allowed_sources": ("192.168.9.74/32", "127.0.0.1/32"),
+        "allowed_sources": ("192.0.2.42/32", "127.0.0.1/32"),
         "max_attempts": 3,
         "poll_interval": 0.05,
     }
@@ -44,7 +44,7 @@ def note_payload(
     *,
     note_id: int = 1001,
     project_id: int = 98,
-    project_path: str = "thu-real/RMC",
+    project_path: str = "lab/sample",
     noteable_type: str = "MergeRequest",
     iid: int = 893,
     discussion_id: str = DISCUSSION_A,

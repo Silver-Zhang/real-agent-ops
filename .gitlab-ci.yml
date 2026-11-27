@@ -10,7 +10,7 @@ stages: [validate, test, release]
   tags: [real-agent-linux]
   before_script:
     - apt-get update -qq
-    - DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git python3
+    - DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git python3 curl openssl systemd
 
 validate:
   extends: .linux
@@ -23,7 +23,7 @@ validate:
       done
       python3 -c 'import ast,pathlib; [ast.parse(p.read_bytes(), filename=str(p)) for p in (*pathlib.Path("agent").rglob("*.py"), pathlib.Path("agent/tools/git-credential-agent"))]'
       python3 -m json.tool agent/deploy/worker/worker.example.json >/dev/null
-    - cd agent && python3 -B -m unittest -v tests.test_deployment tests.test_service_layout
+    - cd agent && python3 -B -m unittest -v tests.test_deployment tests.test_service_layout tests.test_site_profile
 
 test:
   stage: test
@@ -58,7 +58,7 @@ release-archive:
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
-    - git archive --format=tar --output=agent.tar "$CI_COMMIT_SHA" agent/real_agent agent/tools agent/deploy
+    - git archive --format=tar --output=agent.tar "$CI_COMMIT_SHA" deployment.toml agent/real_agent agent/tools agent/deploy
     - printf '%s\n' "$CI_COMMIT_SHA" > RELEASE_COMMIT
     - sha256sum agent.tar > SHA256SUMS
     - test "$(git get-tar-commit-id < agent.tar)" = "$CI_COMMIT_SHA"

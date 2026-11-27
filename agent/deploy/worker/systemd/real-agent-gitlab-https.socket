@@ -2,9 +2,9 @@
 Description=REAL Agent Worker GitLab TLS transport
 
 [Socket]
-ListenStream=/run/real-agent-gitlab-https/socket
+ListenStream=@GITLAB_SOCKET@
 SocketUser=root
-SocketGroup=real-agent-worker
+SocketGroup=@WORKER_GROUP@
 SocketMode=0660
 DirectoryMode=0700
 RemoveOnStop=yes

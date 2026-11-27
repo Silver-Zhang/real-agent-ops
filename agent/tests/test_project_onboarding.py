@@ -9,10 +9,13 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
+from tests.site_fixture import fixture_site, write_profile
+
 from tools import onboard_projects as enroll
 
 
 BASE = "https://gitlab.example.test"
+HEALTH_URL = "http://agent.fixture.test:18081/healthz"
 CALLBACK = "https://agent.example.test/webhook/gitlab"
 BOT = 111
 
@@ -20,7 +23,7 @@ BOT = 111
 class GitLabFixture:
     def __init__(self):
         self.projects = {
-            "silver/RMC": self.project(41, "silver/RMC", "user"),
+            "developer/app": self.project(41, "developer/app", "user"),
             "team/sub/tools": self.project(42, "team/sub/tools", "group"),
         }
         self.roles = {42: 40}
@@ -73,12 +76,47 @@ class GitLabFixture:
 
 
 class ProjectOnboardingTests(unittest.TestCase):
+    def test_project_compute_checked_before_enrollment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "worker.json")
+            site = fixture_site()
+            site["paths"]["config_dir"] = tmp
+            site["resources"]["compute"].update(cpus=3, memory_mib=768, pids=48)
+            extra_image = "registry.fixture.test/extra@sha256:" + "c" * 64
+            site["compute"]["allowed_images"] = [extra_image]
+            profile = Path(tmp, "deployment.toml")
+            write_profile(profile, site)
+            env = {"RA_SITE_PROFILE": str(profile), "RA_EXECUTOR": "worker",
+                   "RA_WEBHOOK_SECRET": "fixture", "RA_GITLAB_TOKEN": "fixture"}
+            project = {"path": "team/tool", "remote": BASE + "/team/tool.git"}
+
+            def register(compute):
+                path.write_text(json.dumps({"projects": {"41": {**project, "compute": compute}}}))
+
+            with (patch.object(enroll, "control_environment", return_value=env),
+                  patch("real_agent.control_worker.trusted_path"),
+                  patch.object(enroll, "getpass") as credential_prompt):
+                for key, bad, message in (("cpu", 2, "unknown field 'cpu'"),
+                                          ("cpus", 4, "1 to 3"), ("cpus", True, "1 to 3"),
+                                          ("memory_mib", 769, "256 to 768"), ("pids", 49, "16 to 48"),
+                                          ("image", "unlisted", "allowed_images")):
+                    register({key: bad})
+                    for apply in (False, True):
+                        with self.subTest(key=key, bad=bad, apply=apply), self.assertRaises(enroll.ConfigError) as error:
+                            enroll.run(SimpleNamespace(links=[BASE + "/team/tool"], apply=apply))
+                        self.assertIn("projects.41.compute", str(error.exception))
+                        self.assertIn(message, str(error.exception))
+                credential_prompt.assert_not_called()
+                for compute in ({}, {"cpus": 3, "memory_mib": 768, "pids": 48, "image": extra_image}):
+                    register(compute)
+                    self.assertEqual(enroll.Config.from_env(env).worker_settings["projects"]["41"]["compute"], compute)
+
     def test_preview_classifies_project_links_and_preserves_existing_settings(self):
         gitlab = GitLabFixture()
         existing = {"projects": {"42": {"path": "team/sub/tools", "remote": BASE + "/team/sub/tools.git",
                                         "allow_forks": False, "merge_requests": [2], "timeout_seconds": 900},
                                  "98": {"path": "team/main", "remote": BASE + "/team/main.git"}}}
-        plans, candidate = gitlab.plan([BASE + "/silver/RMC", BASE + "/silver/RMC.git",
+        plans, candidate = gitlab.plan([BASE + "/developer/app", BASE + "/developer/app.git",
                                         BASE + "/team/sub/tools"], existing)
         self.assertEqual([(p.project, p.category, p.developer_needed, p.hook) for p in plans],
                          [(41, "user", True, None), (42, "group", False, 7)])
@@ -95,18 +133,18 @@ class ProjectOnboardingTests(unittest.TestCase):
     def test_rejects_foreign_or_moved_project_and_preserves_ingress_scope(self):
         gitlab = GitLabFixture()
         with self.assertRaisesRegex(ValueError, "configured GitLab"):
-            gitlab.plan(["https://elsewhere.example.test/silver/RMC"])
+            gitlab.plan(["https://elsewhere.example.test/developer/app"])
         with self.assertRaisesRegex(ValueError, "project link"):
-            gitlab.plan([BASE + "/silver/RMC/-/merge_requests/21"])
-        with self.assertRaisesRegex(ValueError, "RA_ALLOWED_PROJECTS"):
-            gitlab.plan([BASE + "/silver/RMC"], allowed={"42"})
-        gitlab.projects["silver/RMC"] = gitlab.project(41, "other/RMC", "user")
+            gitlab.plan([BASE + "/developer/app/-/merge_requests/21"])
+        with self.assertRaisesRegex(ValueError, r"control\.allowed_projects"):
+            gitlab.plan([BASE + "/developer/app"], allowed={"42"})
+        gitlab.projects["developer/app"] = gitlab.project(41, "other/app", "user")
         with self.assertRaisesRegex(ValueError, "redirected"):
-            gitlab.plan([BASE + "/silver/RMC"])
+            gitlab.plan([BASE + "/developer/app"])
 
     def test_apply_creates_only_missing_developer_and_hook_and_reuses_them(self):
         gitlab = GitLabFixture()
-        plans, _ = gitlab.plan([BASE + "/silver/RMC", BASE + "/team/sub/tools"])
+        plans, _ = gitlab.plan([BASE + "/developer/app", BASE + "/team/sub/tools"])
         prepared = []
         for _ in range(2):
             hook_ids = [enroll.prepare_project(plan, gitlab.operator, gitlab.reader, BOT, CALLBACK,
@@ -120,17 +158,17 @@ class ProjectOnboardingTests(unittest.TestCase):
     def test_existing_reporter_is_upgraded_and_duplicate_hooks_are_rejected(self):
         gitlab = GitLabFixture()
         gitlab.roles[41] = 20
-        plans, _ = gitlab.plan([BASE + "/silver/RMC"])
+        plans, _ = gitlab.plan([BASE + "/developer/app"])
         enroll.prepare_project(plans[0], gitlab.operator, gitlab.reader, BOT, CALLBACK, "site-fixture", lambda _: None)
         self.assertEqual(gitlab.roles[41], 30)
         self.assertIn(("PUT", BASE + f"/api/v4/projects/41/members/{BOT}"), gitlab.calls)
         gitlab.hooks[41].append({"id": 56, "url": CALLBACK, "note_events": True})
         with self.assertRaisesRegex(ValueError, "duplicate"):
-            gitlab.plan([BASE + "/silver/RMC"])
+            gitlab.plan([BASE + "/developer/app"])
 
     def test_activate_restores_original_settings_after_failed_health_check(self):
         with tempfile.TemporaryDirectory() as directory:
-            config = SimpleNamespace(db_path="unused", listen_host="192.0.2.29", listen_port=18081)
+            config = SimpleNamespace(db_path="unused")
             path = Path(directory) / "worker.json"
             stage = path.with_name("candidate.json")
             path.write_bytes(b"original\n")
@@ -139,14 +177,14 @@ class ProjectOnboardingTests(unittest.TestCase):
                     patch.object(enroll, "wait_for_control", side_effect=[ValueError("health failed"), None]), \
                     redirect_stdout(StringIO()):
                 with self.assertRaisesRegex(ValueError, "health failed"):
-                    enroll.activate(config, path, b"original\n", stage)
+                    enroll.activate(config, path, b"original\n", stage, HEALTH_URL)
             self.assertEqual(path.read_bytes(), b"original\n")
             self.assertEqual([c.args for c in service.call_args_list], [("stop",), ("start",), ("stop",), ("start",)])
 
-    def test_health_check_uses_the_service_bind_address(self):
+    def test_health_check_uses_the_configured_endpoint(self):
         with patch.object(enroll, "urllib_transport", return_value=(200, b'{"status":"ok"}')) as request:
-            enroll.wait_for_control("192.0.2.29", 18081)
-        request.assert_called_once_with("GET", "http://192.0.2.29:18081/healthz", {}, b"", 2)
+            enroll.wait_for_control(HEALTH_URL)
+        request.assert_called_once_with("GET", HEALTH_URL, {}, b"", 2)
 
     def test_unconfirmed_send_blocks_reload_but_confirmed_failure_does_not(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -164,16 +202,25 @@ class ProjectOnboardingTests(unittest.TestCase):
         gitlab = GitLabFixture()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "worker.json"
-            path.write_text('{"projects": {}}')
-            database = path.with_name("tasks.sqlite3")
+            compute = {"cpus": 2, "memory_mib": 512}
+            path.write_text(json.dumps({"projects": {"41": {"path": "developer/app",
+                "remote": BASE + "/developer/app.git", "compute": compute}}}))
+            database = path.parent / "control/state/database/agent.sqlite3"
+            database.parent.mkdir(parents=True)
             with sqlite3.connect(database) as connection:
                 connection.execute("CREATE TABLE tasks (state TEXT, send_target TEXT, reply_note_id INTEGER)")
+            site = fixture_site()
+            site["resources"]["compute"].update(cpus=2, memory_mib=512)
+            site["gitlab"]["url"] = BASE
+            site["paths"]["config_dir"] = str(path.parent)
+            site["paths"]["control_home"] = str(path.parent / "control")
+            profile = path.with_name("deployment.toml")
+            write_profile(profile, site)
             env = {"RA_WEBHOOK_SECRET": "site-fixture", "RA_GITLAB_TOKEN": "bot-fixture",
-                   "RA_GITLAB_BASE_URL": BASE, "RA_EXECUTOR": "worker", "RA_WORKER_CONFIG": str(path),
-                   "RA_DB_PATH": str(database)}
-            args = SimpleNamespace(links=[BASE + "/silver/RMC", BASE + "/team/sub/tools"], apply=True)
+                   "RA_EXECUTOR": "worker", "RA_SITE_PROFILE": str(profile)}
+            args = SimpleNamespace(links=[BASE + "/developer/app", BASE + "/team/sub/tools"], apply=True)
             with patch.object(enroll, "control_environment", return_value=env), \
-                    patch.object(enroll, "read_site", return_value={"webhook_url": CALLBACK}), \
+                    patch.object(enroll, "read_site", return_value={**site, "webhook_url": CALLBACK, "health_url": HEALTH_URL}), \
                     patch.object(enroll, "getpass", return_value="operator-fixture"), \
                     patch.object(enroll, "GitLab", side_effect=[gitlab.operator, gitlab.reader] * 2), \
                     patch("real_agent.control_worker.trusted_path"), \
@@ -184,4 +231,6 @@ class ProjectOnboardingTests(unittest.TestCase):
                 enroll.run(args)
             transitions = [c.args for c in service.call_args_list if c.args[0] in {"stop", "start"}]
             self.assertEqual(transitions, [("stop",), ("start",)])
-            self.assertEqual(set(json.loads(path.read_text())["projects"]), {"41", "42"})
+            saved = json.loads(path.read_text())["projects"]
+            self.assertEqual(set(saved), {"41", "42"})
+            self.assertEqual(saved["41"]["compute"], compute)

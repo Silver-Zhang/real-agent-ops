@@ -18,14 +18,16 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .deployment import RUNTIME_ENVIRONMENTS, mr_path
+from .deployment import RUNTIME_ENVIRONMENTS, SITE, mr_path
 
 
 class StorageExceeded(RuntimeError):
     pass
 
 
-MIN_FREE_BYTES = 1024**3
+MIB = 1024**2
+MIN_FREE_BYTES = SITE["resources"]["storage"]["min_free_mib"] * MIB
+TASK_START_RESERVE_BYTES = SITE["resources"]["storage"]["task_start_reserve_mib"] * MIB
 
 
 def available_storage(path, min_free_bytes=MIN_FREE_BYTES):
@@ -34,11 +36,20 @@ def available_storage(path, min_free_bytes=MIN_FREE_BYTES):
 
 @dataclass(frozen=True)
 class StoragePolicy:
-    task_bytes: int | None = 64 * 1024 * 1024
-    cache_bytes: int | None = 512 * 1024 * 1024
-    total_bytes: int | None = 2 * 1024 * 1024 * 1024
+    task_bytes: int | None = SITE["resources"]["storage"]["task_mib"] * MIB or None
+    cache_bytes: int | None = SITE["resources"]["storage"]["cache_mib"] * MIB or None
+    total_bytes: int | None = SITE["resources"]["storage"]["total_mib"] * MIB or None
     min_free_bytes: int = MIN_FREE_BYTES
-    max_entries: int | None = None
+    max_entries: int | None = SITE["resources"]["storage"]["max_entries"] or None
+
+    @classmethod
+    def for_shared_workspace(cls, budgets):
+        # TOML uses zero for an unlimited application budget.
+        return cls(task_bytes=budgets["task_mib"] * MIB or None,
+                   cache_bytes=budgets["cache_mib"] * MIB or None,
+                   total_bytes=budgets["total_mib"] * MIB or None,
+                   min_free_bytes=budgets["min_free_mib"] * MIB,
+                   max_entries=budgets["max_entries"] or None)
 
     def __post_init__(self):
         required = (self.min_free_bytes,)
@@ -122,17 +133,17 @@ class StorageBudget:
                 "enforcement": "application sampling, not hard quota"}
 
     def check(self, task=None, reserve=0):
-        if all(limit is None for limit in (self.policy.total_bytes, self.policy.cache_bytes,
-                                           self.policy.task_bytes, self.policy.max_entries)):
+        if (task is not None and self.policy.task_bytes is not None
+                and tree_bytes(Path(task), self.policy.max_entries) > self.policy.task_bytes):
+            raise StorageExceeded("task disk budget exceeded")
+        if all(limit is None for limit in (self.policy.total_bytes, self.policy.cache_bytes, self.policy.max_entries)):
             if self.free_bytes() - reserve < self.policy.min_free_bytes:
                 raise StorageExceeded("insufficient free disk space")
             return
         value = self.report()
         if (self.policy.total_bytes is not None and value["total_bytes"] + reserve > self.policy.total_bytes
                 or self.policy.cache_bytes is not None and value["cache_bytes"] > self.policy.cache_bytes
-                or value["free_bytes"] - reserve < self.policy.min_free_bytes
-                or (task and self.policy.task_bytes is not None
-                    and tree_bytes(Path(task), self.policy.max_entries) > self.policy.task_bytes)):
+                or value["free_bytes"] - reserve < self.policy.min_free_bytes):
             raise StorageExceeded("storage admission/monitoring budget exceeded")
         return value
 
@@ -227,7 +238,8 @@ def main():
     # Same lifetime lock as LocalRuntime; no GC races with execution/recovery.
     with (root / "owner.lock").open("a+") as owner:
         fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        budget = StorageBudget(root, shared_environments=RUNTIME_ENVIRONMENTS if args.shared_environments else None)
+        policy = StoragePolicy.for_shared_workspace(SITE["resources"]["storage"]) if args.shared_environments else None
+        budget = StorageBudget(root, policy, shared_environments=RUNTIME_ENVIRONMENTS if args.shared_environments else None)
         result = (budget.report() if args.action == "report" else budget.gc_plan()
                   if args.action == "plan" else budget.apply_gc(args.approve_plan))
         print(json.dumps(result, indent=2))

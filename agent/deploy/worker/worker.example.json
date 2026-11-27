@@ -1,31 +1,8 @@
 {
-  "root": "/data/real-agent-control/state/tasks",
-  "max_workers": 1,
-  "worker": {
-    "workspaces": "/data/real-agent-worker/workspaces",
-    "uid": 993
-  },
-  "backend": "opencode",
   "backends": {
     "opencode": {
-      "binary": "/data/real-agent-compute/releases/RELEASE_COMMIT/worker-root/opt/real-agent/opencode",
-      "provider": {
-        "endpoint": "https://api.deepseek.com",
-        "model": "deepseek-flash",
-        "api_key": "",
-        "max_calls": 0,
-        "timeout": 0,
-        "limits": {
-          "context": 1048576,
-          "output": 393216
-        }
-      }
+      "binary": "RELEASE_MANAGED"
     }
   },
-  "projects": {
-    "12345": {
-      "path": "agent-pilot/synthetic",
-      "remote": "https://gitlab.reallab.org.cn/agent-pilot/synthetic.git"
-    }
-  }
+  "projects": {}
 }

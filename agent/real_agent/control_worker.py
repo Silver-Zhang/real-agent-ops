@@ -5,28 +5,31 @@ import math
 from pathlib import Path
 import re
 import stat
+import threading
 
-from .broker import BrokerExecutor, TaskManager, trusted_path
+from .broker import TaskManager, decode_result, trusted_path
 from .config import ConfigError
 from .dependencies import DependencyCache, check_package_sources, check_remotes
-from .executor import MockExecutor
-from .gitlab import GitLabAssignmentDenied, GitLabClient
+from .executor import (ExecutionResult, ExecutionStatus, ExecutorCanceled, ExecutorNeedsReview,
+                       ExecutorPermanentError, MockExecutor)
+from .gitlab import GitLabAssignmentDenied, GitLabClient, GitLabPreflightTransient, GitLabSourceAccessError
 from .local_docker import ComputeLimits, STANDARD_IMAGE
+from .site_settings import COMPUTE_MINIMUMS
 from .opencode import OPENCODE_SHA256, worker_provider
 from .retention import Retention
-from .deployment import RUNTIME_SOCKET, WORKER_WORKSPACES, worker_uid
+from .deployment import SITE, RUNTIME_UID, RUNTIME_SOCKET, WORKER_UID, WORKER_WORKSPACES, worker_uid
 from .runtime_socket import RuntimeClient
 from .source_limits import check_source_profile
 from .worker_execution import SystemWorker, WorkerExecutor
+from .workspace import WorkspaceIdentity
 
 
 # Both Control and the immutable Worker root are installed from one release.
 WORKER_ROOT = Path(__file__).resolve().parents[1] / "worker-root"
-COMPUTE_FIELDS = ("cpus", "memory_mib", "pids")
 
 
 def compute_overrides(compute):
-    return {key: compute[key] for key in COMPUTE_FIELDS if key in compute}
+    return {key: compute[key] for key in COMPUTE_MINIMUMS if key in compute}
 
 
 def configured_provider(name, entry):
@@ -61,25 +64,14 @@ def configured_provider(name, entry):
     return None
 
 
-class LocalTaskClient:
-    def __init__(self, manager):
-        self.manager = manager
-
-    def call(self, operation, **parameters):
-        if operation == "execute":
-            return self.manager.execute(**parameters)
-        if operation == "fence":
-            return self.manager.fence(**parameters)
-        raise ValueError("unsupported task manager operation")
-
-
-class ControlWorkerExecutor(BrokerExecutor):
-    use_store_lineage = True
+class ControlWorkerExecutor:
     name = "worker"
 
     def __init__(self, manager, baseline_resolver=None):
-        super().__init__(LocalTaskClient(manager), baseline_resolver, reply_footer=False)
         self.manager = manager
+        self.baseline_resolver = baseline_resolver
+        self.active = None
+        self.stopping = threading.Event()
 
     def close(self):
         self.manager.close()
@@ -89,9 +81,6 @@ class ControlWorkerExecutor(BrokerExecutor):
 
     def new_consumer(self):
         return ControlWorkerExecutor(self.manager, self.baseline_resolver)
-
-    def task_budget(self, project):
-        return self.manager.task_budget(project)
 
     def resolve_baseline(self, identity, context):
         project = self.manager.projects.get(str(identity.project_id), {})
@@ -104,19 +93,116 @@ class ControlWorkerExecutor(BrokerExecutor):
         ):
             raise GitLabAssignmentDenied("target project Developer access required")
         if self.baseline_resolver is not None:
-            return super().resolve_baseline(identity, context)
-        allow_forks = self.manager.projects[str(identity.project_id)].get("allow_forks", False)
+            return self.baseline_resolver(identity)
+        allow_forks = project.get("allow_forks", False)
         return gitlab.baseline(identity, allow_forks=allow_forks,
                                require_diff=True, use_target_mr_ref=True, deadline=deadline)
 
+    def execute(self, context):
+        if self.stopping.is_set():
+            raise ExecutorCanceled("control stopped before task admission")
+        task = context.task
+        identity = WorkspaceIdentity(task.project_id, task.noteable_type, task.noteable_iid)
+        try:
+            for delay in (.25, .5, None):
+                try:
+                    baseline = self.resolve_baseline(identity, context)
+                    break
+                except GitLabPreflightTransient:
+                    remaining = context.remaining_seconds()
+                    if remaining is not None and remaining <= (delay or 0):
+                        raise TimeoutError from None
+                    if delay is None:
+                        raise
+                    if self.stopping.wait(delay):
+                        raise ExecutorCanceled("control stopped before task admission")
+        except ExecutorCanceled:
+            raise
+        except TimeoutError:
+            return ExecutionResult(status=ExecutionStatus.TIMED_OUT, error="task expired while waiting for GitLab baseline")
+        except GitLabAssignmentDenied:
+            return ExecutionResult(status=ExecutionStatus.FAILED, error="GitLab assignment access denied",
+                                   metadata={"admission_reason": "developer_access_required"})
+        except GitLabSourceAccessError as exc:
+            return ExecutionResult(status=ExecutionStatus.FAILED, error="GitLab source access unavailable",
+                                   metadata={"admission_reason": "source_access", "source_project_id": exc.project_id})
+        except Exception:
+            raise ExecutorPermanentError("trusted GitLab baseline unavailable or invalid") from None
+        fields = ("note_id", "project_id", "project_path", "noteable_type", "noteable_iid", "discussion_id",
+                  "author_id", "author_username", "body", "mode")
+        remaining = context.remaining_seconds()
+        if remaining == 0:
+            return ExecutionResult(status=ExecutionStatus.TIMED_OUT, error="task expired before source preparation")
+        budget = self.manager.task_budget(task.project_id)
+        if remaining is not None:
+            budget = min(remaining, budget) if budget else remaining
+        request = {"version": 1, "task": {k: getattr(task, k) for k in fields}, "baseline": baseline.request_fields(),
+                   "timeout": budget,
+                   "prior": {"discussion_notes": list(context.discussion_notes),
+                             "workspace_note": context.workspace_predecessor}}
+        self.active = task.note_id
+        try:
+            if self.stopping.is_set():
+                self.manager.fence(note_id=task.note_id)
+                raise ExecutorCanceled("control stopped before task admission")
+            data = self.manager.execute(request)
+            if data.get("pending"):
+                raise ExecutorNeedsReview("task already running; inspect durable journal")
+            result = decode_result(data)
+            if result.metadata.get("review_required") or result.metadata.get("cleanup_blocked"):
+                raise ExecutorNeedsReview("task evidence/cleanup requires operator review")
+            if result.deliverable and not result.metadata.get("evidence_verified"):
+                raise ExecutorNeedsReview("Worker success lacks verified frozen evidence")
+            return result
+        except (ExecutorNeedsReview, ExecutorCanceled):
+            raise
+        except Exception:
+            raise ExecutorNeedsReview("task outcome unknown; inspect note journal before retry") from None
+        finally:
+            self.active = None
 
-def read_settings(filename):
+    def cancel(self):
+        self.stopping.set()
+        if self.active is not None:
+            self.manager.fence(note_id=self.active)
+
+
+def validate_project_compute(pid, compute, site):
+    field = f"projects.{pid}.compute"
+    if not isinstance(compute, dict):
+        raise ConfigError(f"{field} must be an object")
+    allowed = (*COMPUTE_MINIMUMS, "image")
+    for key, value in compute.items():
+        if key not in allowed:
+            raise ConfigError(f"{field}: unknown field {key!r}; expected {', '.join(allowed)}")
+        if key == "image":
+            images = site["compute"]
+            if value not in (images["image"], *images.get("allowed_images", [])):
+                raise ConfigError(f"{field}.image must match a digest in compute.image or compute.allowed_images")
+            continue
+        maximum = site["resources"]["compute"][key]
+        minimum = COMPUTE_MINIMUMS[key]
+        if type(value) is not int:
+            raise ConfigError(f"{field}.{key} must be an integer from {minimum} to {maximum}")
+        if not minimum <= value <= maximum:
+            raise ConfigError(f"{field}.{key} is {value}; expected {minimum} to {maximum} "
+                              f"(site limit resources.compute.{key})")
+
+
+def read_settings(filename, site=SITE):
     try:
         path = Path(filename)
         if not path.is_absolute():
             raise ValueError
         trusted_path(path)
-        settings = json.loads(path.read_text())
+        return parse_settings(path.read_bytes(), site)
+    except (ValueError, TypeError, OSError):
+        raise ConfigError("invalid root-managed Worker settings path") from None
+
+
+def parse_settings(data, site):
+    try:
+        settings = json.loads(data)
         if type(settings.get("max_workers", 1)) is not int or settings.get("max_workers", 1) < 1:
             raise ValueError
         ComputeLimits(**compute_overrides(settings.get("compute", {})))
@@ -130,7 +216,7 @@ def read_settings(filename):
                 raise ValueError
             if "timeout_seconds" in item and (type(item["timeout_seconds"]) is not int or item["timeout_seconds"] < 0):
                 raise ValueError
-            ComputeLimits(**compute_overrides(item.get("compute", {})))
+            validate_project_compute(pid, item.get("compute", {}), site)
             if "package_sources" in item:
                 check_package_sources(item["package_sources"])
             if "submodule_remotes" in item:
@@ -167,20 +253,27 @@ def build_worker_executor(config, *, check_only=False):
         if not names.issubset(registered):
             raise ConfigError("configured Worker backend is not registered")
         providers = {name: configured_provider(name, registered[name]) for name in names}
-        if settings["worker"]["workspaces"] != WORKER_WORKSPACES:
+        task_root = config.task_root
+        if settings.get("root", task_root) != task_root:
+            raise ConfigError("legacy Worker task root differs from the deployment profile")
+        worker = settings.get("worker", {"workspaces": WORKER_WORKSPACES, "uid": WORKER_UID})
+        if worker["workspaces"] != WORKER_WORKSPACES:
             raise ValueError("Worker workspace root does not match the deployed layout")
-        if settings["worker"]["uid"] != worker_uid():
-            raise ValueError("Worker configuration does not match the Server 29 account")
-        launcher = SystemWorker(**settings["worker"])
-        runtime = RuntimeClient(RUNTIME_SOCKET, expected_uid=994)
+        if worker["uid"] != worker_uid():
+            raise ValueError("Worker configuration does not match the configured account")
+        launcher = SystemWorker(**worker)
+        runtime = RuntimeClient(RUNTIME_SOCKET, expected_uid=RUNTIME_UID)
         if check_only:
             return MockExecutor()  # --check only describes the config and exits
         client = GitLabClient(config.gitlab_base_url, config.gitlab_token, config.http_timeout)
 
+        resources = SITE["resources"]
+        default_compute = compute_overrides(resources["compute"])
+
         def factory(baseline, jobs):
             project = settings["projects"][str(baseline.mr.project_id)]
             backend = project.get("backend", selected)
-            compute = {**settings.get("compute", {}), **project.get("compute", {})}
+            compute = {**default_compute, **project.get("compute", {})}
             dependencies = None
             if project.get("submodule_remotes") or project.get("package_sources"):
                 dependencies = DependencyCache(baseline, baseline.mr.source_remote or project["remote"],
@@ -193,8 +286,8 @@ def build_worker_executor(config, *, check_only=False):
                                   model_limits=registered[backend].get("provider", {}).get("limits"),
                                   source_profile=project.get("source_profile", "default"))
 
-        manager = TaskManager(settings["root"], settings["projects"], runtime, factory, worker_workspace=True,
-                              agent_commit=agent_commit, max_workers=settings.get("max_workers", 1), launcher=launcher,
+        manager = TaskManager(task_root, settings["projects"], runtime, factory, worker_workspace=True,
+                              agent_commit=agent_commit, max_workers=resources["worker_policy"]["max_workers"], launcher=launcher,
                               gitlab=client,
                               max_timeout=timeout)
         executor = ControlWorkerExecutor(manager)

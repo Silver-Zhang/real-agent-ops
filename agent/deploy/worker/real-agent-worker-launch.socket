@@ -2,13 +2,13 @@
 Description=REAL Agent fixed Worker launcher socket
 
 [Socket]
-ListenStream=/run/real-agent-worker-launch.sock
+ListenStream=@LAUNCHER_SOCKET@
 Accept=yes
 SocketUser=root
-SocketGroup=real-agent-control
+SocketGroup=@CONTROL_GROUP@
 SocketMode=0660
 RemoveOnStop=yes
-MaxConnections=10
+MaxConnections=@RESOURCE_LAUNCHER_MAX_CONNECTIONS@
 
 [Install]
 WantedBy=sockets.target

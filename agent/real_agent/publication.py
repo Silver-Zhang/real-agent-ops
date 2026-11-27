@@ -69,8 +69,9 @@ def _git_commit(source, directory, proposal, branch, note):
             env.pop(name, None)
         env.update(GIT_OBJECT_DIRECTORY=str(objects), GIT_INDEX_FILE=str(area / "index"),
                    GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/bin/false",
-                   GIT_CONFIG_NOSYSTEM="1", LC_ALL="C", GIT_AUTHOR_NAME="REAL Agent", GIT_COMMITTER_NAME="REAL Agent",
-                   GIT_AUTHOR_EMAIL="real-agent@localhost", GIT_COMMITTER_EMAIL="real-agent@localhost")
+                   GIT_CONFIG_NOSYSTEM="1", LC_ALL="C",
+                   GIT_AUTHOR_NAME=source.cache.user_name, GIT_COMMITTER_NAME=source.cache.user_name,
+                   GIT_AUTHOR_EMAIL=source.cache.user_email, GIT_COMMITTER_EMAIL=source.cache.user_email)
 
         def git(*args, stdin=None, input=None, check=True):
             process = subprocess.run(

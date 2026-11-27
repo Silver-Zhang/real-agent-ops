@@ -20,7 +20,7 @@ from real_agent.store import (
 from real_agent.worker import Worker
 from tests.support import DISCUSSION_A, encoded, headers, make_config, make_store, note_payload
 
-SOURCE = "192.168.9.74"
+SOURCE = "192.0.2.42"
 
 
 class FailingExecutor:
@@ -359,7 +359,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(executor.contexts, [])
 
     def test_observer_never_sees_more_replies_than_session_turns(self):
-        """A concurrent reader must never see replied > turns (the server29 failure)."""
+        """A concurrent reader must never see replied > turns during concurrent processing."""
         for index in range(4):
             self.enqueue(2110 + index, note_type="DiffNote")
         worker = self.make_worker()

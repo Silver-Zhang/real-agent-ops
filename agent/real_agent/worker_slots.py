@@ -6,14 +6,17 @@ import stat
 import subprocess
 import sys
 
-from .deployment import CONTROL_STATE, RUNTIME_ENVIRONMENTS, WORKER_WORKSPACES, mr_path
+from .deployment import (
+    CONTROL_STATE, CONTROL_UID, RUNTIME_ENVIRONMENTS, RUNTIME_GID, RUNTIME_UID,
+    SETTINGS, WORKER_GID, WORKER_UID, WORKER_WORKSPACES, mr_path,
+)
 from .retention_files import slot_files
 
 # A Control channel inherits the Worker's group so systemd-created task sockets
 # and handoff files can be read through its read-only bind in the Worker.
-OWNERS = {"worker": (993, 979, Path(WORKER_WORKSPACES)),
-          "runtime": (994, 981, Path(RUNTIME_ENVIRONMENTS)),
-          "control": (997, 979, Path(CONTROL_STATE) / "channels")}
+OWNERS = {"worker": (WORKER_UID, WORKER_GID, Path(WORKER_WORKSPACES)),
+          "runtime": (RUNTIME_UID, RUNTIME_GID, Path(RUNTIME_ENVIRONMENTS)),
+          "control": (CONTROL_UID, WORKER_GID, Path(CONTROL_STATE) / "channels")}
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -61,11 +64,13 @@ def owned_slot(role, operation, key):
     # opens a path supplied by the Worker. No operation follows a symlink.
     parent = os.open("/", DIRECTORY)
     try:
-        for name in (*base.parts[1:], relative.parts[0]):
-            child = directory(parent, name, 0 if name == "data" else uid)
+        home = base.parent if role != "control" else base.parent.parent
+        for index, name in enumerate((*base.parts[1:], relative.parts[0]), start=1):
+            system_path = index < len(home.parts) - 1
+            child = directory(parent, name, 0 if system_path else uid)
             os.close(parent)
             parent = child
-            if name != "data":
+            if not system_path:
                 mode = stat.S_IMODE(os.fstat(parent).st_mode)
                 expected = 0o710 if role == "worker" else 0o700
                 if mode != expected or "system.posix_acl_default" in os.listxattr(parent):
@@ -73,7 +78,7 @@ def owned_slot(role, operation, key):
             if name == relative.parts[0] and role == "worker":
                 entries = subprocess.check_output(["/usr/bin/getfacl", "-cpn", "--", f"/proc/self/fd/{parent}"],
                                                   pass_fds=(parent,), text=True, timeout=3)
-                if set(entries.split()) != {"user::rwx", "user:994:--x", "user:997:--x", "group::---",
+                if set(entries.split()) != {"user::rwx", f"user:{RUNTIME_UID}:--x", f"user:{CONTROL_UID}:--x", "group::---",
                                             "mask::--x", "other::---"}:
                     raise ValueError("invalid Worker project traversal ACL")
         slot = relative.parts[1]
@@ -93,7 +98,7 @@ def owned_slot(role, operation, key):
                 operation = "create"
             else:
                 try:
-                    create_leaf(fd, name, uid, (994, 997) if name == "repo" else ())
+                    create_leaf(fd, name, uid, (RUNTIME_UID, CONTROL_UID) if name == "repo" else ())
                 finally:
                     os.close(fd)
                 return
@@ -108,10 +113,10 @@ def owned_slot(role, operation, key):
                 return
             leaves = ("repo", "home") if role == "worker" else ("build", "logs")
             for name in leaves:
-                readers = (994, 997) if name == "repo" else (993,) if name == "build" else ()
+                readers = (RUNTIME_UID, CONTROL_UID) if name == "repo" else (WORKER_UID,) if name == "build" else ()
                 create_leaf(fd, name, uid, readers)
             if role == "worker":
-                acl(fd, "u:997:--x,u:994:--x,g::---,o::---,m::--x")
+                acl(fd, f"u:{CONTROL_UID}:--x,u:{RUNTIME_UID}:--x,g::---,o::---,m::--x")
         finally:
             os.close(fd)
     finally:
@@ -128,7 +133,8 @@ def run_slot_operation(key, operation, roles=OWNERS):
         uid, gid, _ = OWNERS[role]
         subprocess.run(["/usr/bin/python3", "-B", "-s", "-P", "-m", __name__, role, operation, key],
                        user=uid, group=gid, extra_groups=[], cwd="/", umask=0o077,
-                       env={"PATH": "/usr/bin:/bin", "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+                       env={"PATH": "/usr/bin:/bin", "RA_SITE_PROFILE": SETTINGS["PROFILE"],
+                                 "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        check=True, timeout=3)
 
@@ -145,7 +151,8 @@ def worker_slot_bytes(key, operation):
     uid, gid, _ = OWNERS["worker"]
     result = subprocess.run(["/usr/bin/python3", "-B", "-s", "-P", "-m", __name__, "worker", operation, key],
                             user=uid, group=gid, extra_groups=[], cwd="/", umask=0o077,
-                            env={"PATH": "/usr/bin:/bin", "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+                            env={"PATH": "/usr/bin:/bin", "RA_SITE_PROFILE": SETTINGS["PROFILE"],
+                                 "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
                             stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=26)
     return json.loads(result.stdout)
 

@@ -14,6 +14,7 @@ import subprocess
 from pathlib import Path
 import time
 import unittest
+from real_agent.deployment import SETTINGS, WORKER_UID
 from unittest import mock
 
 from real_agent import control_worker
@@ -268,7 +269,7 @@ class RealWorkerTests(PipelineFixture):
     def test_real_container_pty_background_and_reconnect(self):
         root = Path(os.environ["RA_TEST_OCI_ROOT"])
         podman = PodmanFixture(["/usr/bin/podman", "--root", str(root / "store"), "--runroot", str(root / "run")])
-        environments = Environments(self.runtime, podman)
+        environments = Environments(self.runtime, podman, max_lease_seconds=300)
         self.addCleanup(environments.close)
 
         def call(verb, note=1, **params):
@@ -326,7 +327,7 @@ class RealWorkerTests(PipelineFixture):
         self.origin.push()
 
         model = ScriptedModel([
-            bash("test ! -e /var/run/docker.sock && test ! -e /data/real-agent-control && "
+            bash(f"test ! -e /var/run/docker.sock && test ! -e {SETTINGS['CONTROL_HOME']} && "
                  "test ! -e /workspace/other-mr-sentinel && "
                  "printf 'int helper(void) {return 0;}\\n' > helper.c && "
                  "printf 'int helper(void); int main(void) {return helper();}\\n' > main.c"),
@@ -398,14 +399,14 @@ printf 'plain response from workspace %s' "$(pwd)"
 """)
         entry = {"type": "text-command", "binary": str(binary),
                  "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
-        settings = {"root": str(self.tmp / "control-jobs"), "worker": {"uid": 993, "workspaces": "/fixture"},
+        settings = {"root": str(self.tmp / "control-jobs"), "worker": {"uid": WORKER_UID, "workspaces": "/fixture"},
                     "projects": {"98": {"path": "lab/synthetic", "remote": self.origin.url}},
                     "backend": "fixture-cli", "backends": {"fixture-cli": entry}}
-        config = replace(make_config(allowed_projects=("98",), dry_run=True), worker_settings=settings)
+        config = replace(make_config(allowed_projects=("98",), dry_run=True), task_root=str(self.tmp / "control-jobs"), worker_settings=settings)
         # The test release is owned by the invoking developer. The real binary
         # path, mode and digest checks, Control factory, Git, Runner and OCI run.
         with (mock.patch.object(control_worker, "WORKER_ROOT", launcher.root / "worker-root"),
-              mock.patch.object(control_worker, "trusted_path"), mock.patch.object(control_worker, "worker_uid", return_value=993),
+              mock.patch.object(control_worker, "trusted_path"), mock.patch.object(control_worker, "worker_uid", return_value=WORKER_UID),
               mock.patch.object(control_worker, "WORKER_WORKSPACES", "/fixture"),
               mock.patch.object(control_worker, "SystemWorker", return_value=launcher),
               mock.patch.object(control_worker, "GitLabClient") as api,
@@ -525,7 +526,7 @@ printf 'plain response from workspace %s' "$(pwd)"
         self.runtime.environments = environments
         self.addCleanup(environments.close)
         first = ScriptedModel([
-            bash("test ! -e /var/run/docker.sock && test ! -e /data/real-agent-exec && "
+            bash(f"test ! -e /var/run/docker.sock && test ! -e {SETTINGS['CONTROL_HOME']} && "
                  "test ! -e /workspace/../workspaces/98/mr-2/repo/secret && "
                  "printf 'int helper(void) {return 0;}\\n' > helper.c && "
                  "printf 'int helper(void); int main(void) {return helper();}\\n' > main.c && "

@@ -2,10 +2,11 @@
 Description=REAL Agent fixed Worker activation request
 
 [Service]
+Environment=RA_SITE_PROFILE=@ACTIVE_PROFILE@
 User=root
 Group=root
 ExecStart=/usr/bin/python3 -B -s -P -m real_agent.worker_launch
-Environment=PYTHONPATH=/data/real-agent-compute/releases/RELEASE_COMMIT
+Environment=PYTHONPATH=@RELEASE@
 StandardInput=socket
 StandardOutput=socket
 StandardError=null
@@ -13,14 +14,14 @@ NoNewPrivileges=yes
 # Used only to start three fixed provisioning children without inherited groups.
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID
 AmbientCapabilities=CAP_SETUID CAP_SETGID
-ReadWritePaths=/data/real-agent-worker/workspaces /data/real-agent-control/state/channels /data/real-agent-runtime/environments
+ReadWritePaths=@WORKER_WORKSPACES@ @CONTROL_STATE@/channels @RUNTIME_ENVIRONMENTS@
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 RestrictAddressFamilies=AF_UNIX
-RuntimeMaxSec=30
-MemoryMax=128M
-CPUQuota=25%
-TasksMax=16
+RuntimeMaxSec=@RESOURCE_LAUNCHER_RUN_SECONDS@
+MemoryMax=@RESOURCE_LAUNCHER_MEMORY_MIB@M
+CPUQuota=@RESOURCE_LAUNCHER_CPU_PERCENT@%
+TasksMax=@RESOURCE_LAUNCHER_TASKS@
 LimitCORE=0

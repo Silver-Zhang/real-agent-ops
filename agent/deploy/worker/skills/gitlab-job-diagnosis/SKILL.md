@@ -8,11 +8,11 @@ TLS traffic to GitLab. If the socket or credential is absent, report that
 the log was unavailable.
 
 ```sh
-curl -q -fsS --noproxy '*' --max-time 30 \
+curl -q -fsS --noproxy '*' --max-time "${RA_GITLAB_HTTP_TIMEOUT:?GitLab timeout is required}" \
   --unix-socket /tmp/gitlab-https.sock \
   --cacert "$CREDENTIALS_DIRECTORY/gitlab-ca-bundle" \
   --header "@$CREDENTIALS_DIRECTORY/gitlab-api-header" \
-  "https://gitlab.reallab.org.cn/api/v4/projects/PROJECT_ID/jobs/JOB_ID/trace"
+  "${RA_GITLAB_BASE_URL:?GitLab site URL is required}/api/v4/projects/PROJECT_ID/jobs/JOB_ID/trace"
 ```
 
 Use the job and pipeline metadata APIs to verify which commit and pipeline

@@ -23,7 +23,8 @@ class PublicationTests(unittest.TestCase):
         self.origin.push()
         self.ident = WorkspaceIdentity(1, "MergeRequest", 21)
         baseline = MergeRequestBaseline(1, 21, 1, self.origin.branch, self.base)
-        self.source = WorkerBaseline.prepare(GitRepositoryCache(self.root / "cache"), self.ident, baseline, self.origin.url)
+        cache = GitRepositoryCache(self.root / "cache", user_name="Site Bot", user_email="bot@git.example")
+        self.source = WorkerBaseline.prepare(cache, self.ident, baseline, self.origin.url)
         (self.origin.work / "test[1].py").write_text("new\n")
         (self.origin.work / "ignored.py").write_text("private scratch\n")
         (self.root / "changes.patch").write_text(git("diff", "--binary", cwd=self.origin.work).stdout)
@@ -54,6 +55,8 @@ class PublicationTests(unittest.TestCase):
         result = self.run_publish()
         sha = git("rev-parse", self.origin.branch, cwd=self.origin.bare).stdout.strip()
         self.assertEqual(result["commit"], sha)
+        identity = git("show", "-s", "--format=%an <%ae>|%cn <%ce>", sha, cwd=self.origin.bare).stdout.strip()
+        self.assertEqual(identity, "Site Bot <bot@git.example>|Site Bot <bot@git.example>")
         self.assertEqual(git("show", "-s", "--format=%P", sha, cwd=self.origin.bare).stdout.strip(), self.base)
         self.assertEqual(git("show", "-s", "--format=%B", sha, cwd=self.origin.bare).stdout.strip(),
                          "修复验证\n\nAdd the missing case.")

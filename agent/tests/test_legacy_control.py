@@ -1,28 +1,21 @@
 import json
-import threading
 import unittest
-from unittest import mock
-from pathlib import Path
 
 from real_agent.__main__ import build_executor
 from real_agent.config import ConfigError
-from real_agent.broker import BrokerExecutor
 from real_agent.executor import ExecutorNeedsReview
 from real_agent.gitlab import GitLabClient, RecordingTransport
 from real_agent.worker import Worker
 from real_agent.workspace import WorkspaceIdentity
-from tests.test_local_runtime import ComputeTestCase
 from tests.support import make_config, make_store, headers, encoded, note_payload
 from real_agent.ingress import Ingress
 
 
 class ControlTests(unittest.TestCase):
-    def test_configuration_builds_broker_adapter_and_keeps_default_mock(self):
+    def test_control_rejects_the_retired_broker_mode_and_keeps_the_mock(self):
         self.assertEqual(build_executor(make_config()).name, "mock")
-        config = make_config(executor_name="opencode")
-        self.assertIsInstance(build_executor(config), BrokerExecutor)
-        config = make_config(executor_name="opencode", workspace_root="/data/wrong-owner")
-        with self.assertRaises(ConfigError): build_executor(config)
+        with self.assertRaisesRegex(ConfigError, "expected worker or mock"):
+            build_executor(make_config(executor_name="opencode"))
 
     def test_unknown_broker_outcome_has_review_notice_without_replay(self):
         store = make_store()
@@ -47,26 +40,3 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(baseline.source_branch, "feature/test")
         self.assertEqual(baseline.head_sha, "a" * 40)
         self.assertIn("feature%2Ftest", transport.requests[1]["url"])
-
-    def test_legacy_service_fixtures(self):
-        root = Path(__file__).parents[2]
-        broker = (root / "agent/tests/fixtures/legacy-deploy/real-agent-broker.service.example").read_text()
-        pilot = (root / "agent/tests/fixtures/legacy-deploy/real-agent-pilot.service.example").read_text()
-        self.assertIn("MemoryMax=2G", broker)
-        self.assertIn("CPUQuota=200%", broker)
-        self.assertIn("TasksMax=128", broker)
-        self.assertIn("/data/real-agent-exec/broker", broker)
-        self.assertIn("real-agent-pilot", pilot)
-
-
-class FenceTests(ComputeTestCase):
-    def test_durable_cancel_fence_prevents_late_submit(self):
-        request = self.request("late")
-        self.assertEqual(self.runtime.fence("late")["status"], "canceled")
-        with self.assertRaises(ValueError): self.runtime.submit(request)
-        self.assertEqual(self.docker.creates, 0)
-        self.runtime.close()
-        from real_agent.local_runtime import LocalRuntime
-        self.runtime = LocalRuntime(self.tmp / "runtime", self.docker)
-        with self.assertRaises(ValueError): self.runtime.submit(request)
-        self.assertEqual(self.docker.creates, 0)

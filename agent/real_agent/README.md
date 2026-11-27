@@ -33,7 +33,7 @@
 | [worker_execution.py](worker_execution.py) | 在 Control 管理单次 Worker 的生命周期和通信 |
 | [worker_runner.py](worker_runner.py) | 在 Worker 中同步源码、调用后端并汇报执行结果 |
 | [agent_backend.py](agent_backend.py) | 构造 OpenCode 或文本后端的启动配置并解析输出 |
-| [sandbox_client.py](sandbox_client.py) | Worker 的任务通道客户端，也包含旧版 MCP 启动入口 |
+| [sandbox_client.py](sandbox_client.py) | Worker 的任务通道客户端 |
 | [worker_source.py](worker_source.py) | 从 Worker 工作区核验并采集源码与 Git 状态 |
 
 ## Runtime 与构建
@@ -43,7 +43,7 @@
 | [compute_terminal.py](compute_terminal.py) | 实现 `ra-compute` 的终端命令 |
 | [dependencies.py](dependencies.py) | 准备固定的 Git 子模块和获准软件包 |
 | [runtime_socket.py](runtime_socket.py) | 提供 Runtime 的本地 socket 服务和客户端 |
-| [local_runtime.py](local_runtime.py) | 验证计算请求，管理任务执行与结果 |
+| [local_runtime.py](local_runtime.py) | 管理 Runtime 状态目录、所有者锁及历史计算任务恢复 |
 | [environments.py](environments.py) | 管理计算环境、容器租约和持久构建目录 |
 | [local_docker.py](local_docker.py) | 将计算操作转换为 Runtime 账号下的 Docker 命令 |
 | [terminal.py](terminal.py) | 管理计算终端、输入和输出 |
@@ -60,8 +60,7 @@
 | [retention.py](retention.py) | 核对已结束的 MR，判断何时可回收任务数据 |
 | [retention_files.py](retention_files.py) | 提供安全的目录操作和服务日志轮换 |
 | [opencode.lock.json](opencode.lock.json) | 固定 OpenCode 版本、归档来源和 SHA-256 |
-| [opencode.py](opencode.py) | 提供模型请求网关，也包含旧版 OpenCode 执行器 |
-| [sandbox.py](sandbox.py) | 提供 Bubblewrap 隔离和 cgroup 检查 |
-| [job_tools.py](job_tools.py) | 实现旧版任务通道的受控工具和 MCP 请求 |
+| [opencode.py](opencode.py) | 提供模型请求网关 |
+| [job_tools.py](job_tools.py) | 在重启时核对历史任务的编辑记录 |
 
 管理员命令与测试脚本见 [tools/README.md](../tools/README.md)。

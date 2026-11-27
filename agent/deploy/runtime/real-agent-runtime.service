@@ -1,40 +1,41 @@
 [Unit]
 Description=REAL local controlled compute Runtime
 After=network.target
-RequiresMountsFor=/data/real-agent-runtime/runtime-state /data/real-agent-runtime/environments
-StartLimitIntervalSec=60
-StartLimitBurst=3
+RequiresMountsFor=@RUNTIME_STATE@ @RUNTIME_ENVIRONMENTS@
+StartLimitIntervalSec=@RESOURCE_SERVICES_START_LIMIT_SECONDS@
+StartLimitBurst=@RESOURCE_SERVICES_START_LIMIT_BURST@
 
 [Service]
+Environment=RA_SITE_PROFILE=@ACTIVE_PROFILE@
 Type=simple
-User=real-agent-runtime
-Group=real-agent-runtime
-SupplementaryGroups=real-agent-rpc real-agent-workspace
+User=@RUNTIME_USER@
+Group=@RUNTIME_GROUP@
+SupplementaryGroups=@RPC_GROUP@ @WORKSPACE_GROUP@
 UMask=0077
-WorkingDirectory=/data/real-agent-compute/releases/RELEASE_COMMIT
-Environment=PYTHONPATH=/data/real-agent-compute/releases/RELEASE_COMMIT
+WorkingDirectory=@RELEASE@
+Environment=PYTHONPATH=@RELEASE@
 # Ubuntu 24.04 host Python: no bytecode writes, user site or unsafe cwd imports.
-ExecStart=/usr/bin/python3 -B -s -P -m real_agent.runtime_socket --persistent-environments --control-shared-workspace --max-lease-seconds=0 --state /data/real-agent-runtime/runtime-state
+ExecStart=/usr/bin/python3 -B -s -P -m real_agent.runtime_socket
 Restart=on-failure
-RestartSec=10
-TimeoutStopSec=90
+RestartSec=@RESOURCE_SERVICES_RESTART_SECONDS@
+TimeoutStopSec=@RESOURCE_SERVICES_STOP_SECONDS@
 NoNewPrivileges=yes
 ProtectSystem=strict
 # Empty private /home,/root,/run/user; selectively re-expose this socket only.
 ProtectHome=tmpfs
-BindReadOnlyPaths=/run/user/994/docker.sock
-RuntimeDirectory=real-agent-runtime
+BindReadOnlyPaths=@DOCKER_SOCKET@
+RuntimeDirectory=@RUNTIME_DIRECTORY@
 RuntimeDirectoryMode=0750
 KillMode=control-group
 PrivateTmp=yes
-ReadWritePaths=/data/real-agent-runtime/runtime-state /data/real-agent-runtime/environments /run/real-agent-runtime
-ReadOnlyPaths=/data/real-agent-compute/releases/RELEASE_COMMIT
+ReadWritePaths=@RUNTIME_STATE@ @RUNTIME_ENVIRONMENTS@ @RUNTIME_RUN@
+ReadOnlyPaths=@RELEASE@
 RestrictAddressFamilies=AF_UNIX
 LimitCORE=0
 # This budget covers the control process, not Rootless Docker containers.
-MemoryMax=1G
-CPUQuota=50%
-TasksMax=128
+MemoryMax=@RESOURCE_RUNTIME_MEMORY_MIB@M
+CPUQuota=@RESOURCE_RUNTIME_CPU_PERCENT@%
+TasksMax=@RESOURCE_RUNTIME_TASKS@
 
 [Install]
 WantedBy=multi-user.target

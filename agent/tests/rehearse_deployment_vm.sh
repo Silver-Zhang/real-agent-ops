@@ -9,21 +9,14 @@ expected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["bina
     "$agent/real_agent/opencode.lock.json")
 printf '%s  %s\n' "$RA_TEST_VM_IMAGE_SHA256" "$RA_TEST_VM_IMAGE" \
     "$expected" "$RA_TEST_OPENCODE_BIN" | sha256sum -c -
-if [[ -n ${RA_DEPLOY_SITE:-} ]]; then
-    [[ $RA_DEPLOY_SITE =~ ^[a-z0-9][a-z0-9_-]*$ ]]
-    profile="$agent/deploy/control/sites/$RA_DEPLOY_SITE/deployment.json"
-else
-    profiles=("$agent/deploy/control/sites/"*/deployment.json)
-    [[ ${#profiles[@]} == 1 && -f ${profiles[0]} ]] || { echo 'Select a site with RA_DEPLOY_SITE'; exit 1; }
-    profile=${profiles[0]}
-fi
-guest_hostname=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hostname"])' "$profile")
 lab=$(mktemp -d /tmp/real-agent-deploy-vm.XXXXXXXX)
 printf 'VM rehearsal evidence: %s\n' "$lab"
 inputs=$lab/inputs
 mkdir -p "$inputs"/{archives,foundation/usr/bin} "$lab/source/agent"
 cp "$agent/tests/fixtures/deployment-vm/"{guest.sh,site.py} "$inputs/"
-cp "$profile" "$inputs/deployment.json"
+python3 "$agent/tests/site_fixture.py" "$inputs/deployment.toml"
+guest_hostname=$(python3 -c 'import sys,tomllib;print(tomllib.load(open(sys.argv[1],"rb"))["hostname"])' "$inputs/deployment.toml")
+cp "$inputs/deployment.toml" "$lab/source/deployment.toml"
 cp "$RA_TEST_OPENCODE_BIN" "$inputs/opencode"
 cp -R "$agent/"{real_agent,deploy,tools} "$lab/source/agent/"
 git -C "$lab/source" init -q --object-format=sha1
@@ -36,10 +29,10 @@ for version in one two unhealthy; do
         sed -i 's|^ExecStart=.*|ExecStart=/usr/bin/sleep infinity|' \
             "$lab/source/agent/deploy/control/real-agent-control.service"
     fi
-    git -C "$lab/source" add agent
+    git -C "$lab/source" add agent deployment.toml
     git -C "$lab/source" commit -qm "$version"
     git -C "$lab/source" rev-parse HEAD > "$inputs/archives/$version.sha"
-    git -C "$lab/source" archive HEAD agent > "$inputs/archives/$version.tar"
+    git -C "$lab/source" archive HEAD agent deployment.toml > "$inputs/archives/$version.tar"
 done
 # Copy only the few programs absent in the minimal cloud image from the Noble Runner.
 # Shared libraries already present in the guest take precedence.

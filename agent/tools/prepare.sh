@@ -6,6 +6,18 @@ umask 077
 
 fail() { printf 'Worker preparation: %s\n' "$*" >&2; exit 1; }
 
+agent=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+profile=${RA_SITE_PROFILE:-}
+# Project enrollment drops to each service UID. At that boundary the release
+# carries the public, read-only copy; the root-only bootstrap profile stays private.
+if [[ -f $agent/RELEASE_COMMIT ]]; then
+    profile=$agent/deployment.toml
+fi
+layout=$(python3 "$agent/real_agent/site_settings.py" "$profile" shell)
+eval "$layout"
+
+acl_text() { printf '%s\n' "$@" | LC_ALL=C sort; }
+
 trusted_ancestry() {
     local dir=$1 mode
     [[ $dir == /* && $dir == "$(realpath -e -- "$dir")" ]] || fail "expected a canonical directory: $dir"
@@ -30,12 +42,11 @@ ensure_dir() {
 
 prepare_rootfs() {
     local root=$1 binary=$2
-    local agent expected
-    agent=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+    local expected
     expected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["binary_sha256"])' \
         "$agent/real_agent/opencode.lock.json")
     trusted_ancestry "$root/opt"
-    [[ $root != / && $root != /data/real-agent-compute/releases/* ]] ||
+    [[ $root != / && $root != "$RELEASES/"* ]] ||
         fail "use an offline staging rootfs outside the release tree"
     [[ -f $binary && $(sha256sum < "$binary" | cut -d ' ' -f 1) == "$expected" ]] ||
         fail "OpenCode checksum does not match the release lock"
@@ -99,14 +110,15 @@ prepare_rootfs() {
             mount --bind "/dev/$device" "$root/dev/$device"
         done
         exec env -i PATH=/opt/real-agent/bin:/usr/bin:/bin HOME=/home/agent PYTHONPATH=/opt/real-agent/lib \
+            EXPECTED_USER="$5" EXPECTED_GROUP="$6" \
             /usr/sbin/chroot --userspec="$2:$3" --groups="$3" "$root" /bin/sh -ec "$4"
-    ' smoke "$root" "$worker_uid" "$worker_gid" '
+    ' smoke "$root" "$WORKER_UID" "$WORKER_GID" '
         cd /workspace
         /bin/bash -c "exit 0"
         git --version
         for tool in unshare mount setpriv; do test -x "/usr/bin/$tool"; done
-        test "$(id -un)" = real-agent-worker
-        test "$(id -gn)" = real-agent-worker
+        test "$(id -un)" = "$EXPECTED_USER"
+        test "$(id -gn)" = "$EXPECTED_GROUP"
         for tool in find grep sed; do command -v "$tool"; done
         rg --version
         /usr/bin/python3 -B -s -P -c "import http.server, ssl, socket, termios, real_agent.worker_runner"
@@ -114,7 +126,7 @@ prepare_rootfs() {
         ra-compute --help
         ra-discussions --help
         ra-publish --help
-    '
+    ' "$WORKER_USER" "$WORKER_GROUP"
 
 }
 
@@ -123,7 +135,7 @@ private_worker_dir() {
     [[ -d $directory && ! -L $directory ]] || fail "unsafe Worker directory: $directory"
     local attributes
     attributes=$(stat -c '%u:%g:%a' -- "$directory")
-    [[ $attributes == 993:979:700 || $attributes == 993:979:710 ]] ||
+    [[ $attributes == $WORKER_UID:$WORKER_GID:700 || $attributes == $WORKER_UID:$WORKER_GID:710 ]] ||
         fail "expected a private Worker directory: $directory"
 }
 
@@ -131,9 +143,9 @@ check_traversal_dir() {
     local path=$1 acl
     private_worker_dir "$path"
     acl=$(getfacl -cpn -- "$path" | sed '/^$/d' | LC_ALL=C sort)
-    [[ $acl == $'group::---\nother::---\nuser::rwx' ||
-       $acl == $'group::---\nmask::--x\nother::---\nuser:994:--x\nuser::rwx' ||
-       $acl == $'group::---\nmask::--x\nother::---\nuser:994:--x\nuser:997:--x\nuser::rwx' ]] ||
+    [[ $acl == "$(acl_text group::--- other::--- user::rwx)" ||
+       $acl == "$(acl_text group::--- mask::--x other::--- "user:$RUNTIME_UID:--x" user::rwx)" ||
+       $acl == "$(acl_text group::--- mask::--x other::--- "user:$RUNTIME_UID:--x" "user:$CONTROL_UID:--x" user::rwx)" ]] ||
         fail "existing ancestor ACL requires review: $path"
 }
 
@@ -144,7 +156,7 @@ check_unshared_entries() (
         [[ $path == "$allowed" ]] && continue
         [[ ! -L $path && ( -f $path || -d $path ) ]] || fail "unexpected unshared entry: $path"
         read -r owner mode < <(stat -c '%u %a' -- "$path")
-        [[ $owner == 0 || $owner == 993 ]] || fail "unexpected owner on unshared entry: $path"
+        [[ $owner == 0 || $owner == "$WORKER_UID" ]] || fail "unexpected owner on unshared entry: $path"
         if (( (8#$mode & 077) != 0 )); then
             # Already-authorized project/MR parents expose only named traversal.
             [[ $parent != "$worker_home" && -d $path && $mode == 710 ]] ||
@@ -160,9 +172,9 @@ if [[ ${1-} == enroll-owner ]]; then
     [[ $# == 3 && $3 =~ ^[1-9][0-9]{0,14}$ ]] || fail "invalid project"
     case $2 in
     worker)
-        [[ $(id -u):$(id -g) == 993:979 ]] || fail "Worker credentials required"
-        worker_home=/data/real-agent-worker
-        workspaces=$worker_home/workspaces
+        [[ $(id -u):$(id -g) == $WORKER_UID:$WORKER_GID ]] || fail "Worker credentials required"
+        worker_home=$WORKER_HOME
+        workspaces=$WORKER_WORKSPACES
         check_traversal_dir "$worker_home"
         for parent in "$workspaces" "$workspaces/$3"; do
             if [[ ! -e $parent && ! -L $parent ]]; then mkdir -m 0700 -- "$parent"; fi
@@ -171,22 +183,22 @@ if [[ ${1-} == enroll-owner ]]; then
         check_unshared_entries "$worker_home" "$workspaces"
         check_unshared_entries "$workspaces" "$workspaces/$3"
         check_unshared_entries "$workspaces/$3" ""
-        setfacl -m u:997:--x,u:994:--x,g::---,o::---,m::--x -- "$worker_home" "$workspaces" "$workspaces/$3"
+        setfacl -m "u:$CONTROL_UID:--x,u:$RUNTIME_UID:--x,g::---,o::---,m::--x" -- "$worker_home" "$workspaces" "$workspaces/$3"
         ;;
     runtime)
-        [[ $(id -u):$(id -g) == 994:981 ]] || fail "Runtime credentials required"
-        parent=/data/real-agent-runtime
-        ensure_dir "$parent" 994 981 0700
+        [[ $(id -u):$(id -g) == $RUNTIME_UID:$RUNTIME_GID ]] || fail "Runtime credentials required"
+        parent=$RUNTIME_HOME
+        ensure_dir "$parent" "$RUNTIME_UID" "$RUNTIME_GID" 0700
         for name in runtime-state environments "environments/$3"; do
-            ensure_dir "$parent/$name" 994 981 0700
+            ensure_dir "$parent/$name" "$RUNTIME_UID" "$RUNTIME_GID" 0700
         done
         ;;
     control)
-        [[ $(id -u):$(id -g) == 997:983 ]] || fail "Control credentials required"
-        parent=/data/real-agent-control
-        ensure_dir "$parent" 997 983 0700
+        [[ $(id -u):$(id -g) == $CONTROL_UID:$CONTROL_GID ]] || fail "Control credentials required"
+        parent=$CONTROL_HOME
+        ensure_dir "$parent" "$CONTROL_UID" "$CONTROL_GID" 0700
         for name in state state/database state/logs state/channels "state/channels/$3"; do
-            ensure_dir "$parent/$name" 997 983 0700
+            ensure_dir "$parent/$name" "$CONTROL_UID" "$CONTROL_GID" 0700
         done
         ;;
     *) fail "unknown owner" ;;
@@ -195,51 +207,54 @@ if [[ ${1-} == enroll-owner ]]; then
 fi
 
 [[ $(id -u) == 0 ]] || fail "run under an approved administrator account"
-[[ $(id -u real-agent-control) == 997 && $(id -g real-agent-control) == 983 &&
-    $(getent group real-agent-control | cut -d : -f 3) == 983 ]] || fail "expected real-agent-control 997:983"
-[[ $(id -u real-agent-runtime) == 994 && $(id -g real-agent-runtime) == 981 &&
-    $(getent group real-agent-runtime | cut -d : -f 3) == 981 ]] || fail "expected real-agent-runtime 994:981"
-worker_uid=$(id -u real-agent-worker)
-worker_gid=$(id -g real-agent-worker)
-[[ $worker_uid == 993 && $worker_gid == 979 &&
-    $(getent group real-agent-worker | cut -d : -f 3) == "$worker_gid" ]] || fail "expected a separate Worker"
+for role in CONTROL RUNTIME WORKER; do
+    user=${role}_USER group=${role}_GROUP uid=${role}_UID gid=${role}_GID
+    [[ $(id -u "${!user}") == "${!uid}" && $(id -g "${!user}") == "${!gid}" &&
+       $(getent group "${!group}" | cut -d : -f 3) == "${!gid}" ]] ||
+        fail "account does not match profile: ${!user}"
+done
+
+[[ $(getent group "$RPC_GROUP" | cut -d : -f 3) == "$RPC_GID" &&
+   $(getent group "$WORKSPACE_GROUP" | cut -d : -f 3) == "$WORKSPACE_GID" ]] ||
+    fail "unexpected service groups"
 
 case ${1-} in
     rootfs) [[ $# == 3 ]] || fail "usage: prepare.sh rootfs STAGED_ROOTFS VERIFIED_OPENCODE"
             prepare_rootfs "$2" "$3" ;;
     dependency-cache)
         [[ $# == 1 ]] || fail "usage: prepare.sh dependency-cache"
-        trusted_ancestry /data/real-agent-compute
-        cache=/data/real-agent-compute/dependencies
+        trusted_ancestry "$RELEASE_HOME"
+        cache=$DEPENDENCIES
         if [[ ! -e $cache && ! -L $cache ]]; then
             mkdir -m 0700 -- "$cache"
             # A named Runtime UID also works for the rootless daemon without supplementary groups.
-            setfacl --set 'u::rwx,u:994:r-x,g::---,m::r-x,o::---' -- "$cache"
-            setfacl -d --set 'u::rwx,u:994:r-x,g::---,m::r-x,o::---' -- "$cache"
-            chown 997:983 -- "$cache"
+            setfacl --set "u::rwx,u:$RUNTIME_UID:r-x,g::---,m::r-x,o::---" -- "$cache"
+            setfacl -d --set "u::rwx,u:$RUNTIME_UID:r-x,g::---,m::r-x,o::---" -- "$cache"
+            chown "$CONTROL_UID:$CONTROL_GID" -- "$cache"
         fi
-        [[ -d $cache && ! -L $cache && $(stat -c '%u:%g:%a' -- "$cache") == 997:983:750 ]] ||
+        [[ -d $cache && ! -L $cache && $(stat -c '%u:%g:%a' -- "$cache") == $CONTROL_UID:$CONTROL_GID:750 ]] ||
             fail "unexpected dependency cache"
         acl=$(getfacl -cpn -- "$cache" | sed '/^$/d' | LC_ALL=C sort)
-        [[ $acl == $'default:group::---\ndefault:mask::r-x\ndefault:other::---\ndefault:user:994:r-x\ndefault:user::rwx\ngroup::---\nmask::r-x\nother::---\nuser:994:r-x\nuser::rwx' ]] ||
+        [[ $acl == "$(acl_text default:group::--- default:mask::r-x default:other::--- \
+                "default:user:$RUNTIME_UID:r-x" default:user::rwx group::--- mask::r-x other::--- \
+                "user:$RUNTIME_UID:r-x" user::rwx)" ]] ||
             fail "unexpected dependency cache ACL"
         ;;
     project)
         [[ $# == 3 && $2 =~ ^[1-9][0-9]{0,14}$ && $3 == --traversal-acl ]] ||
             fail "usage: prepare.sh project PROJECT_ID --traversal-acl"
-        trusted_ancestry /data
-        ensure_dir /data/real-agent-control 997 983 0700
-        rpc_gid=$(getent group real-agent-rpc | cut -d : -f 3)
-        [[ $rpc_gid =~ ^[0-9]+$ && $(getent group real-agent-workspace | cut -d : -f 3) == 978 ]] ||
-            fail "unexpected service groups"
-        for gid in $(id -G real-agent-worker); do
-            [[ $gid != 0 && $gid != 983 && $gid != "$rpc_gid" ]] || fail "unsafe Worker groups"
+        for home in "$CONTROL_HOME" "$RUNTIME_HOME" "$WORKER_HOME"; do
+            trusted_ancestry "$(dirname -- "$home")"
+        done
+        ensure_dir "$CONTROL_HOME" "$CONTROL_UID" "$CONTROL_GID" 0700
+        for gid in $(id -G "$WORKER_USER"); do
+            [[ $gid != 0 && $gid != "$CONTROL_GID" && $gid != "$RPC_GID" ]] || fail "unsafe Worker groups"
         done
         script=$(realpath -e -- "${BASH_SOURCE[0]}")
         for role in worker runtime control; do
-            user=real-agent-$role
-            /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/setpriv --no-new-privs \
-                --reuid="$(id -u "$user")" --regid="$(id -g "$user")" --clear-groups \
+            uid=${role^^}_UID gid=${role^^}_GID
+            /usr/bin/env -i PATH=/usr/bin:/bin RA_SITE_PROFILE="$PROFILE" /usr/bin/setpriv --no-new-privs \
+                --reuid="${!uid}" --regid="${!gid}" --clear-groups \
                 /bin/bash "$script" enroll-owner "$role" "$2"
         done ;;
     *) fail "expected rootfs, dependency-cache or project" ;;

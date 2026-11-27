@@ -10,7 +10,7 @@ import tempfile
 import threading
 
 from . import evidence
-from .deployment import CONTROL_STATE, ENV_KEY, control_uid, mr_path
+from .deployment import SITE, SETTINGS, CONTROL_STATE, ENV_KEY, control_uid, mr_path
 from .local_runtime import _write_json
 from .retention_files import rotate_service_log, slot_files
 from .runtime_socket import RuntimeClient, RuntimeServer
@@ -18,8 +18,8 @@ from .store import utc_now
 from .worker_source import stable_capture
 from .workspace import MergeRequestBaseline
 
-SOCKET = Path(CONTROL_STATE) / "tasks/retention.sock"
-SERVICE_LOG_DAYS = 14
+SOCKET = Path(SETTINGS["RETENTION_SOCKET"])
+SERVICE_LOG_DAYS = SITE["control"]["service_log_days"]
 # The existing SQLite guard also blocks claim_next(). Phase 1 is the durable
 # point of no return. A reopen after that point waits for a clean rebuild.
 REQUESTED, DRAINING, RETIRING, CLEANED = -1, 0, 1, 2

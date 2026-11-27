@@ -1,12 +1,6 @@
-"""UID 995 trusted exec service; the GitLab control process is a socket client.
-
-No model can reach this socket. Project mapping is operator-owned. Durable note
-IDs prevent replay after control/broker restart; unknown remote effects are sent
-to human review. GitLab credentials remain solely in the control process.
-"""
+"""Control task execution, durable task journals and recovery."""
 from __future__ import annotations
 
-import argparse
 import base64
 from contextlib import nullcontext
 import fcntl
@@ -14,27 +8,20 @@ import hashlib
 import json
 import math
 import os
-import signal
-import socket
-import socketserver
-import struct
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .executor import (ExecutionArtifacts, ExecutionContext, ExecutionResult, ExecutionStatus,
-                       ExecutorNeedsReview, ExecutorPermanentError, ExecutorCanceled)
+from .deployment import SITE
+from .executor import ExecutionArtifacts, ExecutionContext, ExecutionResult, ExecutionStatus
 from . import evidence
-from .gitlab import GitLabAssignmentDenied, GitLabError, GitLabPreflightTransient, GitLabSourceAccessError
+from .gitlab import GitLabError
 from .job_tools import recover_edits
 from .local_runtime import TERMINAL, _write_json
-from .opencode import ModelGateway, OpenCodeExecutor
 from .publication import PublicationRefused, publish
-from .sandbox import verify_cgroup
-from .runtime_socket import RuntimeClient, RuntimeServer, receive, send
-from .storage import StorageBudget, StorageExceeded, available_storage
+from .storage import TASK_START_RESERVE_BYTES, StorageBudget, StorageExceeded, available_storage
 from .store import Store, Task
 from .worker_baseline import WorkerBaseline
 from .workspace import (GitRepositoryCache, MergeRequestBaseline, WorkspaceBaselineError,
@@ -63,100 +50,6 @@ def decode_result(data):
                            retryable=False, metadata=data.get("metadata", {}))
 
 
-class BrokerExecutor:
-    """Control-side Executor. This object owns no Workspace or Docker access."""
-    name = "opencode-broker"
-    use_store_lineage = False
-
-    def __init__(self, client, baseline_resolver, *, reply_footer=True):
-        self.client, self.baseline_resolver, self.active = client, baseline_resolver, None
-        self.stopping = threading.Event()
-        self.reply_footer = reply_footer
-
-    def task_budget(self, project):
-        return 300
-
-    def resolve_baseline(self, identity, context):
-        return self.baseline_resolver(identity)
-
-    def execute(self, context):
-        if self.stopping.is_set():
-            raise ExecutorCanceled("control stopped before broker admission")
-        task = context.task
-        identity = WorkspaceIdentity(task.project_id, task.noteable_type, task.noteable_iid)
-        try:
-            for delay in (.25, .5, None):
-                try:
-                    baseline = self.resolve_baseline(identity, context)
-                    break
-                except GitLabPreflightTransient:
-                    remaining = context.remaining_seconds()
-                    if remaining is not None and remaining <= (delay or 0):
-                        raise TimeoutError from None
-                    if delay is None:
-                        raise
-                    if self.stopping.wait(delay):
-                        raise ExecutorCanceled("control stopped before broker admission")
-        except ExecutorCanceled:
-            raise
-        except TimeoutError:
-            return ExecutionResult(status=ExecutionStatus.TIMED_OUT, error="task expired while waiting for GitLab baseline")
-        except GitLabAssignmentDenied:
-            return ExecutionResult(status=ExecutionStatus.FAILED, error="GitLab assignment access denied",
-                                   metadata={"admission_reason": "developer_access_required"})
-        except GitLabSourceAccessError as exc:
-            return ExecutionResult(status=ExecutionStatus.FAILED, error="GitLab source access unavailable",
-                                   metadata={"admission_reason": "source_access", "source_project_id": exc.project_id})
-        except Exception:
-            raise ExecutorPermanentError("trusted GitLab baseline unavailable or invalid") from None
-        fields = ("note_id", "project_id", "project_path", "noteable_type", "noteable_iid", "discussion_id",
-                  "author_id", "author_username", "body", "mode")
-        remaining = context.remaining_seconds()
-        if remaining == 0:
-            return ExecutionResult(status=ExecutionStatus.TIMED_OUT, error="task expired before source preparation")
-        budget = self.task_budget(task.project_id)
-        if remaining is not None:
-            budget = min(remaining, budget) if budget else remaining
-        request = {"version": 1, "task": {k: getattr(task, k) for k in fields}, "baseline": baseline.request_fields(),
-                   "timeout": budget}
-        if self.use_store_lineage:
-            request["prior"] = {"discussion_notes": list(context.discussion_notes),
-                                "workspace_note": context.workspace_predecessor}
-        self.active = task.note_id
-        try:
-            if self.stopping.is_set():
-                self.client.call("fence", note_id=task.note_id)
-                raise ExecutorCanceled("control stopped before broker admission")
-            data = self.client.call("execute", request=request)
-            if data.get("pending"):
-                raise ExecutorNeedsReview("broker task already running; inspect durable journal")
-            result = decode_result(data)
-            if result.metadata.get("review_required") or result.metadata.get("cleanup_blocked"):
-                raise ExecutorNeedsReview("broker evidence/cleanup requires operator review")
-            if (result.deliverable and (self.use_store_lineage or result.metadata.get("executor") in ("opencode", "worker-opencode", "worker-cli"))
-                    and not result.metadata.get("evidence_verified")):
-                raise ExecutorNeedsReview("broker success lacks verified frozen evidence")
-            if self.reply_footer and result.deliverable and result.metadata.get("executor") in ("opencode", "worker-opencode", "worker-cli"):
-                records = result.metadata.get("compute_results", [])
-                evidence = [f"`{item['run_id']}`: {item['status']} (exit={item['exit_code']})" for item in records[:16]]
-                anchor = "检出 HEAD" if result.metadata["executor"] == "opencode" else "可信源码基线"
-                footer = ("\n\n---\n受控执行记录：" + anchor + " `" + result.artifacts.commit_sha + "`；源项目未自动提交或推送。\n"
-                          + ("\n".join(evidence) if evidence else "本次未调用计算工具。"))
-                result = replace(result, body=result.body + footer)
-            return result
-        except (ExecutorNeedsReview, ExecutorCanceled):
-            raise
-        except Exception:
-            raise ExecutorNeedsReview("broker delivery/outcome unknown; inspect note journal before retry") from None
-        finally:
-            self.active = None
-
-    def cancel(self):
-        self.stopping.set()
-        if self.active is not None:
-            self.client.call("fence", note_id=self.active)
-
-
 @dataclass
 class ActiveTask:
     workspace: str
@@ -167,8 +60,9 @@ class ActiveTask:
 
 
 class TaskManager:
-    def __init__(self, root, projects, runtime_client, executor_factory, *, worker_workspace=False, agent_commit=None,
-                 max_workers=1, max_timeout=300, launcher=None, gitlab=None):
+    def __init__(self, root, projects, runtime_client, executor_factory, *, worker_workspace=True, agent_commit=None,
+                 max_workers=SITE["resources"]["worker_policy"]["max_workers"],
+                 max_timeout=SITE["resources"]["worker_policy"]["executor_timeout_seconds"], launcher=None, gitlab=None):
         self.root, self.projects, self.client, self.factory = Path(root), projects, runtime_client, executor_factory
         self.agent_commit = agent_commit
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -198,7 +92,8 @@ class TaskManager:
             else:
                 self.manager = WorkspaceManager(Store(str(self.root / "workspaces.sqlite3")),
                                                 workspace_root=self.root / "workspaces",
-                                                repo_cache_root=self.root / "repos", git_timeout=60)
+                                                repo_cache_root=self.root / "repos",
+                                                git_timeout=SITE["resources"]["git"]["cache_command_seconds"])
             self.recover()
         except Exception:
             self.owner.close(); raise
@@ -421,7 +316,7 @@ class TaskManager:
         settings = self.projects[str(project)]
         if self.max_timeout == 0:
             return settings.get("timeout_seconds", 0)
-        return min(settings.get("timeout_seconds", 300), self.max_timeout)
+        return min(settings.get("timeout_seconds", self.max_timeout), self.max_timeout)
 
     def reinitialize_missing_workspace(self, identity, task, previous_note):
         if (self.task_store is None or self.launcher is None or self.gitlab is None
@@ -516,7 +411,7 @@ class TaskManager:
             if len(self.active_tasks) >= self.max_workers or any(
                     active.workspace == identity.key for active in self.active_tasks.values()):
                 raise ValueError("workspace already in use or task limit reached")
-            self.check_storage(reserve=16 * 1024**2)
+            self.check_storage(reserve=TASK_START_RESERVE_BYTES)
             directory.mkdir(mode=0o700)
             state = {"status": "preparing", "fingerprint": fingerprint, "request": request, "agent_commit": self.agent_commit}
             if profile != "default":
@@ -707,74 +602,9 @@ class TaskManager:
         self.owner.close()
 
 
-# r2 compatibility for the original Unix-socket deployment and its tests.
-BrokerService = TaskManager
-
-
-class _Handler(socketserver.BaseRequestHandler):
-    def handle(self):
-        try:
-            _, uid, _ = struct.unpack("3i", self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-            if uid not in self.server.allowed_uids:
-                raise ValueError("control peer denied")
-            value = receive(self.request, max_frame=1024**2)
-            operation = value.pop("op")
-            if operation not in ("execute", "status", "logs", "cancel", "fence", "artifact"):
-                raise ValueError("unsupported broker operation")
-            send(self.request, {"result": getattr(self.server.runtime, operation)(**value)})
-        except MaterialsExpired as exc:
-            send(self.request, {"error": str(exc)})
-        except Exception:
-            try: send(self.request, {"error": "broker request failed; inspect note journal"})
-            except OSError: pass
-
-
-class BrokerServer(RuntimeServer):
-    def __init__(self, path, backend, control_uid):
-        super().__init__(path, backend, allowed_uids=(control_uid,))
-        self.RequestHandlerClass = _Handler
-
-
 def trusted_path(path):
     path = Path(path).absolute()
     for part in (path, *path.parents):
         info = part.lstat()
         if part.is_symlink() or info.st_uid != 0 or info.st_mode & 0o022:
             raise ValueError("root-owned, non-writable program/config ancestry required")
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", required=True)
-    parser.add_argument("--socket", default="/run/real-agent-broker/broker.sock")
-    parser.add_argument("--control-uid", type=int, default=997)
-    args = parser.parse_args()
-    if os.getuid() != 995:
-        raise ValueError("broker must run as UID 995")
-    os.umask(0o077)
-    path = Path(args.config)
-    trusted_path(path)
-    for module in Path(__file__).parent.glob("*.py"):
-        trusted_path(module)
-    settings = json.loads(path.read_text())
-    trusted_path(Path(settings["binary"]))
-    verify_cgroup()
-    client = RuntimeClient("/run/real-agent-compute/runtime.sock")
-    def factory(manager, root):
-        return OpenCodeExecutor(manager, client, root, settings["binary"], lambda: ModelGateway(**settings["provider"]))
-    backend = BrokerService(settings["root"], settings["projects"], client, factory)
-    try:
-        server = BrokerServer(args.socket, backend, args.control_uid)
-    except Exception:
-        backend.close(); raise
-    def stop(*_):
-        for note_id in tuple(backend.active_tasks):
-            backend.cancel(note_id)
-        threading.Thread(target=server.shutdown, daemon=True).start()
-    signal.signal(signal.SIGTERM, stop);signal.signal(signal.SIGINT, stop)
-    try: server.serve_forever(poll_interval=.2)
-    finally: server.server_close();backend.close()
-
-
-if __name__ == "__main__":
-    main()

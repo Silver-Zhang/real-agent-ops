@@ -2,32 +2,31 @@
 Description=REAL Agent GitLab Control
 Requires=real-agent-runtime.service real-agent-worker-launch.socket
 After=network-online.target real-agent-runtime.service real-agent-worker-launch.socket
-RequiresMountsFor=/data/real-agent-control/state
+RequiresMountsFor=@CONTROL_STATE@
 
 [Service]
 Type=simple
-User=real-agent-control
-Group=real-agent-control
-SupplementaryGroups=real-agent-rpc
-WorkingDirectory=/data/real-agent-compute/releases/RELEASE_COMMIT
-Environment=PYTHONPATH=/data/real-agent-compute/releases/RELEASE_COMMIT
-EnvironmentFile=/etc/real-agent-platform/control.env
-ExecStart=/usr/bin/python3 -B -s -P -m real_agent
+User=@CONTROL_USER@
+Group=@CONTROL_GROUP@
+SupplementaryGroups=@RPC_GROUP@
+WorkingDirectory=@RELEASE@
+Environment=PYTHONPATH=@RELEASE@
+EnvironmentFile=@CONFIG_DIR@/control.env
+ExecStart=/usr/bin/env RA_EXECUTOR=worker GIT_TERMINAL_PROMPT=0 RA_SITE_PROFILE=@ACTIVE_PROFILE@ HOME=@CONTROL_STATE@ GIT_CONFIG_GLOBAL=@CONFIG_DIR@/gitconfig RA_SERVICE_LOG=@CONTROL_STATE@/logs/service.log /usr/bin/python3 -B -s -P -m real_agent
 UMask=0077
 Restart=on-failure
-RestartSec=10
-TimeoutStopSec=90
+RestartSec=@RESOURCE_SERVICES_RESTART_SECONDS@
+TimeoutStopSec=@RESOURCE_SERVICES_STOP_SECONDS@
 KillMode=control-group
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=tmpfs
 PrivateTmp=yes
-ReadWritePaths=/data/real-agent-control/state
-ReadWritePaths=-/data/real-agent-compute/dependencies
-Environment=RA_SERVICE_LOG=/data/real-agent-control/state/logs/service.log
-MemoryMax=1G
-CPUQuota=25%
-TasksMax=64
+ReadWritePaths=@CONTROL_STATE@
+ReadWritePaths=-@DEPENDENCIES@
+MemoryMax=@RESOURCE_CONTROL_MEMORY_MIB@M
+CPUQuota=@RESOURCE_CONTROL_CPU_PERCENT@%
+TasksMax=@RESOURCE_CONTROL_TASKS@
 
 [Install]
 WantedBy=multi-user.target

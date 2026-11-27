@@ -1,6 +1,7 @@
 """HTTPS fixtures for GitLab and the OpenAI-compatible provider in the VM."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import ssl
 import socket
@@ -69,7 +70,7 @@ class Site(BaseHTTPRequestHandler):
             command = ('curl -qfsS --unix-socket /tmp/gitlab-https.sock '
                        '--cacert "$CREDENTIALS_DIRECTORY/gitlab-ca-bundle" '
                        '--header "@$CREDENTIALS_DIRECTORY/gitlab-api-header" '
-                       'https://gitlab.reallab.org.cn/api/v4/projects/496/jobs/1/trace')
+                       '"${RA_GITLAB_BASE_URL:?}/api/v4/projects/496/jobs/1/trace"')
             delta["tool_calls"] = [{"index": 0, "id": "fixture-job-trace", "type": "function",
                                     "function": {"name": "bash", "arguments": json.dumps(
                                         {"command": command, "description": "Read fixture CI log"})}}]
@@ -84,11 +85,10 @@ class Site(BaseHTTPRequestHandler):
 
 
 def docker_socket():
-    endpoint = "/run/user/994/docker.sock"
+    endpoint = os.environ["DOCKER_SOCKET"]
     with socket.socket(socket.AF_UNIX) as sock:
         sock.bind(endpoint)
-        import os
-        os.chown(endpoint, 994, 981)
+        os.chown(endpoint, int(os.environ["RUNTIME_UID"]), int(os.environ["RUNTIME_GID"]))
         sock.listen()
         while True:
             client, _ = sock.accept()
@@ -96,7 +96,8 @@ def docker_socket():
 
 
 threading.Thread(target=docker_socket, daemon=True).start()
-server = ThreadingHTTPServer(("192.168.9.74", 443), Site)
+address, port = os.environ["GITLAB_UPSTREAM"].split(":")
+server = ThreadingHTTPServer((address, int(port)), Site)
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 tls.load_cert_chain("/var/lib/ra-fixture/tls.crt", "/var/lib/ra-fixture/tls.key")
 server.socket = tls.wrap_socket(server.socket, server_side=True)

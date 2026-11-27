@@ -1,4 +1,4 @@
-"""Static Server 29 contracts; tests need neither service accounts nor PID 1 access."""
+"""Static deployment contracts; tests need neither service accounts nor PID 1 access."""
 from datetime import date
 import json
 import logging
@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from real_agent import control_worker, deployment
+from real_agent.site_settings import render, values
 from real_agent.retention_files import rotate_service_log
 from real_agent.worker_execution import SystemWorker
 from real_agent.worker_launch import unit_name
@@ -20,16 +21,21 @@ from real_agent.worker_launch import unit_name
 
 AGENT = Path(__file__).resolve().parents[1]
 DEPLOY = AGENT / "deploy"
-RELEASE = "/data/real-agent-compute/releases/RELEASE_COMMIT"
-SLOT = "/data/real-agent-worker/workspaces/%I"
-CHANNEL = "/data/real-agent-control/state/channels/%I"
-BUILD = "/data/real-agent-runtime/environments/%I/build"
+SETTINGS = values(deployment.SITE, commit="a" * 40)
+RELEASE = SETTINGS["RELEASE"]
+SLOT = SETTINGS["WORKER_WORKSPACES"] + "/%I"
+CHANNEL = SETTINGS["CONTROL_STATE"] + "/channels/%I"
+BUILD = SETTINGS["RUNTIME_ENVIRONMENTS"] + "/%I/build"
+
+
+def render_unit(template):
+    return render(template.read_text(), SETTINGS)
 
 
 def unit_file(name):
     directives = {}
     template, = DEPLOY.glob(f"*/{name}")
-    for line in template.read_text().splitlines():
+    for line in render_unit(template).splitlines():
         if line and not line.startswith(("#", "[")):
             key, value = line.split("=", 1)
             directives.setdefault(key, []).append(value)
@@ -58,20 +64,20 @@ class DeploymentTests(unittest.TestCase):
 
     def test_control_account_lookup_uses_renamed_account_and_numeric_identity(self):
         with patch.object(deployment.pwd, "getpwnam") as lookup:
-            lookup.return_value = SimpleNamespace(pw_uid=997, pw_gid=983)
-            self.assertEqual(deployment.control_uid(), 997)
-            lookup.assert_called_once_with("real-agent-control")
-            for uid, gid in ((995, 983), (997, 981)):
+            lookup.return_value = SimpleNamespace(pw_uid=deployment.CONTROL_UID, pw_gid=deployment.CONTROL_GID)
+            self.assertEqual(deployment.control_uid(), deployment.CONTROL_UID)
+            lookup.assert_called_once_with(SETTINGS["CONTROL_USER"])
+            for uid, gid in ((deployment.RUNTIME_UID, deployment.CONTROL_GID), (deployment.CONTROL_UID, deployment.RUNTIME_GID)):
                 lookup.return_value = SimpleNamespace(pw_uid=uid, pw_gid=gid)
                 with self.assertRaises(ValueError):
                     deployment.control_uid()
 
     def test_worker_lookup_requires_the_private_home_account(self):
         with patch.object(deployment.pwd, "getpwnam") as lookup:
-            lookup.return_value = SimpleNamespace(pw_uid=993, pw_gid=979)
-            self.assertEqual(deployment.worker_uid(), 993)
-            lookup.assert_called_once_with("real-agent-worker")
-            lookup.return_value = SimpleNamespace(pw_uid=993, pw_gid=983)
+            lookup.return_value = SimpleNamespace(pw_uid=deployment.WORKER_UID, pw_gid=deployment.WORKER_GID)
+            self.assertEqual(deployment.worker_uid(), deployment.WORKER_UID)
+            lookup.assert_called_once_with(SETTINGS["WORKER_USER"])
+            lookup.return_value = SimpleNamespace(pw_uid=deployment.WORKER_UID, pw_gid=deployment.CONTROL_GID)
             with self.assertRaises(ValueError):
                 deployment.worker_uid()
 
@@ -79,16 +85,20 @@ class DeploymentTests(unittest.TestCase):
         pilot = unit_file("real-agent-control.service")
         runtime = unit_file("real-agent-runtime.service")
         launcher = unit_file("real-agent-worker-launch.socket")
-        self.assertEqual(pilot["User"], ["real-agent-control"])
-        self.assertEqual(pilot["Group"], ["real-agent-control"])
-        self.assertEqual(pilot["SupplementaryGroups"], ["real-agent-rpc"])
-        self.assertEqual(runtime["User"], ["real-agent-runtime"])
-        self.assertEqual(runtime["Group"], ["real-agent-runtime"])
-        self.assertEqual(runtime["SupplementaryGroups"], ["real-agent-rpc real-agent-workspace"])
-        self.assertIn("--control-shared-workspace", runtime["ExecStart"][0].split())
-        self.assertEqual(runtime["RuntimeDirectory"], ["real-agent-runtime"])
+        self.assertEqual(pilot["User"], [SETTINGS["CONTROL_USER"]])
+        self.assertEqual(pilot["Group"], [SETTINGS["CONTROL_GROUP"]])
+        self.assertEqual(pilot["SupplementaryGroups"], [SETTINGS["RPC_GROUP"]])
+        self.assertEqual(runtime["User"], [SETTINGS["RUNTIME_USER"]])
+        self.assertEqual(runtime["Group"], [SETTINGS["RUNTIME_GROUP"]])
+        self.assertEqual(runtime["SupplementaryGroups"], [SETTINGS["RPC_GROUP"] + " " + SETTINGS["WORKSPACE_GROUP"]])
+        self.assertEqual(runtime["ExecStart"][0].split()[-2:], ["-m", "real_agent.runtime_socket"])
+        self.assertEqual(runtime["RuntimeDirectory"], [SETTINGS["RUNTIME_DIRECTORY"]])
         self.assertEqual(runtime["RuntimeDirectoryMode"], ["0750"])
-        self.assertEqual(runtime["BindReadOnlyPaths"], ["/run/user/994/docker.sock"])
+        self.assertEqual(runtime["BindReadOnlyPaths"], [SETTINGS["DOCKER_SOCKET"]])
+        self.assertEqual(runtime["ProtectHome"], ["tmpfs"])
+        self.assertEqual(runtime["WorkingDirectory"], [RELEASE])
+        self.assertEqual(runtime["ReadOnlyPaths"], [RELEASE])
+        self.assertNotIn(RELEASE, " ".join(runtime["ReadWritePaths"]).split())
         self.assertEqual(control_worker.RUNTIME_SOCKET, "/run/" + runtime["RuntimeDirectory"][0] + "/runtime.sock")
         self.assertEqual(launcher["SocketUser"], ["root"])
         self.assertEqual(launcher["SocketGroup"], pilot["Group"])
@@ -112,8 +122,8 @@ class DeploymentTests(unittest.TestCase):
 
     def test_worker_root_view_mounts_only_current_slot_and_build(self):
         worker = unit_file("real-agent-worker@.service")
-        self.assertEqual(worker["User"], ["real-agent-worker"])
-        self.assertEqual(worker["Group"], worker["User"])
+        self.assertEqual(worker["User"], [SETTINGS["WORKER_USER"]])
+        self.assertEqual(worker["Group"], [SETTINGS["WORKER_GROUP"]])
         self.assertNotIn("SupplementaryGroups", worker)
         self.assertNotIn("EnvironmentFile", worker)
         self.assertEqual(worker["RootDirectory"], [RELEASE + "/worker-root"])
@@ -139,13 +149,12 @@ class DeploymentTests(unittest.TestCase):
         ))
         script = AGENT / "tools/prepare.sh"
         subprocess.run(["bash", "-n", str(script)], check=True)
-        self.assertEqual(worker["worker"]["workspaces"], SLOT.rsplit("/", 1)[0])
-        self.assertEqual(worker["worker"]["workspaces"], deployment.WORKER_WORKSPACES)
+        self.assertNotIn("worker", worker)
+        self.assertEqual(deployment.WORKER_WORKSPACES, SLOT.rsplit("/", 1)[0])
         self.assertEqual(unit_file("real-agent-control.service")["ReadWritePaths"],
-                         [deployment.CONTROL_STATE, "-/data/real-agent-compute/dependencies"])
-        self.assertEqual(worker["backends"]["opencode"]["binary"], RELEASE + "/worker-root/opt/real-agent/opencode")
-        self.assertIn(worker["backends"]["opencode"]["binary"].split("/worker-root")[0] + "/worker-root", runbook)
-        for path in ("real-agent-runtime.service", "/run/real-agent-runtime",
+                         [deployment.CONTROL_STATE, "-" + SETTINGS["DEPENDENCIES"]])
+        self.assertEqual(worker["backends"]["opencode"]["binary"], "RELEASE_MANAGED")
+        for path in ("real-agent-runtime.service",
                      "prepare.sh rootfs", "prepare.sh project"):
             self.assertIn(path, runbook)
         for component in ("worker_runner.py", "agent_backend.py", "sandbox_client.py", "compute_terminal.py",

@@ -71,19 +71,10 @@ def build_executor(config: Config, *, check_only=False) -> Executor:
         if config.workspace_root or config.repo_cache_root:
             raise ConfigError("Worker task manager owns Workspace roots")
         return build_worker_executor(config, check_only=check_only)
-    if config.executor_name == "opencode":
-        from .broker import BrokerExecutor
-        from .runtime_socket import RuntimeClient
-        if config.workspace_root or config.repo_cache_root:
-            raise ConfigError("opencode Workspace belongs to the exec broker; unset control-side Workspace roots")
-        if not config.broker_socket.startswith("/") or config.broker_uid != 995:
-            raise ConfigError("Server 29 requires an absolute broker socket and UID 995")
-        client = GitLabClient(config.gitlab_base_url, config.gitlab_token, config.http_timeout)
-        return BrokerExecutor(RuntimeClient(config.broker_socket, expected_uid=config.broker_uid), client.baseline)
     if config.executor_name != "mock":
         raise ConfigError(
             f"executor {config.executor_name!r} is not available in this build; "
-            "expected worker, opencode (legacy broker), or mock"
+            "expected worker or mock"
         )
     return MockExecutor()
 

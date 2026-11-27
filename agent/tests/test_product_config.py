@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests.site_fixture import fixture_site, write_profile
+
 from real_agent.config import Config
 
 AGENT = Path(__file__).resolve().parents[1]
@@ -15,10 +17,14 @@ class ProductConfigTests(unittest.TestCase):
     def test_worker_ingress_matches_id_and_path_from_one_mapping(self):
         settings = {"projects": {"10": {"path": "one/sample"}, "20": {"path": "two/sample"}}}
         env = {"RA_WEBHOOK_SECRET": "fixture", "RA_EXECUTOR": "worker", "RA_WORKER_CONFIG": "/etc/private"}
-        with patch("real_agent.control_worker.read_settings", return_value=settings):
+        with tempfile.TemporaryDirectory() as tmp, patch("real_agent.control_worker.read_settings", return_value=settings):
+            site = fixture_site()
+            site["resources"]["worker_policy"]["executor_timeout_seconds"] = 170
+            profile = Path(tmp, "deployment.toml")
+            write_profile(profile, site)
+            env.update(RA_EXECUTOR_TIMEOUT="600", RA_SITE_PROFILE=str(profile))
             config = Config.from_env(env)
-            self.assertEqual(config.executor_timeout_seconds, 0)
-            self.assertEqual(Config.from_env(dict(env, RA_EXECUTOR_TIMEOUT="600")).executor_timeout_seconds, 600)
+            self.assertEqual(config.executor_timeout_seconds, 170)
             self.assertTrue(config.project_allowed("two/sample", 20))
             self.assertFalse(config.project_allowed("one/sample", 20))
             narrowed = Config.from_env(dict(env, RA_ALLOWED_PROJECTS="10"))
@@ -45,12 +51,16 @@ class ProductConfigTests(unittest.TestCase):
 
     def test_git_fetch_auth_is_bound_to_configured_https_remote(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory, "settings.json")
+            path = Path(directory, "worker.json")
+            profile = Path(directory, "deployment.toml")
+            site = fixture_site()
+            site["gitlab"]["url"] = "https://git.example"
+            site["paths"]["config_dir"] = directory
+            write_profile(profile, site)
             path.write_text(json.dumps({"projects": {"10": {"remote": "https://git.example/team/a.git",
                                                         "submodule_remotes": {"https://external.example/lib":
                                                                               "https://git.example/team/lib.git"}}}}))
-            env = dict(os.environ, RA_GITLAB_BASE_URL="https://git.example", RA_GITLAB_TOKEN="fixture-only",
-                       RA_WORKER_CONFIG=str(path))
+            env = dict(os.environ, RA_SITE_PROFILE=str(profile), RA_GITLAB_TOKEN="fixture-only")
             for protocol, host, repo, allowed in (
                 ("https", "git.example", "team/a.git", True), ("https", "git.example", "team/b.git", False),
                 ("https", "git.example", "team/lib.git", True), ("https", "external.example", "lib", False),

@@ -11,7 +11,7 @@ from tests.support import DISCUSSION_A, note_payload
 class ParseNoteEventTests(unittest.TestCase):
     def test_merge_request_diff_note(self):
         event = parse_note_event(note_payload(note_type="DiffNote"))
-        self.assertEqual(event.project_path, "thu-real/RMC")
+        self.assertEqual(event.project_path, "lab/sample")
         self.assertEqual(event.noteable_type, "MergeRequest")
         self.assertEqual(event.noteable_iid, 893)
         self.assertEqual(event.discussion_id, DISCUSSION_A)

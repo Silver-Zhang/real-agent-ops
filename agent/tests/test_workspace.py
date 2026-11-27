@@ -547,11 +547,18 @@ class SafetyTests(WorkspaceTestCase):
                                      repo_cache_root=self.tmp / "root" / "repos")
 
     def test_workspace_roots_may_not_live_in_the_control_state(self):
-        for root in ("/srv/real-agent/workspaces", "/srv/real-agent"):
+        from real_agent.deployment import SETTINGS
+
+        legacy = Path(SETTINGS["LEGACY_CONTROL_HOME"])
+        current = Path(SETTINGS["CONTROL_STATE"])
+        for root in (legacy / "workspaces", legacy, current / "channels", current):
             with self.subTest(root=root):
                 with self.assertRaises(WorkspaceUnsafeError):
                     WorkspaceManager(self.store, workspace_root=root,
-                                     repo_cache_root="/srv/real-agent-exec/repos")
+                                     repo_cache_root=self.tmp / "root/repos")
+        cache = current / "tasks/repos"
+        manager = WorkspaceManager(self.store, workspace_root=self.tmp / "root/workspaces", repo_cache_root=cache)
+        self.assertEqual(manager.repo_cache_root, cache)
 
     def test_repo_cache_rejects_a_url_that_looks_like_a_flag(self):
         with self.assertRaises(WorkspaceUnsafeError):
@@ -804,7 +811,7 @@ class WorkerIntegrationTests(WorkspaceTestCase):
         from tests.support import encoded, headers, make_config, note_payload
         ingress = Ingress(make_config(), self.store)
         status, _ = ingress.handle(headers(), encoded(note_payload(note_id=note_id)),
-                                   "192.168.9.74")
+                                   "192.0.2.42")
         self.assertEqual(status, 200)
 
     def resolver(self) -> StaticBaselineResolver:

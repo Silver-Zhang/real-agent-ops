@@ -9,14 +9,12 @@
 | GitLab 请求和任务入口 | [test_gitlab.py](test_gitlab.py)、[test_events.py](test_events.py)、[test_mentions.py](test_mentions.py)、[test_ingress.py](test_ingress.py)、[test_end_to_end.py](test_end_to_end.py) |
 | 项目管理和发布 | [test_project_onboarding.py](test_project_onboarding.py)、[test_publication.py](test_publication.py)、[test_publish_task.py](test_publish_task.py) |
 | 调度、回执和历史状态 | [test_executor.py](test_executor.py)、[test_store.py](test_store.py)、[test_worker.py](test_worker.py)、[test_worker_lifecycle.py](test_worker_lifecycle.py) |
-| 模型后端和 Worker 隔离 | [test_opencode.py](test_opencode.py)、[test_worker_provider.py](test_worker_provider.py)、[test_sandbox.py](test_sandbox.py)、[test_worker_oci.py](test_worker_oci.py)、[test_worker_systemd.py](test_worker_systemd.py) |
+| 模型后端和 Worker 隔离 | [test_opencode.py](test_opencode.py)、[test_worker_provider.py](test_worker_provider.py)、[test_worker_oci.py](test_worker_oci.py)、[test_worker_systemd.py](test_worker_systemd.py) |
 | Git 工作区、证据与恢复 | [test_workspace.py](test_workspace.py)、[test_workspace_safety.py](test_workspace_safety.py)、[test_gitlink_evidence.py](test_gitlink_evidence.py)、[test_evidence_recovery.py](test_evidence_recovery.py)、[test_shared_archives.py](test_shared_archives.py) |
 | 计算、依赖和存储 | [test_local_runtime.py](test_local_runtime.py)、[test_compute_environments.py](test_compute_environments.py)、[test_compute_dependencies.py](test_compute_dependencies.py)、[test_compute_review.py](test_compute_review.py)、[test_storage.py](test_storage.py)、[test_remote.py](test_remote.py)、[test_rmc_highfive.py](test_rmc_highfive.py) |
-| 部署、配置与兼容 | [test_deployment.py](test_deployment.py)、[test_service_layout.py](test_service_layout.py)、[test_startup.py](test_startup.py)、[test_product_config.py](test_product_config.py)、[test_data_cutover.py](test_data_cutover.py)、[test_legacy_control.py](test_legacy_control.py) |
+| 部署、配置与兼容 | [test_site_profile.py](test_site_profile.py)、[test_deployment.py](test_deployment.py)、[test_service_layout.py](test_service_layout.py)、[test_startup.py](test_startup.py)、[test_product_config.py](test_product_config.py)、[test_data_cutover.py](test_data_cutover.py)、[test_legacy_control.py](test_legacy_control.py) |
 
-`stage45` 是早期开发阶段的编号。现在用 `test_legacy_control.py` 描述旧接单链路的兼容检查，用 `test_evidence_recovery.py` 描述源码证据和中断恢复检查。对应的旧服务测试数据在 [fixtures/legacy-deploy/](fixtures/legacy-deploy/)。
-
-[fixtures/](fixtures/) 保存测试输入。[gitsupport.py](gitsupport.py) 和 [support.py](support.py) 用于构造临时 Git 仓库与模拟服务。
+[site_fixture.py](site_fixture.py) 从部署模板生成临时站点。测试使用独立的账号、域名与工作目录。[fixtures/](fixtures/) 保存测试输入。[gitsupport.py](gitsupport.py) 和 [support.py](support.py) 用于构造临时 Git 仓库与模拟服务。
 
 ## 本地运行
 
@@ -24,7 +22,7 @@
 
 ```bash
 cd agent
-python3 -B -m unittest -v tests.test_deployment tests.test_service_layout
+python3 -B -m unittest -v tests.test_deployment tests.test_service_layout tests.test_site_profile
 python3 -B -m unittest discover -s tests -t . -v
 ```
 

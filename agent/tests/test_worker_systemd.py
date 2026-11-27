@@ -11,13 +11,14 @@ import uuid
 
 from real_agent.opencode import OPENCODE_VERSION
 from real_agent.worker_launch import unit_name
-
+from real_agent.site_settings import render
+from tests.test_service_layout import SETTINGS, RELEASE, render_unit
 
 AGENT = Path(__file__).resolve().parents[1]
-RELEASE = "/data/real-agent-compute/releases/RELEASE_COMMIT"
-SLOT = "/data/real-agent-worker/workspaces/496/mr-1"
-CHANNEL = "/data/real-agent-control/state/channels/496/mr-1"
-BUILD = "/data/real-agent-runtime/environments/496/mr-1/build"
+
+SLOT = SETTINGS["WORKER_WORKSPACES"] + "/496/mr-1"
+CHANNEL = SETTINGS["CONTROL_STATE"] + "/channels/496/mr-1"
+BUILD = SETTINGS["RUNTIME_ENVIRONMENTS"] + "/496/mr-1/build"
 UNIT = unit_name("496-mr-1")
 
 
@@ -31,31 +32,32 @@ class WorkerSystemdSandboxTests(unittest.TestCase):
             [*cli, "info", "--format", "{{.Host.Security.Rootless}}"], text=True).strip(), "true")
         with tempfile.TemporaryDirectory(prefix="worker-systemd-") as temporary:
             fixture = Path(temporary)
-            worker = (AGENT / "deploy/worker/real-agent-worker@.service").read_text()
+            shutil.copyfile(os.environ["RA_SITE_PROFILE"], fixture / "deployment.toml")
+            worker = render_unit(AGENT / "deploy/worker/real-agent-worker@.service")
             template = fixture / "units"
             template.mkdir()
             template.joinpath("real-agent-worker@.service").write_text(worker)
             for name in ("real-agent-workers.slice", "real-agent-worker-launch.socket",
                          "real-agent-worker-launch@.service"):
-                shutil.copyfile(AGENT / "deploy/worker" / name, template / name)
-            pilot = (AGENT / "deploy/control/real-agent-control.service").read_text().splitlines()
+                (template / name).write_text(render_unit(AGENT / "deploy/worker" / name))
+            pilot = render_unit(AGENT / "deploy/control/real-agent-control.service").splitlines()
             pilot = [line for line in pilot if not line.startswith(("EnvironmentFile=", "ExecStart="))]
             pilot[pilot.index("Type=simple")] = (
                 f"Type=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/python3 {RELEASE}/pilot-probe.py")
             (template / "real-agent-control.service").write_text("\n".join(pilot) + "\n")
-            runtime = (AGENT / "deploy/runtime/real-agent-runtime.service").read_text().splitlines()
+            runtime = render_unit(AGENT / "deploy/runtime/real-agent-runtime.service").splitlines()
             runtime = [line if not line.startswith("ExecStart=")
                        else f"ExecStart=/usr/bin/python3 {RELEASE}/runtime-probe.py" for line in runtime]
             (template / "real-agent-runtime.service").write_text("\n".join(runtime) + "\n")
             (template / "worker-fixture.target").write_text("[Unit]\nDescription=Local sandbox fixture\n")
             (fixture / "probe.py").write_text(
                 "from real_agent.worker_runner import run_as_init\n"
-                "def probe():\n" + indent(PROBE, "    ") + "\nraise SystemExit(run_as_init(probe))\n")
-            (fixture / "listener.py").write_text(LISTENER)
-            (fixture / "setup.py").write_text(SETUP)
-            (fixture / "launcher.py").write_text(LAUNCHER)
-            (fixture / "pilot-probe.py").write_text(PILOT_PROBE)
-            (fixture / "runtime-probe.py").write_text(RUNTIME_PROBE)
+                "def probe():\n" + indent(render(PROBE, SETTINGS), "    ") + "\nraise SystemExit(run_as_init(probe))\n")
+            (fixture / "listener.py").write_text(render(LISTENER, SETTINGS))
+            (fixture / "setup.py").write_text(render(SETUP, SETTINGS))
+            (fixture / "launcher.py").write_text(render(LAUNCHER, SETTINGS))
+            (fixture / "pilot-probe.py").write_text(render(PILOT_PROBE, SETTINGS))
+            (fixture / "runtime-probe.py").write_text(render(RUNTIME_PROBE, SETTINGS))
             name = "ra-worker-systemd-" + uuid.uuid4().hex[:12]
             # SYS_ADMIN is confined to the disposable rootless user namespace.
             # No host service endpoints are available to the guest.
@@ -98,8 +100,7 @@ class WorkerSystemdSandboxTests(unittest.TestCase):
                     diagnostics = subprocess.run(
                         [*cli, "exec", name, "/bin/sh", "-c",
                          "systemctl status real-agent-runtime.service real-agent-control.service; "
-                         "cat /data/real-agent-control/state/logs/service.log "
-                         "/data/real-agent-runtime/runtime-state/service.log"],
+                         f"cat {SETTINGS['CONTROL_STATE']}/logs/service.log {SETTINGS['RUNTIME_STATE']}/service.log"],
                         capture_output=True, text=True, timeout=10)
                     self.fail(str(exc) + diagnostics.stdout + diagnostics.stderr)
                 try:
@@ -108,17 +109,18 @@ class WorkerSystemdSandboxTests(unittest.TestCase):
                     diagnostics = subprocess.run([*cli, "exec", name, "systemctl", "status", UNIT],
                                                  capture_output=True, text=True, timeout=10)
                     self.fail(str(exc) + diagnostics.stdout + diagnostics.stderr)
-                self.assertEqual(guest("stat", "-c", "%u:%g", f"{SLOT}/repo/written").strip(), "993:979")
-                for uid, gid in ((997, 983), (994, 981)):
+                self.assertEqual(guest("stat", "-c", "%u:%g", f"{SLOT}/repo/written").strip(), f"{SETTINGS['WORKER_UID']}:{SETTINGS['WORKER_GID']}")
+                for role in ("CONTROL", "RUNTIME"):
+                    uid, gid = SETTINGS[f"{role}_UID"], SETTINGS[f"{role}_GID"]
                     guest("setpriv", f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "/bin/sh", "-ec",
-                          'test -x /data/real-agent-worker; test ! -r /data/real-agent-worker; test -r "$1"; test ! -w "$1"',
-                          "probe", f"{SLOT}/repo/written")
+                          'test -x "$2"; test ! -r "$2"; test -r "$1"; test ! -w "$1"',
+                          "probe", f"{SLOT}/repo/written", SETTINGS["WORKER_HOME"])
                 guest("systemctl", "stop", "real-agent-control.service")
                 self.assertEqual(guest("systemctl", "show", "-p", "ActiveState", "--value",
                                        UNIT).strip(), "inactive")
                 guest("/usr/bin/test", "!", "-e", "/sys/fs/cgroup/real.slice/real-agent.slice/"
                       "real-agent-workers.slice/" + UNIT + "/cgroup.events")
-                self.assertEqual(guest("stat", "-c", "%u:%g:%a", "/data/real-agent-worker").strip(), "993:979:710")
+                self.assertEqual(guest("stat", "-c", "%u:%g:%a", SETTINGS["WORKER_HOME"]).strip(), f"{SETTINGS['WORKER_UID']}:{SETTINGS['WORKER_GID']}:710")
                 self.assertEqual(sorted(guest(*layout_command).splitlines()), staged_layout)
             finally:
                 subprocess.run([*cli, "stop", "--time", "3", name], capture_output=True, timeout=15)
@@ -139,7 +141,7 @@ import time
 from real_agent.sandbox_client import call
 from real_agent.worker_runner import terminate_worker
 
-assert (os.getuid(), os.getgid()) == (993, 979)
+assert (os.getuid(), os.getgid()) == (@WORKER_UID@, @WORKER_GID@)
 signal.signal(signal.SIGTERM, terminate_worker)
 assert os.getgroups() == []
 status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
@@ -174,11 +176,11 @@ for name in ("/control", "/build"):
         assert exc.errno == errno.EROFS, exc
     else:
         raise AssertionError(f"{name} is writable")
-for path in ("/run/real-agent-runtime/runtime.sock", "/run/real-agent-worker-launch.sock",
-             "/run/user/994/docker.sock", "/data/real-agent-control/credential",
-             "/data/real-agent-worker/workspaces/496/mr-2/repo/private",
-             "/data/real-agent-control/state/channels/497/mr-1/job.sock",
-             "/data/real-agent-worker/workspaces/497/mr-1/repo/second-project-marker"):
+for path in ("@RUNTIME_SOCKET@", "@LAUNCHER_SOCKET@",
+             "@DOCKER_SOCKET@", "@CONTROL_HOME@/credential",
+             "@WORKER_HOME@/workspaces/496/mr-2/repo/private",
+             "@CONTROL_HOME@/state/channels/497/mr-1/job.sock",
+             "@WORKER_HOME@/workspaces/497/mr-1/repo/second-project-marker"):
     assert not Path(path).exists(), path
 other_pid = int(Path("/control/other-pid").read_text())
 assert not Path(f"/proc/{other_pid}/cmdline").exists()
@@ -204,17 +206,17 @@ import json
 import os
 import socket
 import struct
-path = "/data/real-agent-control/state/channels/496/mr-1/job.sock"
+path = "@CONTROL_HOME@/state/channels/496/mr-1/job.sock"
 with socket.socket(socket.AF_UNIX) as listener:
     listener.bind(path)
     endpoint = os.stat(path)
-    assert (endpoint.st_uid, endpoint.st_gid) == (997, 979)
+    assert (endpoint.st_uid, endpoint.st_gid) == (@CONTROL_UID@, @WORKER_GID@)
     os.chmod(path, 0o660)
     listener.listen()
     for _ in range(2):
         conn, _ = listener.accept()
         with conn:
-            assert struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] == 993
+            assert struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] == @WORKER_UID@
             with conn.makefile("rb") as frame:
                 size = struct.unpack("!I", frame.read(4))[0]
                 assert json.loads(frame.read(size)) == {"kind": "compute", "action": "sessions"}
@@ -231,13 +233,17 @@ import subprocess
 import sys
 
 root = Path("{RELEASE}")
+profile = Path("/etc/real-agent-platform/deployment.toml")
+profile.parent.mkdir()
+shutil.copyfile("/fixture/deployment.toml", profile)
+shutil.copyfile(profile, root / "deployment.toml")
 stage = Path("/staged")
 for name, text in (
-    ("passwd", "real-agent-worker:x:993:979::/data/real-agent-worker:/usr/sbin/nologin\\n"
-               "real-agent-runtime:x:994:981::/data/real-agent-runtime:/usr/sbin/nologin\\n"
-               "real-agent-control:x:997:983::/data/real-agent-control:/usr/sbin/nologin\\n"),
-    ("group", "real-agent-worker:x:979:\\nreal-agent-runtime:x:981:\\nreal-agent-control:x:983:\\n"
-              "real-agent-rpc:x:985:\\nreal-agent-workspace:x:978:\\n"),
+    ("passwd", "@WORKER_USER@:x:@WORKER_UID@:@WORKER_GID@::@WORKER_HOME@:/usr/sbin/nologin\\n"
+               "@RUNTIME_USER@:x:@RUNTIME_UID@:@RUNTIME_GID@::@RUNTIME_HOME@:/usr/sbin/nologin\\n"
+               "@CONTROL_USER@:x:@CONTROL_UID@:@CONTROL_GID@::@CONTROL_HOME@:/usr/sbin/nologin\\n"),
+    ("group", "@WORKER_GROUP@:x:@WORKER_GID@:\\n@RUNTIME_GROUP@:x:@RUNTIME_GID@:\\n@CONTROL_GROUP@:x:@CONTROL_GID@:\\n"
+              "@RPC_GROUP@:x:@RPC_GID@:\\n@WORKSPACE_GROUP@:x:@WORKSPACE_GID@:\\n"),
 ):
     with (Path("/etc") / name).open("a") as output:
         output.write(text)
@@ -253,8 +259,8 @@ for name in ("sbin", "lib", "lib64"):
 for name in ("sh", "bash"):
     (stage / "bin" / name).symlink_to("/usr/bin/" + name)
 shutil.copy2("/fixture-rg", stage / "bin/rg")
-for name, uid, gid in (("worker", 993, 979), ("runtime", 994, 981)):
-    home = Path("/data/real-agent-" + name)
+for home, uid, gid in ((Path("@WORKER_HOME@"), @WORKER_UID@, @WORKER_GID@),
+                       (Path("@RUNTIME_HOME@"), @RUNTIME_UID@, @RUNTIME_GID@)):
     home.mkdir(mode=0o700)
     os.chown(home, uid, gid)
     (home / "preserved").write_text("existing data")
@@ -266,12 +272,12 @@ pinned = (stage / "opt/real-agent/opencode").stat()
 assert subprocess.run([*prep, "rootfs", str(stage), "/fixture-opencode"]).returncode != 0
 current = (stage / "opt/real-agent/opencode").stat()
 assert (pinned.st_ino, pinned.st_mtime_ns) == (current.st_ino, current.st_mtime_ns)
-worker = ["setpriv", "--reuid=993", "--regid=979", "--clear-groups", "env", "HOME=/data/real-agent-worker"]
-runtime = ["setpriv", "--reuid=994", "--regid=981", "--clear-groups"]
-control = ["setpriv", "--reuid=997", "--regid=983", "--clear-groups"]
+worker = ["setpriv", "--reuid=@WORKER_UID@", "--regid=@WORKER_GID@", "--clear-groups", "env", "HOME=@WORKER_HOME@"]
+runtime = ["setpriv", "--reuid=@RUNTIME_UID@", "--regid=@RUNTIME_GID@", "--clear-groups"]
+control = ["setpriv", "--reuid=@CONTROL_UID@", "--regid=@CONTROL_GID@", "--clear-groups"]
 for _ in range(2):
     subprocess.run([*prep, "dependency-cache"], check=True)
-cache = "/data/real-agent-compute/dependencies"
+cache = "@RELEASE_HOME@/dependencies"
 subprocess.run([*control, "/bin/sh", "-ec",
                 'umask 077; mkdir -m 750 "$1/project"; echo header > "$1/project/header"; chmod 640 "$1/project/header"',
                 "acl-probe", cache], check=True)
@@ -279,26 +285,26 @@ subprocess.run([*runtime, "/bin/sh", "-ec", 'test -r "$1"; test ! -w "$1"', "acl
                 cache + "/project/header"], check=True)
 assert subprocess.run([*worker, "test", "-r", cache + "/project/header"]).returncode != 0
 assert subprocess.run([*prep, "project", "496", "--wrong-option"]).returncode != 0
-assert Path("/data/real-agent-worker").stat().st_mode & 0o777 == 0o700
-subprocess.run([*worker, "mkdir", "-pm", "0700", "/data/real-agent-worker/workspaces/496"], check=True)
-os.chmod("/data/real-agent-worker/workspaces", 0o700)
-legacy = Path("/data/real-agent-worker/workspaces/496/legacy-source")
+assert Path("@WORKER_HOME@").stat().st_mode & 0o777 == 0o700
+subprocess.run([*worker, "mkdir", "-pm", "0700", "@WORKER_HOME@/workspaces/496"], check=True)
+os.chmod("@WORKER_HOME@/workspaces", 0o700)
+legacy = Path("@WORKER_HOME@/workspaces/496/legacy-source")
 legacy.write_text("existing source")
-os.chown(legacy, 993, 979)
+os.chown(legacy, @WORKER_UID@, @WORKER_GID@)
 legacy.chmod(0o644)
 assert subprocess.run([*prep, "project", "496", "--traversal-acl"]).returncode != 0
-assert Path("/data/real-agent-worker").stat().st_mode & 0o777 == 0o700
+assert Path("@WORKER_HOME@").stat().st_mode & 0o777 == 0o700
 assert legacy.read_text() == "existing source" and legacy.stat().st_mode & 0o777 == 0o644
 legacy.chmod(0o600)
 subprocess.run([*prep, "project", "496", "--traversal-acl"], check=True)
 subprocess.run([*prep, "project", "496", "--traversal-acl"], check=True)
 subprocess.run([*prep, "project", "497", "--traversal-acl"], check=True)
 assert subprocess.run([*runtime, "test", "-r", str(legacy)]).returncode != 0
-second = "/data/real-agent-worker/workspaces/496/mr-2/repo"
+second = "@WORKER_HOME@/workspaces/496/mr-2/repo"
 assert subprocess.run([*runtime, "test", "-r", second]).returncode != 0
 subprocess.run([sys.executable, "-c", "from real_agent.worker_slots import create_slot; create_slot('496-mr-2')"],
                env=dict(os.environ, PYTHONPATH="/agent"), check=True)
-assert Path("/data/real-agent-worker/preserved").read_text() == "existing data"
+assert Path("@WORKER_HOME@/preserved").read_text() == "existing data"
 subprocess.run([*worker, "/bin/sh", "-ec", """
     git init -q "$HOME/seed"
     echo initial > "$HOME/seed/modified"
@@ -319,7 +325,7 @@ subprocess.run([*worker, "/bin/sh", "-ec", """
 """, "git-fixture", second], check=True)
 subprocess.run([*runtime, "/bin/sh", "-ec",
                 'test "$(cat "$1/nested/created")" = new; test ! -w "$1/nested/created"; test ! -x "$2"',
-                "acl-fixture", second, "/data/real-agent-worker/workspaces/496/mr-3"], check=True)
+                "acl-fixture", second, "@WORKER_HOME@/workspaces/496/mr-3"], check=True)
 for child in stage.iterdir():
     if child.name != "usr":
         subprocess.run(["cp", "-a", str(child), str(root / "worker-root")], check=True)
@@ -333,7 +339,7 @@ shutil.copyfile("/fixture/probe.py", root / "worker-root/opt/real-agent/sandbox-
 for name in ("pilot-probe.py", "runtime-probe.py", "listener.py"):
     shutil.copyfile(Path("/fixture") / name, root / name)
 # Inert stand-in used only to exercise Runtime's single-file bind.
-fake_docker = Path("/run/user/994/docker.sock")
+fake_docker = Path("@DOCKER_SOCKET@")
 fake_docker.parent.mkdir(parents=True)
 with socket.socket(socket.AF_UNIX) as endpoint:
     endpoint.bind(str(fake_docker))
@@ -349,17 +355,17 @@ import subprocess
 import sys
 import time
 
-rpc = Path("/run/real-agent-runtime/runtime.sock").stat()
-assert (rpc.st_uid, rpc.st_gid, stat.S_IMODE(rpc.st_mode)) == (994, 985, 0o660)
-rpc_dir = Path("/run/real-agent-runtime").stat()
-assert (rpc_dir.st_uid, rpc_dir.st_gid, stat.S_IMODE(rpc_dir.st_mode)) == (994, 985, 0o2750)
-socket = Path("/run/real-agent-worker-launch.sock").stat()
-assert (socket.st_uid, socket.st_gid, stat.S_IMODE(socket.st_mode)) == (0, 983, 0o660)
+rpc = Path("@RUNTIME_SOCKET@").stat()
+assert (rpc.st_uid, rpc.st_gid, stat.S_IMODE(rpc.st_mode)) == (@RUNTIME_UID@, @RPC_GID@, 0o660)
+rpc_dir = Path("@RUNTIME_RUN@").stat()
+assert (rpc_dir.st_uid, rpc_dir.st_gid, stat.S_IMODE(rpc_dir.st_mode)) == (@RUNTIME_UID@, @RPC_GID@, 0o2750)
+socket = Path("@LAUNCHER_SOCKET@").stat()
+assert (socket.st_uid, socket.st_gid, stat.S_IMODE(socket.st_mode)) == (0, @CONTROL_GID@, 0o660)
 def prepare(key, *, ok=True, operation="prepare"):
     code = ("from real_agent.worker_execution import SystemWorker;"
             "from real_agent.deployment import WORKER_WORKSPACES;"
-            f"SystemWorker(WORKER_WORKSPACES,993).activation.call({{operation!r}},key={{key!r}})")
-    observed = subprocess.run(["setpriv", "--reuid=997", "--regid=983", "--clear-groups", sys.executable, "-c", code],
+            f"SystemWorker(WORKER_WORKSPACES,@WORKER_UID@).activation.call({{operation!r}},key={{key!r}})")
+    observed = subprocess.run(["setpriv", "--reuid=@CONTROL_UID@", "--regid=@CONTROL_GID@", "--clear-groups", sys.executable, "-c", code],
                               env=dict(os.environ, PYTHONPATH="{RELEASE}"), capture_output=True)
     assert (observed.returncode == 0) == ok, (key, observed.returncode, observed.stderr[-500:])
 
@@ -372,37 +378,37 @@ prepare("496-mr-1", operation="ensure-repo")
 prepare("496-mr-1", operation="ensure-repo", ok=False)
 Path("{SLOT}/home").rmdir()  # SystemWorker.start recreates the missing private home.
 prepare("497-mr-1")
-other_repo = Path("/data/real-agent-worker/workspaces/497/mr-1/repo")
+other_repo = Path("@WORKER_HOME@/workspaces/497/mr-1/repo")
 (other_repo / "second-project-marker").write_text("other authorized project")
 assert not Path("{SLOT}/repo/second-project-marker").exists()
 prepare("999-mr-1", ok=False)
 # An existing dangling Worker link is never followed or replaced. The
 # preflight must also leave the Control and Runtime siblings absent.
-os.symlink("{SLOT}", "/data/real-agent-worker/workspaces/496/mr-8")
+os.symlink("{SLOT}", "@WORKER_HOME@/workspaces/496/mr-8")
 prepare("496-mr-8", ok=False)
-assert not Path("/data/real-agent-control/state/channels/496/mr-8").exists()
-assert not Path("/data/real-agent-runtime/environments/496/mr-8").exists()
-assert os.path.islink("/data/real-agent-worker/workspaces/496/mr-8")
+assert not Path("@CONTROL_HOME@/state/channels/496/mr-8").exists()
+assert not Path("@RUNTIME_HOME@/environments/496/mr-8").exists()
+assert os.path.islink("@WORKER_HOME@/workspaces/496/mr-8")
 assert stat.S_IMODE(Path("{CHANNEL}").stat().st_mode) == 0o2750
-assert Path("{CHANNEL}").stat().st_gid == 979
+assert Path("{CHANNEL}").stat().st_gid == @WORKER_GID@
 for parent in (Path("{CHANNEL}"), Path("{BUILD}")):
     marker = parent / "readable"
     marker.write_text("visible")
-    os.chown(marker, 993, 979)
-Path("/data/real-agent-control/credential").touch()
-subprocess.Popen(["setpriv", "--reuid=997", "--regid=983", "--clear-groups",
+    os.chown(marker, @WORKER_UID@, @WORKER_GID@)
+Path("@CONTROL_HOME@/credential").touch()
+subprocess.Popen(["setpriv", "--reuid=@CONTROL_UID@", "--regid=@CONTROL_GID@", "--clear-groups",
                   sys.executable, "{RELEASE}/listener.py"], stdin=subprocess.DEVNULL,
                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 command = [sys.executable, "-c",
            "from real_agent.deployment import WORKER_WORKSPACES;"
            "from real_agent.worker_execution import SystemWorker;"
-           "SystemWorker(WORKER_WORKSPACES, 993).start('496-mr-1')"]
+           "SystemWorker(WORKER_WORKSPACES, @WORKER_UID@).start('496-mr-1')"]
 environment = dict(os.environ, PYTHONPATH="{RELEASE}")
 second_command = [*command[:2], command[2].replace("496-mr-1", "497-mr-1")]
-subprocess.run(["setpriv", "--reuid=997", "--regid=983", "--clear-groups", *second_command],
+subprocess.run(["setpriv", "--reuid=@CONTROL_UID@", "--regid=@CONTROL_GID@", "--clear-groups", *second_command],
                env=environment, check=True)
 second_unit = {unit_name("497-mr-1")!r}
-second_log = Path("/data/real-agent-control/state/channels/497/mr-1/worker.stdout")
+second_log = Path("@CONTROL_HOME@/state/channels/497/mr-1/worker.stdout")
 for _ in range(80):
     if second_log.exists() and "second Worker running" in second_log.read_text():
         break
@@ -412,10 +418,10 @@ else:
 second_group = subprocess.check_output(["systemctl", "show", "-p", "ControlGroup", "--value", second_unit], text=True).strip()
 assert second_group.startswith("/")
 second_pids = (Path("/sys/fs/cgroup") / second_group.lstrip("/") / "cgroup.procs").read_text().split()
-task_pids = [pid for pid in second_pids if Path("/proc", pid).stat().st_uid == 993]
+task_pids = [pid for pid in second_pids if Path("/proc", pid).stat().st_uid == @WORKER_UID@]
 assert len(task_pids) == 2  # namespace init and its Runner
 (Path("{CHANNEL}") / "other-pid").write_text(task_pids[0])
-subprocess.run(["setpriv", "--reuid=997", "--regid=983", "--clear-groups", *command],
+subprocess.run(["setpriv", "--reuid=@CONTROL_UID@", "--regid=@CONTROL_GID@", "--clear-groups", *command],
                env=environment, check=True)
 stdout = Path("{CHANNEL}/worker.stdout")
 stderr = Path("{CHANNEL}/worker.stderr")
@@ -430,14 +436,14 @@ else:
 stop_second = [*second_command[:2], second_command[2].replace(".start(", ".stop(")]
 # Use the launcher request as Control and check both units from the operator.
 stop_second[2] = stop_second[2].replace(".stop(", ".activation.call('stop', key=")
-subprocess.run(["setpriv", "--reuid=997", "--regid=983", "--clear-groups", *stop_second],
+subprocess.run(["setpriv", "--reuid=@CONTROL_UID@", "--regid=@CONTROL_GID@", "--clear-groups", *stop_second],
                env=environment, check=True)
 assert subprocess.check_output(["systemctl", "show", "-p", "MainPID", "--value", second_unit], text=True).strip() == "0"
 assert int(subprocess.check_output(["systemctl", "show", "-p", "MainPID", "--value", {UNIT!r}], text=True)) > 0
 (Path("{CHANNEL}") / "release").touch()
 
 failed_start = [*command[:2], command[2].replace("496-mr-1", "496-mr-2")]
-subprocess.run(["setpriv", "--reuid=997", "--regid=983", "--clear-groups", *failed_start],
+subprocess.run(["setpriv", "--reuid=@CONTROL_UID@", "--regid=@CONTROL_GID@", "--clear-groups", *failed_start],
                env=environment, check=True)
 # The minimal guest boots without a system bus. Read PID 1's private socket
 # as guest root, while activation above still authenticates as Control.
@@ -449,7 +455,7 @@ from real_agent.deployment import WORKER_WORKSPACES
 from real_agent.worker_execution import SystemWorker
 from real_agent.worker_launch import unit_name
 
-worker = SystemWorker(WORKER_WORKSPACES, 993)
+worker = SystemWorker(WORKER_WORKSPACES, @WORKER_UID@)
 key = "496-mr-2"
 for _ in range(80):
     state = worker.status(key)
@@ -506,8 +512,8 @@ from pathlib import Path
 from real_agent.deployment import RUNTIME_SOCKET
 from real_agent.runtime_socket import RuntimeClient
 
-assert (os.getuid(), os.getgid()) == (997, 983)
-assert 985 in os.getgroups()
+assert (os.getuid(), os.getgid()) == (@CONTROL_UID@, @CONTROL_GID@)
+assert @RPC_GID@ in os.getgroups()
 for _ in range(80):
     path = Path(RUNTIME_SOCKET)
     try:
@@ -515,7 +521,7 @@ for _ in range(80):
     except (PermissionError, FileNotFoundError):
         ready = False
     if ready:
-        assert RuntimeClient(RUNTIME_SOCKET, expected_uid=994).call("capacity") == {"fixture": True}
+        assert RuntimeClient(RUNTIME_SOCKET, expected_uid=@RUNTIME_UID@).call("environment", action="limits") == {"fixture": True}
         break
     time.sleep(.1)
 else:
@@ -526,17 +532,19 @@ RUNTIME_PROBE = """
 import os
 from pathlib import Path
 from real_agent.deployment import RUNTIME_SOCKET, control_uid
+from types import SimpleNamespace
 from real_agent.runtime_socket import RuntimeServer, prepare_control_endpoint
 
-assert (os.getuid(), os.getgid()) == (994, 981)
-assert 978 in os.getgroups() and 985 in os.getgroups()
-assert Path("/run/user/994/docker.sock").is_socket()
+assert (os.getuid(), os.getgid()) == (@RUNTIME_UID@, @RUNTIME_GID@)
+assert @WORKSPACE_GID@ in os.getgroups() and @RPC_GID@ in os.getgroups()
+assert Path("@DOCKER_SOCKET@").is_socket()
 
 class Fixture:
-    def capacity(self):
+    def call(self, action):
+        assert action == "limits"
         return {"fixture": True}
 
 prepare_control_endpoint(RUNTIME_SOCKET)
-with RuntimeServer(RUNTIME_SOCKET, Fixture(), allowed_uids=(control_uid(),)) as server:
+with RuntimeServer(RUNTIME_SOCKET, SimpleNamespace(environments=Fixture()), allowed_uids=(control_uid(),)) as server:
     server.serve_forever()
 """

@@ -1,12 +1,8 @@
-"""Local, UID-authenticated transport; no HTTP/TCP listener or filesystem paths.
-
-Run as real-agent-runtime. shared mode accepts real-agent-control; older modes retain
-their configured exec peer.
-OpenCode must have neither this socket nor the Docker socket in its sandbox.
-"""
+"""UID-authenticated local transport for Control and the shared Runtime."""
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import grp
 import logging
 from logging.handlers import WatchedFileHandler
@@ -24,7 +20,7 @@ from pathlib import Path
 from .local_docker import ComputeLimits, DockerAdapter
 from .local_runtime import LocalRuntime, RuntimeRejected
 from .storage import StoragePolicy
-from .deployment import RUNTIME_ENVIRONMENTS, RUNTIME_SOCKET, WORKER_WORKSPACES, control_uid
+from .deployment import SETTINGS, SITE, RUNTIME_UID, RUNTIME_GID, RUNTIME_ENVIRONMENTS, RUNTIME_SOCKET, WORKER_WORKSPACES, control_uid
 
 MAX_FRAME = 57 * 1024 * 1024
 
@@ -68,7 +64,7 @@ def send(connection, value, max_frame=MAX_FRAME):
 
 
 class RuntimeClient:
-    def __init__(self, path, *, expected_uid=994):
+    def __init__(self, path, *, expected_uid=RUNTIME_UID):
         self.path = str(path)
         self.expected_uid = expected_uid
 
@@ -80,8 +76,7 @@ class RuntimeClient:
             if uid != self.expected_uid:
                 raise RuntimeRejected("unexpected Runtime peer UID")
             send(connection, {"op": operation, **payload})
-            # Submit is synchronous but status/logs/cancel use other connections.
-            connection.settimeout(380)
+            connection.settimeout(SITE["resources"]["runtime"]["rpc_timeout_seconds"])
             # receive() has a short transfer deadline; wait for the first byte
             # separately so a long job doesn't look like a partial frame.
             if not connection.recv(1, socket.MSG_PEEK):
@@ -91,20 +86,8 @@ class RuntimeClient:
                 raise RuntimeRejected(result["error"])
             return result["result"]
 
-    def submit(self, request):
-        return self.call("submit", request=request)
-
-    def status(self, run_id):
-        return self.call("status", run_id=run_id)
-
-    def cancel(self, run_id):
-        return self.call("cancel", run_id=run_id)
-
     def fence(self, run_id):
         return self.call("fence", run_id=run_id)
-
-    def logs(self, run_id, *, offset=0, stream="stdout"):
-        return self.call("logs", run_id=run_id, offset=offset, stream=stream)
 
 
 class _Handler(socketserver.BaseRequestHandler):
@@ -123,9 +106,8 @@ class _Handler(socketserver.BaseRequestHandler):
                 result = environments.retention(**message)
             elif operation == "cleanup" and hasattr(runtime, "run"):
                 result = runtime.run(**message)
-            elif operation == "submit" and environments is not None:
-                raise RuntimeRejected("persistent mode reserves the node compute slot")
-            elif operation in ("submit", "status", "cancel", "fence", "logs", "capacity"):
+            elif operation in ("status", "fence") and hasattr(runtime, "fence"):
+                # Control can still reconcile historical compute-runs.json after a restart.
                 result = getattr(runtime, operation)(**message)
             else:
                 raise RuntimeRejected("unknown operation")
@@ -143,11 +125,11 @@ class RuntimeServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = False
     block_on_close = True
 
-    def __init__(self, path, runtime, *, allowed_uids=(995,)):
+    def __init__(self, path, runtime, *, allowed_uids):
         self.socket_identity = None
         self.runtime = runtime
         self.allowed_uids = frozenset(allowed_uids)
-        self.connections = threading.BoundedSemaphore(8)
+        self.connections = threading.BoundedSemaphore(SITE["resources"]["runtime"]["max_connections"])
         path = Path(path)
         # Parent is provisioned by an administrator outside both 0700 homes.
         # It must be runtime-owned and not group-writable (setgid is allowed).
@@ -206,83 +188,53 @@ def prepare_control_endpoint(socket_path):
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022
             or any(part.is_symlink() for part in parent.parents)):
         raise RuntimeRejected("unsafe RuntimeDirectory")
-    gid = grp.getgrnam("real-agent-rpc").gr_gid
+    gid = grp.getgrnam(SETTINGS["RPC_GROUP"]).gr_gid
+    if gid != int(SETTINGS["RPC_GID"]):
+        raise RuntimeRejected("Runtime socket group does not match the deployment profile")
     os.chown(parent, -1, gid)
     os.chmod(parent, 0o2750)
 
 
 def main():
     parser = argparse.ArgumentParser(description="REAL local compute Runtime (no deployment actions)")
-    parser.add_argument("--state", default="/data/real-agent-runtime/compute")
-    parser.add_argument("--socket")
-    parser.add_argument("--exec-uid", type=int, default=995)
-    parser.add_argument("--persistent-environments", action="store_true")
-    parser.add_argument("--control-shared-workspace", action="store_true",
-                        help="bind only the ACL-authorized MR and accept the Control account")
     parser.add_argument("--debug-tools", help="optional immutable root-owned debugger bundle for persistent environments")
-    parser.add_argument("--storage-policy", help="root-managed JSON application budgets")
-    parser.add_argument("--max-environments", type=int, default=1,
-                        help="number of simultaneous controlled compute environments")
-    parser.add_argument("--compute-cpus", type=int, default=2)
-    parser.add_argument("--compute-memory-mib", type=int, default=2048)
-    parser.add_argument("--compute-pids", type=int, default=128)
-    parser.add_argument("--max-lease-seconds", type=int, default=300,
-                        help="0 permits leases without a deadline in shared Workspace mode")
-    parser.add_argument("--allow-image", action="append", default=[],
-                        help="additional locally installed compute image pinned by digest (repeatable)")
     args = parser.parse_args()
-    if os.getuid() != 994:
-        raise RuntimeRejected("Server 29 Runtime must run as UID 994")
+    if (os.getuid(), os.getgid()) != (RUNTIME_UID, RUNTIME_GID):
+        raise RuntimeRejected("Runtime account does not match the deployment profile")
     os.umask(0o077)
-    if args.control_shared_workspace and not args.persistent_environments:
-        raise RuntimeRejected("shared Workspace requires persistent environments")
-    storage_options = dict.fromkeys(("task_bytes", "cache_bytes", "total_bytes")) if args.control_shared_workspace else {}
-    if args.storage_policy:
-        storage_options.update(json.loads(Path(args.storage_policy).read_text()))
-    policy = StoragePolicy(**storage_options)
-    peer_uid = control_uid() if args.control_shared_workspace else args.exec_uid
-    socket_path = args.socket or (RUNTIME_SOCKET if args.control_shared_workspace else "/run/real-agent-compute/runtime.sock")
-    limits = ComputeLimits(args.compute_cpus, args.compute_memory_mib, args.compute_pids)
-    runtime = LocalRuntime(args.state, DockerAdapter(debug_tools=args.debug_tools, compute_limits=limits),
-                           storage_policy=policy)
-    try:
-        if args.control_shared_workspace:
-            logging.basicConfig(level=logging.INFO, handlers=[WatchedFileHandler(Path(args.state) / "service.log")],
+    resources = SITE["resources"]
+    budget = resources["compute"]
+    state = Path(SETTINGS["RUNTIME_STATE"])
+    peer_uid = control_uid()
+    limits = ComputeLimits(budget["cpus"], budget["memory_mib"], budget["pids"])
+    with ExitStack() as services:
+        runtime = LocalRuntime(state, DockerAdapter(debug_tools=args.debug_tools, compute_limits=limits),
+                               storage_policy=StoragePolicy.for_shared_workspace(resources["storage"]))
+        services.callback(runtime.close)
+        try:
+            logging.basicConfig(level=logging.INFO, handlers=[WatchedFileHandler(state / "service.log")],
                                 format="%(asctime)s %(levelname)s %(message)s")
-        if args.persistent_environments:
             from .environments import Environments
             runtime.environments = Environments(
-                runtime, runtime.docker, allowed_images=args.allow_image,
-                max_environments=args.max_environments,
-                max_lease_seconds=args.max_lease_seconds,
-                shared_workspaces=WORKER_WORKSPACES if args.control_shared_workspace else None,
-                data_root=RUNTIME_ENVIRONMENTS if args.control_shared_workspace else None,
+                runtime, runtime.docker, allowed_images=SITE["compute"].get("allowed_images", []),
+                max_environments=budget["max_environments"], max_lease_seconds=budget["max_lease_seconds"],
+                shared_workspaces=WORKER_WORKSPACES, data_root=RUNTIME_ENVIRONMENTS,
             )
-        if args.control_shared_workspace:
-            prepare_control_endpoint(socket_path)
-        server = RuntimeServer(socket_path, runtime, allowed_uids=(peer_uid,))
-    except Exception:
-        if getattr(runtime, "environments", None):
-            runtime.environments.close()
-        runtime.close()
-        raise RuntimeRejected("socket startup failed; check parent permissions or an existing listener") from None
+            services.callback(runtime.environments.close)
+            prepare_control_endpoint(RUNTIME_SOCKET)
+            server = RuntimeServer(RUNTIME_SOCKET, runtime, allowed_uids=(peer_uid,))
+            services.callback(server.server_close)
+        except Exception:
+            raise RuntimeRejected("Runtime startup failed; check state recovery and socket permissions") from None
 
-    def stop(*_):
-        if runtime.active:
-            runtime.cancel(runtime.active)
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        def stop(*_):
+            threading.Thread(target=server.shutdown, daemon=True).start()
 
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-    logging.info("Runtime listening")
-    try:
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        logging.info("Runtime listening")
         server.serve_forever(poll_interval=0.2)
-    finally:
-        server.server_close()
-        if getattr(runtime, "environments", None):
-            runtime.environments.close()
-        runtime.close()
-        logging.info("Runtime stopped")
+    logging.info("Runtime stopped")
 
 
 if __name__ == "__main__":

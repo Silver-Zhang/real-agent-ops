@@ -177,30 +177,3 @@ def unpack_source(raw, destination, *, source_profile=None, gitlinks=None) -> No
                 output.write(data)
                 remaining -= len(data)
         target.chmod(0o755 if member.mode & 0o111 else 0o644)
-
-
-class LocalComputeTool:
-    """Exec-side tool for a future Executor; has no model policy or task recipe.
-
-    Its owner must serialize workspace edits while exporting. Only this trusted
-    broker can reach RuntimeClient; an untrusted model receives tool results.
-    """
-
-    def __init__(self, manager, client):
-        self.manager = manager
-        self.client = client
-
-    def submit(self, task, argv, *, cache_epoch="v1"):
-        from .local_runtime import request_for
-        identity = WorkspaceIdentity(task.project_id, task.noteable_type, task.mr_iid)
-        source = export_source(self.manager, identity, task.snapshot.as_dict())
-        return self.client.submit(request_for(task, argv, source, cache_epoch=cache_epoch))
-
-    def status(self, run_id):
-        return self.client.status(run_id)
-
-    def cancel(self, run_id):
-        return self.client.cancel(run_id)
-
-    def logs(self, run_id, **cursor):
-        return self.client.logs(run_id, **cursor)

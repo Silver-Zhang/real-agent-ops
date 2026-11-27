@@ -27,8 +27,8 @@ from real_agent.worker import Worker
 from real_agent.worker_execution import SystemWorker, WorkerChannel, WorkerExecutor
 from real_agent.worker_source import stable_capture
 from real_agent.workspace import WorkspaceBaselineError
-from tests.gitsupport import git
-from tests.gitsupport import Origin
+from tests.test_service_layout import RELEASE, SETTINGS, render_unit
+from tests.gitsupport import Origin, git
 from tests.support import encoded, headers, make_config, note_payload
 from tests.test_opencode import PipelineFixture
 from tests.test_compute_environments import FakeEnvironment
@@ -200,17 +200,18 @@ class WorkerCaptureTests(WorkspaceTestCase):
         with self.assertRaises(ValueError): stable_capture(source)
 
     def test_privileged_launcher_only_accepts_control_uid_and_fixed_verbs(self):
+        control_uid = int(SETTINGS["CONTROL_UID"])
         with mock.patch.object(worker_launch.subprocess, "run") as launch:
             launch.return_value.returncode = 0
             for uid, request in (
-                (996, {"op": "start", "key": "98-mr-1"}),
-                (997, {"op": "start", "key": "../other"}),
-                (997, {"op": "start", "key": "98-mr-1", "User": "root"}),
-                (997, {"op": "set-property", "key": "98-mr-1"}),
+                (control_uid + 1, {"op": "start", "key": "98-mr-1"}),
+                (control_uid, {"op": "start", "key": "../other"}),
+                (control_uid, {"op": "start", "key": "98-mr-1", "User": "root"}),
+                (control_uid, {"op": "set-property", "key": "98-mr-1"}),
             ):
-                with self.assertRaises(ValueError): worker_launch.activate(uid, request, control_uid=997)
+                with self.assertRaises(ValueError): worker_launch.activate(uid, request, control_uid=control_uid)
             launch.assert_not_called()
-            worker_launch.activate(997, {"op": "start", "key": "98-mr-1"}, control_uid=997)
+            worker_launch.activate(control_uid, {"op": "start", "key": "98-mr-1"}, control_uid=control_uid)
             self.assertEqual(launch.call_args.args[0][-2:], ["start", worker_launch.unit_name("98-mr-1")])
 
 
@@ -340,18 +341,18 @@ class NegativeWorkerTests(PipelineFixture):
 class TemplateTests(WorkspaceTestCase):
     def test_worker_and_runtime_socket_boundaries(self):
         deploy = Path(__file__).parents[1] / "deploy/worker"
-        worker = (deploy / "real-agent-worker@.service").read_text()
-        self.assertIn("User=real-agent-worker", worker)
+        worker = render_unit(deploy / "real-agent-worker@.service")
+        self.assertIn(f"User={SETTINGS['WORKER_USER']}", worker)
         self.assertIn("PrivateNetwork=yes", worker)
-        self.assertIn("RootDirectory=/data/real-agent-compute/releases/RELEASE_COMMIT/worker-root", worker)
+        self.assertIn(f"RootDirectory={RELEASE}/worker-root", worker)
         self.assertIn("KillMode=control-group", worker)
         self.assertIn("\nLimitFSIZE=infinity\n", worker)
-        self.assertNotIn("/run/user/994", worker)
-        self.assertNotIn("/data/real-agent-exec", worker)
-        self.assertIn("BindPaths=/data/real-agent-worker/workspaces/%I/repo:/workspace", worker)
-        listener = (deploy / "real-agent-worker-launch.socket").read_text()
+        self.assertNotIn(SETTINGS["DOCKER_SOCKET"], worker)
+        self.assertNotIn(f"BindPaths={SETTINGS['CONTROL_HOME']}", worker)
+        self.assertIn(f"BindPaths={SETTINGS['WORKER_WORKSPACES']}/%I/repo:/workspace", worker)
+        listener = render_unit(deploy / "real-agent-worker-launch.socket")
         self.assertIn("SocketMode=0660", listener)
-        self.assertIn("SocketGroup=real-agent-control\n", listener)
+        self.assertIn(f"SocketGroup={SETTINGS['CONTROL_GROUP']}\n", listener)
 
 
 class WorkerLifecycleTests(PipelineFixture):
@@ -383,7 +384,7 @@ class WorkerLifecycleTests(PipelineFixture):
         self.fail_stderr = False
         self.file_limit = None
         self.compute = FakeEnvironment()
-        self.runtime.environments = Environments(self.runtime, self.compute, watch=False)
+        self.runtime.environments = Environments(self.runtime, self.compute, watch=False, max_lease_seconds=300)
         self.addCleanup(self.runtime.environments.close)
         self.provider = mock.Mock()
         self.backend = self.broker(lambda manager, jobs: WorkerExecutor(
@@ -940,7 +941,7 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
     def mr_hook(self, action):
         payload = {"object_kind": "merge_request", "project": {"id": 98, "path_with_namespace": "lab/synthetic"},
                    "object_attributes": {"iid": 1, "target_project_id": 98, "source_project_id": 200, "action": action}}
-        return self.ingress.handle(headers(event="Merge Request Hook"), encoded(payload), "192.168.9.74")
+        return self.ingress.handle(headers(event="Merge Request Hook"), encoded(payload), "192.0.2.42")
 
     def test_opencode_replies_with_current_draft_after_compaction(self):
         self.retention_fixture()
@@ -1591,7 +1592,7 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         request["timeout"] = 501
         with self.assertRaisesRegex(ValueError, "invalid AI deadline"):
             self.backend.execute(request)
-        self.assertEqual(self.backend.task_budget(99), 300)
+        self.assertEqual(self.backend.task_budget(99), self.backend.max_timeout)
         _, state = self.execute()
         self.assertEqual(state["request"]["timeout"], 500)
         self.assertEqual(state["evidence_source"], "worker")
@@ -1601,12 +1602,18 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.assertEqual(len(state["result"]["metadata"]["compute_results"]), 2)
 
     def test_unlimited_worker_passes_an_unlimited_compute_lease(self):
+        self.check_unlimited_task_lease(0)
+
+    def test_compute_lease_caps_an_unlimited_worker(self):
+        self.check_unlimited_task_lease(45)
+
+    def check_unlimited_task_lease(self, lease_limit):
         request = self.request()
         request["timeout"] = 0
         with self.assertRaisesRegex(ValueError, "invalid AI deadline"):
             self.backend.execute(request)
         self.backend.max_timeout = 0
-        self.runtime.environments.max_lease_seconds = 0
+        self.runtime.environments.max_lease_seconds = lease_limit
         start_worker = self.unit.start.side_effect
         self.child = ("import json, os\n"
                       "assert os.environ['RA_JOB_DEADLINE'] == 'unlimited'\n"
@@ -1621,14 +1628,16 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
                 self.assertEqual(executor.channel_request({"kind": "compute", "action": "open", "session": "fixture",
                                                           "argv": ["/bin/true"], "tty": False}), {"session": "fixture"})
                 self.assertEqual(next(call.kwargs["seconds"] for call in runtime.call_args_list
-                                      if call.args == ("acquire",)), 0)
+                                      if call.args == ("acquire",)), lease_limit)
             start_worker(key)
 
         self.unit.start.side_effect = run
         envs = self.runtime.environments
         self.unit.activation.call.side_effect = lambda *_args, **_kwargs: self.observed.update(
             ActiveState="inactive", SubState="dead")
-        with (mock.patch.object(envs, "shared_workspaces", self.tmp),
+        from real_agent.worker_execution import SITE
+        with (mock.patch.dict(SITE["resources"]["compute"], max_lease_seconds=lease_limit),
+              mock.patch.object(envs, "shared_workspaces", self.tmp),
               mock.patch.object(envs, "shared_source", return_value=self.source)):
             (envs.directory(self.key) / "build").mkdir(parents=True, mode=0o700)
             _, state = self.execute()

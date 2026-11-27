@@ -3,23 +3,19 @@ import base64
 import hashlib
 import io
 import json
-import os
 import subprocess
 import tarfile
 import threading
-import unittest
 from pathlib import Path
 from unittest import mock
 
-from real_agent import evidence, opencode
-from real_agent.broker import BrokerExecutor
+from real_agent import evidence
+from real_agent.control_worker import ControlWorkerExecutor
 from real_agent.executor import ExecutionContext, ExecutionResult, ExecutorNeedsReview
-from real_agent.job_tools import JobTools, JobServer
 from real_agent.local_runtime import _write_json
-from real_agent.sandbox import Sandbox
 from real_agent.store import Task
 from tests.gitsupport import git
-from tests.test_opencode import PipelineFixture, ScriptedModel
+from tests.test_opencode import PipelineFixture
 
 
 class FrozenTests(PipelineFixture):
@@ -108,8 +104,10 @@ class FrozenTests(PipelineFixture):
         self.assertEqual(result["body"], "")
         self.assertTrue(result["metadata"]["review_required"])
         with self.assertRaises(ValueError): backend.execute(self.request(2))
-        client = mock.Mock();client.call.return_value = result
-        executor = BrokerExecutor(client, lambda _: self.baseline())
+        manager = mock.Mock(projects=backend.projects)
+        manager.task_budget.return_value = backend.max_timeout
+        manager.execute.return_value = result
+        executor = ControlWorkerExecutor(manager, lambda _: self.baseline())
         task = Task(**self.request()["task"], note_type=None, state="running", attempts=1,
                     session_key=self.identity().key, workspace_key=self.identity().key, created_at="", updated_at="")
         with self.assertRaises(ExecutorNeedsReview): executor.execute(ExecutionContext(task, None, None, 1))
@@ -128,7 +126,7 @@ class FrozenTests(PipelineFixture):
 
     def test_job_evidence_budget_is_review(self):
         backend = self.engine()
-        with mock.patch.object(evidence, "MAX_JOB_BYTES", 1): result = backend.execute(self.request())
+        with mock.patch.object(evidence, "available_storage", return_value=1): result = backend.execute(self.request())
         self.assert_review_blocked(backend, result)
 
     def test_manifest_commit_failure_keeps_partial_bytes_but_not_success(self):
@@ -209,90 +207,42 @@ class FrozenTests(PipelineFixture):
         with self.assertRaises(ValueError): self.restart(backend)
 
 
-CRASH_EDIT = r'''
-import json,os,sys
-from pathlib import Path
-from real_agent.workspace import WorkspaceManager,WorkspaceIdentity
-from real_agent.store import Store
-from real_agent.job_tools import JobTools
-root=Path(sys.argv[1]); phase=sys.argv[2]
-manager=WorkspaceManager(Store(str(root/'workspaces.sqlite3')), workspace_root=root/'workspaces',repo_cache_root=root/'repos')
-tools=JobTools(manager,WorkspaceIdentity(98,'MergeRequest',1),root/'jobs/note-1',None,'note-1')
-audit=tools.audit; refresh=tools.refresh; replace=os.replace
-def interrupt_audit(action,**kw):
- if phase=='complete' and action=='edit-complete': os._exit(42)
- audit(action,**kw)
- if phase=='intent' and action=='edit-intent': os._exit(42)
-def interrupt_replace(src,dst):
- replace(src,dst)
- if (phase=='replace' and Path(dst)==tools.source/'README.md') or (phase=='new' and Path(dst)==tools.source/'new.txt'): os._exit(42)
-def interrupt_refresh():
- result=refresh()
- if phase=='view': os._exit(42)
- return result
-tools.audit=interrupt_audit; tools.refresh=interrupt_refresh; os.replace=interrupt_replace
-tools.invoke('write_file',{'path':'new.txt' if phase=='new' else 'README.md','content':'proposed bytes'})
-if phase=='new': os._exit(42)
-raise RuntimeError('crash hook did not run')
-'''
-
-
 class EditRecoveryTests(PipelineFixture):
-    def crash(self, phase, unknown=False, corrupt_preimage=False):
-        backend = self.broker(lambda *_: self.fail("must not replay crashed note"))
-        backend.manager.ensure(self.identity(), baseline=self.baseline(), remote_url=self.origin.url)
-        directory = backend.directory(1);directory.mkdir()
-        _write_json(directory / "state.json", {"status": "running", "fingerprint": "fixture", "request": self.request()})
-        result = subprocess.run(["/usr/bin/python3", "-c", CRASH_EDIT, str(backend.root), phase],
-                                env={"PATH": "/usr/bin:/bin", "PYTHONPATH": str(Path(__file__).parents[1])},
-                                capture_output=True, timeout=10)
-        self.assertEqual(result.returncode, 42, result.stderr)
-        old_audit = (directory / "audit.jsonl").read_bytes()
-        if unknown: (backend.manager.paths_for(self.identity()).src / "README.md").write_text("unknown bytes")
-        if corrupt_preimage: next((directory / "rescue").iterdir()).write_text("corrupt backup")
-        backend.close()
-        if unknown or corrupt_preimage:
-            with self.assertRaises(ValueError): self.broker(backend.factory)
-            self.assertTrue((directory / "WORKSPACE-REVIEW.json").exists())
-        else:
-            restored = self.broker(backend.factory)
-            self.assertEqual(restored.status(1)["status"], "interrupted")
-            current = (restored.manager.paths_for(self.identity()).src / "README.md").read_text()
-            self.assertEqual(current, "seed\n" if phase in ("intent", "new") else "proposed bytes")
-            if phase == "new":
-                self.assertEqual((restored.manager.paths_for(self.identity()).src / "new.txt").read_text(), "proposed bytes")
-            # A newly constructed job exports the observed source, never an old view.
-            fresh = restored.directory(2);fresh.mkdir()
-            tools = JobTools(restored.manager, self.identity(), fresh, self.client, "note-2")
-            self.assertEqual((tools.view / "README.md").read_text(), current)
-            self.assertIn("edit-recovered-", (directory / "audit.jsonl").read_text())
-        self.assertTrue((directory / "audit.jsonl").read_bytes().startswith(old_audit))
-
-    def test_process_death_after_intent(self): self.crash("intent")
-    def test_process_death_after_atomic_replace(self): self.crash("replace")
-    def test_process_death_after_view_publish(self): self.crash("view")
-    def test_process_death_before_complete_audit(self): self.crash("complete")
-    def test_process_death_after_creating_new_file(self): self.crash("new")
-    def test_unknown_current_bytes_require_review(self): self.crash("replace", unknown=True)
-    def test_unverified_preimage_requires_review(self): self.crash("replace", corrupt_preimage=True)
-
-    def test_unconfirmed_staging_file_blocks_recovery(self):
+    def test_historical_interrupted_edits_are_reconciled_without_replaying(self):
         from real_agent.job_tools import recover_edits
         self.ensure()
-        directory = self.tmp / "staging-job";directory.mkdir()
-        tools = JobTools(self.manager, self.identity(), directory, self.client, "note-1")
-        original = tools.audit
-        def interrupt(action, **kwargs):
-            original(action, **kwargs)
-            if action == "edit-intent":
-                (tools.source / ".agent-edit-unconfirmed").write_text("proposal")
-                raise OSError("synthetic interruption")
-        with mock.patch.object(tools, "audit", side_effect=interrupt):
-            with self.assertRaises(OSError): tools.invoke("write_file", {"path": "README.md", "content": "proposed"})
-        self.assertTrue(tools.poisoned)
-        with self.assertRaises(ValueError): recover_edits(self.manager, self.identity(), directory)
-        self.assertTrue((tools.source / ".agent-edit-unconfirmed").exists())
-        self.assertEqual((tools.source / "README.md").read_text(), "seed\n")
+        source = self.manager.paths_for(self.identity()).src
+        target = source / "README.md"
+        original = target.read_bytes()
+        proposal = b"proposed bytes"
+        before = hashlib.sha256(original).hexdigest()
+        after = hashlib.sha256(proposal).hexdigest()
+        for case in ("before", "applied", "unknown", "bad-preimage", "staging", "no-workspace"):
+            with self.subTest(case=case):
+                directory = self.tmp / case
+                rescue = directory / "rescue"
+                rescue.mkdir(parents=True)
+                (rescue / "original").write_bytes(b"damaged" if case == "bad-preimage" else original)
+                current = {"applied": proposal, "unknown": b"unrelated"}.get(case, original)
+                target.write_bytes(current)
+                intent = dict(action="edit-intent", transaction="job", path="README.md",
+                              before=before, after=after, preimage="rescue/original")
+                audit = directory / "audit.jsonl"
+                audit.write_text(json.dumps(intent) + "\n")
+                marker = source / ".agent-edit-unconfirmed"
+                if case == "staging":
+                    marker.touch()
+                manager = None if case == "no-workspace" else self.manager
+                if case in ("before", "applied"):
+                    recover_edits(manager, self.identity(), directory)
+                    self.assertEqual(json.loads(audit.read_text().splitlines()[-1])["action"],
+                                     "edit-recovered-" + case)
+                else:
+                    with self.assertRaises(ValueError):
+                        recover_edits(manager, self.identity(), directory)
+                    self.assertTrue((directory / "WORKSPACE-REVIEW.json").exists())
+                self.assertEqual(target.read_bytes(), current)
+                marker.unlink(missing_ok=True)
 
     def test_truncated_audit_is_retained_and_blocks_restart(self):
         backend = self.broker(lambda *_: None)
@@ -303,56 +253,3 @@ class EditRecoveryTests(PipelineFixture):
         backend.close()
         with self.assertRaises(ValueError): self.broker(backend.factory)
         self.assertEqual((directory / "audit.jsonl").read_bytes(), raw)
-
-
-@unittest.skipUnless(os.environ.get("RA_TEST_OPENCODE_BIN"), "verified pinned CLI required")
-class CleanupFailureTests(PipelineFixture):
-    restart = FrozenTests.restart
-    assert_review_blocked = FrozenTests.assert_review_blocked
-    def fault(self, phase):
-        model = ScriptedModel([("agent_compute", {"request_id": "cleanup", "argv": ["/bin/true"]})]
-                              if phase == "compute-fence" else [])
-        engines = []
-        def factory(manager, root):
-            engine = opencode.OpenCodeExecutor(manager, self.client, root, os.environ["RA_TEST_OPENCODE_BIN"],
-                                               lambda: model, budget_guard=lambda: None)
-            engines.append(engine);return engine
-        backend = self.broker(factory)
-        secret = "SYNTHETIC_TOKEN MODEL_KEY OTHER_WORKSPACE"
-        def fail_after(original):
-            def wrapped(*args, **kw):
-                original(*args, **kw)
-                raise OSError(secret)
-            return wrapped
-        if phase == "sandbox-stop":
-            patch = mock.patch.object(Sandbox, "stop", fail_after(Sandbox.stop))
-        elif phase == "job-server-close":
-            patch = mock.patch.object(JobServer, "server_close", fail_after(JobServer.server_close))
-        elif phase == "compute-fence":
-            patch = mock.patch.object(self.client, "fence", side_effect=OSError(secret))
-        else:
-            patch = mock.patch.object(opencode, "durable_bytes", side_effect=OSError(secret))
-        with patch: result = backend.execute(self.request())
-        self.assert_review_blocked(backend, result)
-        self.assertTrue(result["metadata"]["cleanup_blocked"])
-        self.assertIn(phase, result["metadata"]["cleanup_failures"])
-        self.assertEqual(backend.status(1)["status"], "cleanup_blocked")
-        self.assertTrue((backend.directory(1) / "EXECUTION-REVIEW.json").exists())
-        self.assertNotIn(secret, json.dumps(backend.status(1)))
-        self.assertNotIn("SYNTHETIC_TOKEN", json.dumps(result))
-        self.assertIsNotNone(engines[0].sandbox.child.poll())
-        with self.assertRaises(ValueError): self.restart(backend)
-
-    def test_sandbox_stop_failure_blocks_live_and_restart(self): self.fault("sandbox-stop")
-    def test_jobserver_close_failure_blocks_live_and_restart(self): self.fault("job-server-close")
-    def test_compute_fence_failure_blocks_live_and_restart(self): self.fault("compute-fence")
-    def test_log_persistence_failure_blocks_live_and_restart(self): self.fault("stdout-persist")
-
-
-class DeploymentReviewTests(unittest.TestCase):
-    def test_three_units_change_only_the_fixed_release_path(self):
-        fixtures = Path(__file__).parent / "fixtures/legacy-deploy"
-        for name in ("real-agent-compute", "real-agent-broker", "real-agent-pilot"):
-            filename = name + ".service.example"
-            before = (fixtures / "baseline" / filename).read_bytes()
-            self.assertEqual((fixtures / filename).read_bytes().replace(b"s4.5-r2", b"s4.5-r1"), before)

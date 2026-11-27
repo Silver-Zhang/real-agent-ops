@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .evidence import durable_bytes
 from .handoff import MAX_ARCHIVE_BYTES, unpack_source
-from .local_docker import ComputeLimits, DEFAULT_COMPUTE_LIMITS, DockerError, STANDARD_IMAGE
+from .local_docker import COMPUTE_POLICY, ComputeLimits, DEFAULT_COMPUTE_LIMITS, DockerError, STANDARD_IMAGE
 from .local_runtime import _publish_source, _write_json
 from .terminal import Terminal, read_terminal
 from .dependencies import mount_paths, package_directory
@@ -35,13 +35,15 @@ MODES = {"temporary", "paused", "persistent"}
 
 
 class Environments:
-    def __init__(self, runtime, docker, *, clock=time.monotonic, idle_seconds=60, watch=True, shared_workspaces=None,
-                 data_root=None, allowed_images=(), max_environments=1, max_lease_seconds=300):
+    def __init__(self, runtime, docker, *, clock=time.monotonic, idle_seconds=COMPUTE_POLICY["idle_seconds"],
+                 watch=True, shared_workspaces=None, data_root=None, allowed_images=(),
+                 max_environments=COMPUTE_POLICY["max_environments"],
+                 max_lease_seconds=COMPUTE_POLICY["max_lease_seconds"]):
         self.runtime, self.docker, self.clock = runtime, docker, clock
         self.allowed_images = frozenset((STANDARD_IMAGE, *allowed_images))
         if any(not ImageRef.from_spec(image).pinned for image in self.allowed_images):
             raise ValueError("compute image must be pinned by digest")
-        self.idle_seconds = min(300, idle_seconds)
+        self.idle_seconds = idle_seconds
         self.shared_workspaces = Path(shared_workspaces).absolute() if shared_workspaces else None
         self.data_root = Path(data_root).absolute() if data_root else None
         if self.data_root is not None:
@@ -88,8 +90,10 @@ class Environments:
             except Exception:
                 self.runtime.poisoned = True
 
-    def capacity(self):
-        self.runtime.storage.check()
+    def capacity(self, directory):
+        # Shared leases reuse the MR's build and terminal logs across tasks.
+        task = self.data_directory(directory) if self.shared_workspaces else None
+        self.runtime.storage.check(task)
 
     def reap(self):
         with self.lock:
@@ -103,8 +107,8 @@ class Environments:
                     self.reap_environment(record.parent, state, "paused", incomplete=True)
                     continue
                 try:
-                    self.capacity()
-                except (ValueError, RuntimeError):
+                    self.capacity(record.parent)
+                except (OSError, ValueError, RuntimeError):
                     if self.reap_environment(record.parent, state, "paused"):
                         state["storage_limited"] = True
                         self.save(record.parent, state)
@@ -167,7 +171,7 @@ class Environments:
 
     def compute_budget(self, overrides):
         ceiling = asdict(getattr(self.docker, "compute_limits", DEFAULT_COMPUTE_LIMITS))
-        defaults = {key: min(value, ceiling[key]) for key, value in asdict(DEFAULT_COMPUTE_LIMITS).items()}
+        defaults = {key: min(COMPUTE_POLICY[key], maximum) for key, maximum in ceiling.items()}
         limits = ComputeLimits(**{**defaults, **overrides})
         if any(value > ceiling[key] for key, value in asdict(limits).items()):
             raise ValueError("project compute budget exceeds Runtime ceilings")
@@ -268,7 +272,7 @@ class Environments:
             raise ValueError("invalid environment lease")
         if not self.shared_workspaces:
             self.reap()
-        if self.runtime.active or self.runtime.poisoned:
+        if self.runtime.poisoned:
             raise ValueError("compute admission blocked")
         if directory in self.quarantined:
             raise ValueError("environment requires operator review")
@@ -285,8 +289,6 @@ class Environments:
             del self.waiting[waiting_key]
         elif used >= self.max_environments:
             raise ValueError("global environment budget exhausted")
-        self.capacity()
-        directory.mkdir(mode=0o700, exist_ok=True)
         build = self.data_directory(directory) / "build"
         if self.shared_workspaces:
             for path in (build, *build.parents):
@@ -295,7 +297,9 @@ class Environments:
             info = build.lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o027:
                 raise ValueError("shared build directory must be provisioned with Worker read ACL")
-        else:
+        self.capacity(directory)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if not self.shared_workspaces:
             build.mkdir(mode=0o700, exist_ok=True)
         self.session_directory(directory).mkdir(mode=0o700, exist_ok=True)
         if not self.shared_workspaces:
@@ -342,6 +346,7 @@ class Environments:
                 target = source / relative
                 if target.resolve(strict=True) != target or not target.is_dir() or any(target.iterdir()):
                     raise ValueError("invalid submodule mount point")
+        state.pop("storage_limited", None)
         prior_status = state["status"]
         state.update(lease=lease, last_lease=lease, mode=mode, deadline=self.clock() + seconds if seconds else 0,
                      status="creating", shared=shared, image=image, dependencies=dependencies,
@@ -434,7 +439,8 @@ class Environments:
             if action == "acquire":
                 if fence.exists():
                     raise ValueError("environment lease fenced")
-                return self.acquire(directory, lease, params.get("mode", "temporary"), params.get("seconds", 300),
+                seconds = params.get("seconds", self.max_lease_seconds)
+                return self.acquire(directory, lease, params.get("mode", "temporary"), seconds,
                                     params.get("image", STANDARD_IMAGE), params.get("dependencies"),
                                     params.get("package_policy"), limits=params.get("limits"))
             if action == "abort":

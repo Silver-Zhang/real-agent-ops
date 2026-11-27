@@ -4,7 +4,7 @@ Requires=real-agent-gitlab-https.socket
 After=real-agent-gitlab-https.socket
 
 [Service]
-ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=1min 192.168.9.74:443
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=1min @GITLAB_UPSTREAM@
 DynamicUser=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -12,4 +12,4 @@ ProtectHome=yes
 PrivateTmp=yes
 RestrictAddressFamilies=AF_UNIX AF_INET
 IPAddressDeny=any
-IPAddressAllow=192.168.9.74/32
+IPAddressAllow=@GITLAB_NETWORK@

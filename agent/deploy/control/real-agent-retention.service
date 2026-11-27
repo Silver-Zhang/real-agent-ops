@@ -4,10 +4,11 @@ Requisite=real-agent-control.service
 After=real-agent-control.service
 
 [Service]
+Environment=RA_SITE_PROFILE=@ACTIVE_PROFILE@
 Type=oneshot
-User=real-agent-control
-Group=real-agent-control
-Environment=PYTHONPATH=/data/real-agent-compute/releases/RELEASE_COMMIT
+User=@CONTROL_USER@
+Group=@CONTROL_GROUP@
+Environment=PYTHONPATH=@RELEASE@
 ExecStart=/usr/bin/python3 -B -s -P -m real_agent.retention --apply
 NoNewPrivileges=yes
 ProtectHome=yes

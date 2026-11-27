@@ -2,7 +2,7 @@
 Description=Aggregate budget for REAL Agent Worker units
 
 [Slice]
-CPUQuota=200%
-MemoryMax=2G
-MemorySwapMax=0
-TasksMax=128
+CPUQuota=@RESOURCE_WORKERS_SLICE_CPU_PERCENT@%
+MemoryMax=@RESOURCE_WORKERS_SLICE_MEMORY_MIB@M
+MemorySwapMax=@RESOURCE_WORKERS_SLICE_SWAP_MIB@M
+TasksMax=@RESOURCE_WORKERS_SLICE_TASKS@

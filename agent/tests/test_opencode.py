@@ -7,19 +7,17 @@ import dataclasses
 import http.server
 import json
 import os
-import shutil
-import subprocess
 import threading
 import unittest
-from pathlib import Path
 from unittest import mock
 
-from real_agent.broker import BrokerExecutor, BrokerService, BrokerServer
-from real_agent.executor import (ExecutionArtifacts, ExecutionContext, ExecutionResult, ExecutionStatus,
+from real_agent.broker import TaskManager
+from real_agent.control_worker import ControlWorkerExecutor
+from real_agent.executor import (ExecutionContext, ExecutionResult, ExecutionStatus,
                                  ExecutorNeedsReview, ExecutorPermanentError)
 from real_agent.gitlab import GitLabClient, RecordingTransport
 from real_agent.local_runtime import LocalRuntime, _write_json
-from real_agent.opencode import OpenCodeExecutor, ModelGateway, OPENCODE_VERSION
+from real_agent.opencode import ModelGateway
 from real_agent.runtime_socket import RuntimeClient, RuntimeServer
 from real_agent.store import Task
 from tests.test_local_runtime import FakeDocker
@@ -82,7 +80,7 @@ class PipelineFixture(WorkspaceTestCase):
         super().setUp()
         self.origin.commit({"main.c": "int main(void) { return 1; }\n"}); self.origin.push()
         self.docker = FakeDocker()
-        self.runtime = LocalRuntime(self.tmp / "runtime", self.docker, poll_seconds=.005)
+        self.runtime = LocalRuntime(self.tmp / "runtime", self.docker)
         self.runtime_server = RuntimeServer(self.tmp / "runtime.sock", self.runtime, allowed_uids=(os.getuid(),))
         self.runtime_thread = threading.Thread(target=self.runtime_server.serve_forever, kwargs={"poll_interval": .01})
         self.runtime_thread.start()
@@ -99,7 +97,8 @@ class PipelineFixture(WorkspaceTestCase):
                 "baseline": dataclasses.asdict(self.baseline()), "timeout": 20}
 
     def broker(self, factory, *, worker_workspace=False):
-        backend = BrokerService(self.tmp / "broker", {"98": {"path": "lab/synthetic", "remote": self.origin.url}}, self.client, factory, worker_workspace=worker_workspace)
+        backend = TaskManager(self.tmp / "broker", {"98": {"path": "lab/synthetic", "remote": self.origin.url}}, self.client, factory, worker_workspace=worker_workspace,
+                              max_timeout=300)
         self.addCleanup(backend.close)
         return backend
 
@@ -205,18 +204,6 @@ class BrokerTests(PipelineFixture):
         backend.recover()
         self.assertTrue(backend.execute(self.request(4))["metadata"]["review_required"])
 
-    def test_socket_uid_denial_and_existing_listener_preserved(self):
-        backend = self.broker(lambda m, r: None)
-        server = BrokerServer(self.tmp / "broker.sock", backend, os.getuid() + 10000)
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01});thread.start()
-        try:
-            client = RuntimeClient(self.tmp / "broker.sock", expected_uid=os.getuid())
-            with self.assertRaises(ValueError): client.call("status", note_id=1)
-            with self.assertRaises(OSError): BrokerServer(self.tmp / "broker.sock", backend, os.getuid())
-            self.assertTrue((self.tmp / "broker.sock").exists())
-        finally:
-            server.shutdown();server.server_close();thread.join()
-
     def test_frozen_patch_is_bound_to_note_not_later_workspace(self):
         class Engine:
             def __init__(inner, manager): inner.manager = manager
@@ -257,153 +244,27 @@ class BrokerTests(PipelineFixture):
         self.assertEqual(bodies[-1]["previous_notes"], [])
 
     def test_control_adapter_sends_baseline_but_never_token(self):
-        client = mock.Mock()
-        client.call.return_value = {"status": "succeeded", "body": "ok"}
+        manager = mock.Mock(projects={"98": {}})
+        manager.task_budget.return_value = 30
+        manager.execute.return_value = {"status": "succeeded", "body": "ok", "metadata": {"evidence_verified": True}}
         mr = (200, json.dumps({"target_project_id": 98, "iid": 1, "source_project_id": 98,
                               "source_branch": "main", "sha": self.origin.head}).encode())
         transport = RecordingTransport([(503, b"{}"), mr, mr, (403, b"{}")])
         gitlab = GitLabClient("https://example.invalid", "SYNTHETIC_CREDENTIAL", transport=transport)
         task = Task(**self.request()["task"], note_type=None, state="running", attempts=1,
                     session_key=self.identity().key, workspace_key=self.identity().key, created_at="", updated_at="")
-        executor = BrokerExecutor(client, gitlab.baseline)
+        executor = ControlWorkerExecutor(manager, gitlab.baseline)
         result = executor.execute(ExecutionContext(task, None, None, 1, timeout_seconds=30))
         self.assertTrue(result.deliverable)
         self.assertEqual([req["method"] for req in transport.requests], ["GET", "GET"])
-        self.assertNotIn("SYNTHETIC_CREDENTIAL", repr(client.call.call_args))
-        client.call.side_effect = TimeoutError("untrusted detailed error")
+        self.assertNotIn("SYNTHETIC_CREDENTIAL", repr(manager.execute.call_args))
+        manager.execute.side_effect = TimeoutError("untrusted detailed error")
         with self.assertRaises(ExecutorNeedsReview): executor.execute(ExecutionContext(task, None, None, 1))
-        count = client.call.call_count
+        count = manager.execute.call_count
         with self.assertRaises(ExecutorPermanentError):
             executor.execute(ExecutionContext(task, None, None, 1, timeout_seconds=30))
-        self.assertEqual(client.call.call_count, count)
+        self.assertEqual(manager.execute.call_count, count)
         self.assertEqual(len(transport.requests), 4)
-
-
-@unittest.skipUnless(os.environ.get("RA_TEST_OPENCODE_BIN"), "set RA_TEST_OPENCODE_BIN to verified pinned official CLI")
-class RealCLITests(PipelineFixture):
-    def engine(self, provider, manager=None, root=None):
-        return OpenCodeExecutor(manager or self.manager, self.client, root or self.tmp / "jobs",
-                                os.environ["RA_TEST_OPENCODE_BIN"], lambda: provider, budget_guard=lambda: None)
-
-    def context(self, timeout=20):
-        self.ensure()
-        task = Task(**self.request()["task"], note_type=None, state="running", attempts=1,
-                    session_key=self.identity().key, workspace_key=self.identity().key, created_at="", updated_at="")
-        return ExecutionContext(task, None, None, 1, timeout_seconds=timeout)
-
-    def test_actual_cli_full_broker_edit_compute_and_idempotent_recovery(self):
-        model = ScriptedModel([
-            ("agent_edit_file", {"path": "main.c", "old": "return 1", "new": "return 0"}),
-            ("agent_compute", {"request_id": "build", "argv": ["/bin/sh", "-c", "cc /src/main.c -o /build/main && /build/main"]})])
-        def compile_fixed_fixture(name):
-            job = self.docker.jobs[name]
-            self.assertEqual((job["source"] / "main.c").read_text(), "int main(void) { return 0; }\n")
-            self.docker.exit_code = subprocess.run([shutil.which("cc"), str(job["source"] / "main.c"), "-o", str(job["build"] / "main")],
-                                                   capture_output=True).returncode
-            if self.docker.exit_code == 0:
-                self.docker.exit_code = subprocess.run([str(job["build"] / "main")]).returncode
-        self.docker.start = compile_fixed_fixture
-        backend = self.broker(lambda m, r: self.engine(model, m, r))
-        request = self.request()
-        result = backend.execute(request)
-        self.assertEqual(result["status"], "succeeded", result)
-        self.assertIn("return 0", (backend.manager.paths_for(self.identity()).src / "main.c").read_text())
-        self.assertEqual(self.runtime.status("note-1-build")["status"], "succeeded")
-        self.assertTrue((backend.directory(1) / "rescue").exists())
-        self.assertIn("succeeded", json.dumps(model.messages[-1]))
-        self.assertEqual(backend.execute(request), result)
-        backend.recover()
-        self.assertEqual(backend.execute(request), result)
-        self.assertEqual(self.docker.creates, 1)
-
-    def test_webhook_worker_broker_real_cli_and_mock_gitlab_reply(self):
-        from real_agent.ingress import Ingress
-        from real_agent.worker import Worker
-        from tests.support import make_config, make_store, headers, encoded, note_payload
-        model = ScriptedModel([("agent_edit_file", {"path": "main.c", "old": "return 1", "new": "return 0"})])
-        backend = self.broker(lambda manager, root: self.engine(model, manager, root))
-        server = BrokerServer(self.tmp / "broker.sock", backend, os.getuid())
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01});thread.start()
-        try:
-            transport = RecordingTransport([(200, json.dumps({"target_project_id": 98, "iid": 1, "source_project_id": 98, "source_branch": "main", "sha": self.origin.head}).encode()),
-                                             (201, b'{"id":9001}')])
-            gitlab = GitLabClient("https://gitlab.example.invalid", "SYNTHETIC_CONTROL_ONLY", transport=transport)
-            config = make_config(allowed_projects=("lab/synthetic",))
-            store = make_store(str(self.tmp / "control"))
-            ingress = Ingress(config, store)
-            payload = note_payload(note_id=123, project_path="lab/synthetic", iid=1, body="@real-agent fix the return value")
-            self.assertEqual(ingress.handle(headers(), encoded(payload), "127.0.0.1")[0], 200)
-            client = RuntimeClient(self.tmp / "broker.sock", expected_uid=os.getuid())
-            worker = Worker(store=store, executor=BrokerExecutor(client, gitlab.baseline), gitlab=gitlab, timeout_seconds=20)
-            self.assertTrue(worker.process_one())
-            self.assertEqual(store.get_task(123).state, "replied")
-            self.assertEqual(store.get_task(123).reply_note_id, 9001)
-            self.assertEqual([r["method"] for r in transport.requests], ["GET", "POST"])
-            self.assertIn("return 0", (backend.manager.paths_for(self.identity()).src / "main.c").read_text())
-            self.assertEqual(ingress.handle(headers(), encoded(payload), "127.0.0.1")[0], 200)
-            self.assertFalse(worker.process_one())
-            self.assertEqual(len(transport.requests), 2)
-        finally:
-            server.shutdown();server.server_close();thread.join()
-
-    def test_restart_reads_saved_model_logs_without_cli_replay(self):
-        model = ScriptedModel()
-        backend = self.broker(lambda manager, root: self.engine(model, manager, root))
-        result = backend.execute(self.request())
-        before = backend.logs(1)
-        self.assertIn("step_finish", before["data"])
-        backend.close()
-        backend = BrokerService(self.tmp / "broker", {"98": {"path": "lab/synthetic", "remote": self.origin.url}},
-                                self.client, lambda *_: self.fail("must not restart CLI"))
-        self.addCleanup(backend.close)
-        self.assertEqual(backend.execute(self.request()), result)
-        self.assertEqual(backend.logs(1), before)
-
-    def test_actual_cli_malicious_write_denied_by_scoped_tool(self):
-        engine = self.engine(ScriptedModel([("agent_write_file", {"path": "../escape", "content": "bad"})]))
-        result = engine.execute(self.context())
-        self.assertTrue(result.deliverable, result.as_dict())
-        self.assertFalse((self.manager.paths_for(self.identity()).root / "escape").exists())
-        self.assertFalse((engine.tools.view / ".git").exists())
-
-    def test_actual_cli_provider_failure_is_not_deliverable(self):
-        engine = self.engine(lambda _: {"status": 401, "content_type": "application/json", "body": '{"error":{"message":"synthetic refusal"}}'})
-        result = engine.execute(self.context(timeout=5))
-        self.assertFalse(result.deliverable)
-        self.assertTrue((engine.tools.directory / "opencode.stdout.jsonl").exists())
-
-    def test_actual_cli_http_gateway_keeps_credential_outside_model(self):
-        provider = LocalProvider(ScriptedModel())
-        self.addCleanup(provider.close)
-        gateway = ModelGateway(provider.endpoint, "approved-fixture-model", "SYNTHETIC_PRIVATE_KEY", allow_loopback_http=True)
-        engine = self.engine(gateway)
-        result = engine.execute(self.context())
-        self.assertTrue(result.deliverable, result.as_dict())
-        self.assertTrue(provider.requests)
-        for body, header in provider.requests:
-            self.assertEqual(body["model"], "approved-fixture-model")
-            self.assertEqual(header, "Bearer SYNTHETIC_PRIVATE_KEY")
-        combined = (engine.tools.directory / "opencode.stdout.jsonl").read_text() + (engine.tools.directory / "opencode.stderr.log").read_text()
-        self.assertNotIn("SYNTHETIC_PRIVATE_KEY", combined)
-
-    def test_actual_cli_cancel_and_deadline(self):
-        entered, release = threading.Event(), threading.Event()
-        def provider(_):
-            entered.set();release.wait(10);return event_stream(text="too late")
-        engine = self.engine(provider)
-        output = []
-        thread = threading.Thread(target=lambda: output.append(engine.execute(self.context())))
-        thread.start()
-        self.assertTrue(entered.wait(6))
-        engine.cancel();release.set();thread.join(10)
-        self.assertFalse(thread.is_alive())
-        self.assertEqual(output[0].status, ExecutionStatus.CANCELED)
-        engine = self.engine(ScriptedModel())
-        # New isolated note directory; evidence from the previous task retained.
-        context = self.context(timeout=.05)
-        context = dataclasses.replace(context, task=dataclasses.replace(context.task, note_id=2))
-        result = engine.execute(context)
-        self.assertEqual(result.status, ExecutionStatus.TIMED_OUT)
 
 
 class GatewayTests(unittest.TestCase):

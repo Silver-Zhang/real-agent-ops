@@ -13,7 +13,6 @@ import unittest
 from pathlib import Path
 
 from real_agent.remote import (
-    SERVER_21,
     BuildSpec,
     BuildSpecError,
     DisabledRemoteRunner,
@@ -41,7 +40,24 @@ from real_agent.workspace import (
 from tests.gitsupport import Origin
 
 DIGEST = "sha256:" + "a" * 64
-REPO = "registry.reallab.org.cn/thu-real/rmc"
+FIXTURE_NODE = NodePolicy(
+    name="sandbox-node",
+    address="192.0.2.21",
+    workspace_root="/srv/fixture-agent",
+    forbidden_prefixes=(
+        "/tmp/builds",
+        "/srv/fixture-runner",
+        "/srv/fixture-backups",
+        "/srv/fixture-archive",
+    ),
+    max_concurrent=1,
+    max_cpus=16.0,
+    max_memory_mb=32768,
+    max_timeout_seconds=3600.0,
+)
+
+
+REPO = "registry.fixture.test/compute/base"
 
 
 def pinned_image() -> ImageRef:
@@ -95,8 +111,8 @@ class ImageRefTests(unittest.TestCase):
             ImageRef.from_spec(REPO)  # no tag, no digest
 
     def test_registry_port_is_allowed(self):
-        image = ImageRef(repository="registry.example.invalid:5000/thu-real/rmc", tag="v1")
-        self.assertEqual(image.reference, "registry.example.invalid:5000/thu-real/rmc:v1")
+        image = ImageRef(repository="registry.example.invalid:5000/lab/sample", tag="v1")
+        self.assertEqual(image.reference, "registry.example.invalid:5000/lab/sample:v1")
 
     def test_as_dict_records_why_it_is_pinned(self):
         payload = pinned_image().as_dict()
@@ -106,47 +122,47 @@ class ImageRefTests(unittest.TestCase):
 
 class NodePolicyTests(unittest.TestCase):
     def test_accepts_paths_under_the_workspace_root(self):
-        self.assertIsNone(SERVER_21.check_path("/home/workspace/real-agent/ws/98/1/src"))
+        self.assertIsNone(FIXTURE_NODE.check_path("/srv/fixture-agent/ws/98/1/src"))
 
     def test_rejects_runner_and_backup_directories(self):
-        for path in ("/tmp/builds/oUL6Tc9W/1/thu-real/RMC",
+        for path in ("/tmp/builds/fixture-runner/1/lab/sample",
                      "/tmp/builds",
-                     "/home/gitlab-runner/RMC_DATA",
-                     "/home/workspace/databackup/gitlab"):
+                     "/srv/fixture-runner/RMC_DATA",
+                     "/srv/fixture-backups/gitlab"):
             with self.subTest(path=path):
-                self.assertIsNotNone(SERVER_21.check_path(path))
+                self.assertIsNotNone(FIXTURE_NODE.check_path(path))
 
     def test_rejects_paths_outside_the_root(self):
-        for path in ("/etc/passwd", "/home/workspace/other/src", "relative/dir"):
+        for path in ("/etc/passwd", "/srv/other/src", "relative/dir"):
             with self.subTest(path=path):
-                self.assertIsNotNone(SERVER_21.check_path(path))
+                self.assertIsNotNone(FIXTURE_NODE.check_path(path))
 
     def test_rejects_traversal_and_root(self):
-        self.assertIsNotNone(SERVER_21.check_path("/home/workspace/real-agent/../../etc"))
-        self.assertIsNotNone(SERVER_21.check_path("/"))
+        self.assertIsNotNone(FIXTURE_NODE.check_path("/srv/fixture-agent/../../etc"))
+        self.assertIsNotNone(FIXTURE_NODE.check_path("/"))
 
     def test_node_policy_limits_are_documented(self):
-        self.assertEqual(SERVER_21.address, "192.168.9.21")
-        self.assertEqual(SERVER_21.max_concurrent, 1)
-        self.assertIn("/tmp/builds", SERVER_21.forbidden_prefixes)
+        self.assertEqual(FIXTURE_NODE.address, "192.0.2.21")
+        self.assertEqual(FIXTURE_NODE.max_concurrent, 1)
+        self.assertIn("/tmp/builds", FIXTURE_NODE.forbidden_prefixes)
 
 
 class RemoteWorkspaceTests(unittest.TestCase):
     def test_layout_follows_the_agreed_tree(self):
         identity = WorkspaceIdentity(98, "MergeRequest", 7)
-        workspace = RemoteWorkspace.for_identity(SERVER_21, identity)
+        workspace = RemoteWorkspace.for_identity(FIXTURE_NODE, identity)
 
-        self.assertEqual(workspace.root, "/home/workspace/real-agent/ws/98/7")
-        self.assertEqual(workspace.source_dir, "/home/workspace/real-agent/ws/98/7/src")
-        self.assertEqual(workspace.build_dir, "/home/workspace/real-agent/ws/98/7/build")
-        self.assertTrue(workspace.cache_dir.startswith("/home/workspace/real-agent/build-cache/98/7"))
-        self.assertTrue(workspace.log_dir.startswith("/home/workspace/real-agent/logs/98/7"))
+        self.assertEqual(workspace.root, "/srv/fixture-agent/ws/98/7")
+        self.assertEqual(workspace.source_dir, "/srv/fixture-agent/ws/98/7/src")
+        self.assertEqual(workspace.build_dir, "/srv/fixture-agent/ws/98/7/build")
+        self.assertTrue(workspace.cache_dir.startswith("/srv/fixture-agent/build-cache/98/7"))
+        self.assertTrue(workspace.log_dir.startswith("/srv/fixture-agent/logs/98/7"))
         for path in workspace.as_dict().values():
-            self.assertIsNone(SERVER_21.check_path(path))
+            self.assertIsNone(FIXTURE_NODE.check_path(path))
 
     def test_issues_do_not_collide_with_mrs(self):
-        mr = RemoteWorkspace.for_identity(SERVER_21, WorkspaceIdentity(98, "MergeRequest", 7))
-        issue = RemoteWorkspace.for_identity(SERVER_21, WorkspaceIdentity(98, "Issue", 7))
+        mr = RemoteWorkspace.for_identity(FIXTURE_NODE, WorkspaceIdentity(98, "MergeRequest", 7))
+        issue = RemoteWorkspace.for_identity(FIXTURE_NODE, WorkspaceIdentity(98, "Issue", 7))
         self.assertNotEqual(mr.root, issue.root)
 
 
@@ -228,8 +244,8 @@ class RemoteTaskTests(unittest.TestCase):
     def task(self, **overrides) -> RemoteTask:
         identity = WorkspaceIdentity(98, "MergeRequest", 7)
         kwargs = dict(
-            run_id="run-1", project_id=98, mr_iid=7, node="server21",
-            workspace=RemoteWorkspace.for_identity(SERVER_21, identity),
+            run_id="run-1", project_id=98, mr_iid=7, node="sandbox-node",
+            workspace=RemoteWorkspace.for_identity(FIXTURE_NODE, identity),
             image=pinned_image(), build=BuildSpec(), limits=ResourceLimits(),
             snapshot=self.snapshot(),
         )
@@ -237,34 +253,34 @@ class RemoteTaskTests(unittest.TestCase):
         return RemoteTask(**kwargs)
 
     def test_a_well_formed_task_has_no_violations(self):
-        self.assertEqual(self.task().violations(SERVER_21), [])
+        self.assertEqual(self.task().violations(FIXTURE_NODE), [])
 
     def test_unpinned_image_is_a_violation(self):
         task = self.task(image=ImageRef(repository=REPO, tag="latest", allow_latest=True))
-        violations = task.violations(SERVER_21)
+        violations = task.violations(FIXTURE_NODE)
         self.assertTrue(any("not pinned" in v for v in violations))
 
     def test_wrong_node_is_a_violation(self):
-        self.assertTrue(self.task(node="server29").violations(SERVER_21))
+        self.assertTrue(self.task(node="other-node").violations(FIXTURE_NODE))
 
     def test_forbidden_workspace_path_is_a_violation(self):
         bad = RemoteWorkspace(root="/tmp/builds/x", source_dir="/tmp/builds/x/src",
                               build_dir="/tmp/builds/x/build",
                               cache_dir="/tmp/builds/x/cache", log_dir="/tmp/builds/x/log")
-        violations = self.task(workspace=bad).violations(SERVER_21)
+        violations = self.task(workspace=bad).violations(FIXTURE_NODE)
         self.assertTrue(any("forbidden prefix" in v for v in violations))
 
     def test_resource_limits_are_enforced_against_the_node(self):
         for limits in (ResourceLimits(cpus=64), ResourceLimits(memory_mb=1 << 20),
                        ResourceLimits(timeout_seconds=99999)):
             with self.subTest(limits=limits):
-                self.assertTrue(self.task(limits=limits).violations(SERVER_21))
+                self.assertTrue(self.task(limits=limits).violations(FIXTURE_NODE))
 
     def test_plan_refuses_to_return_an_invalid_task(self):
         identity = WorkspaceIdentity(98, "MergeRequest", 7)
         with self.assertRaises(RemotePolicyError):
             plan_remote_task(
-                run_id="run-1", identity=identity, policy=SERVER_21,
+                run_id="run-1", identity=identity, policy=FIXTURE_NODE,
                 image=ImageRef(repository=REPO, tag="latest", allow_latest=True),
                 build=BuildSpec(), limits=ResourceLimits(),
                 snapshot=self.snapshot(),
@@ -273,13 +289,13 @@ class RemoteTaskTests(unittest.TestCase):
     def test_plan_builds_a_valid_task(self):
         identity = WorkspaceIdentity(98, "MergeRequest", 7)
         task = plan_remote_task(
-            run_id="run-2", identity=identity, policy=SERVER_21, image=pinned_image(),
+            run_id="run-2", identity=identity, policy=FIXTURE_NODE, image=pinned_image(),
             build=BuildSpec(mode="debug", parallel="mpi", mpi_processes=10),
             limits=ResourceLimits(), snapshot=self.snapshot(),
         )
-        self.assertEqual(task.node, "server21")
-        self.assertEqual(task.workspace.root, "/home/workspace/real-agent/ws/98/7")
-        self.assertEqual(task.violations(SERVER_21), [])
+        self.assertEqual(task.node, "sandbox-node")
+        self.assertEqual(task.workspace.root, "/srv/fixture-agent/ws/98/7")
+        self.assertEqual(task.violations(FIXTURE_NODE), [])
 
     def test_cache_key_is_stable_and_sensitive_to_code_and_image(self):
         base = self.task().cache_key
@@ -298,7 +314,7 @@ class RemoteTaskTests(unittest.TestCase):
         self.assertEqual(payload["image"]["digest"], DIGEST)
         self.assertTrue(payload["image"]["pinned"])
         self.assertEqual(payload["workspace"]["source_dir"],
-                         "/home/workspace/real-agent/ws/98/7/src")
+                         "/srv/fixture-agent/ws/98/7/src")
         self.assertIn("cache_key", payload)
 
     def test_snapshot_validates_the_sha_it_is_given(self):
@@ -311,7 +327,7 @@ class RemoteTaskTests(unittest.TestCase):
         task = self.task(snapshot=SourceSnapshot(head_sha="1" * 40, dirty=True,
                                                  patch_sha256="c" * 64,
                                                  complete=False))
-        violations = task.violations(SERVER_21)
+        violations = task.violations(FIXTURE_NODE)
         self.assertTrue(any("incomplete" in v for v in violations), violations)
 
     def test_different_test_filters_share_a_build_but_not_a_run(self):
@@ -336,7 +352,7 @@ class RunnerTests(unittest.TestCase):
         runner = DisabledRemoteRunner()
         identity = WorkspaceIdentity(98, "MergeRequest", 7)
         task = plan_remote_task(
-            run_id="r", identity=identity, policy=SERVER_21, image=pinned_image(),
+            run_id="r", identity=identity, policy=FIXTURE_NODE, image=pinned_image(),
             build=BuildSpec(), limits=ResourceLimits(),
             snapshot=SourceSnapshot(head_sha="1" * 40),
         )
@@ -348,7 +364,7 @@ class RunnerTests(unittest.TestCase):
         runner = MockRemoteRunner()
         identity = WorkspaceIdentity(98, "MergeRequest", 7)
         task = plan_remote_task(
-            run_id="r1", identity=identity, policy=SERVER_21, image=pinned_image(),
+            run_id="r1", identity=identity, policy=FIXTURE_NODE, image=pinned_image(),
             build=BuildSpec(), limits=ResourceLimits(),
             snapshot=SourceSnapshot(head_sha="1" * 40),
         )
@@ -359,7 +375,7 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(result.succeeded)
         self.assertEqual(result.run_key, task.run_key,
                          "a result must say which run it answers")
-        self.assertTrue(result.stdout_ref.startswith("/home/workspace/real-agent/logs/"))
+        self.assertTrue(result.stdout_ref.startswith("/srv/fixture-agent/logs/"))
         self.assertTrue(runner.cancel("r1"))
 
     def test_failure_result_is_not_a_success(self):
@@ -371,14 +387,14 @@ class RunnerTests(unittest.TestCase):
 
 class SyncPlanTests(unittest.TestCase):
     def test_plan_excludes_build_and_metadata(self):
-        plan = SyncPlan(source_dir="/srv/real-agent-exec/workspaces/98/7/src",
-                        remote_source_dir="/home/workspace/real-agent/ws/98/7/src")
+        plan = SyncPlan(source_dir="/srv/fixture-source/workspaces/98/7/src",
+                        remote_source_dir="/srv/fixture-agent/ws/98/7/src")
         self.assertIn("build/", plan.excludes)
         self.assertIn(".git/", plan.excludes)
         hint = plan.command_hint()
         self.assertEqual(hint[0], "rsync")
         self.assertIn("--delete", hint)
-        self.assertEqual(hint[-2], "/srv/real-agent-exec/workspaces/98/7/src/")
+        self.assertEqual(hint[-2], "/srv/fixture-source/workspaces/98/7/src/")
         self.assertEqual(plan.as_dict()["transport"], "rsync-over-ssh")
 
 
@@ -412,7 +428,7 @@ class WorkspaceConsistencyTests(unittest.TestCase):
     def plan(self):
         snapshot = self.manager.snapshot(self.identity)
         return plan_remote_task(
-            run_id="run-consistency", identity=self.identity, policy=SERVER_21,
+            run_id="run-consistency", identity=self.identity, policy=FIXTURE_NODE,
             image=pinned_image(), build=BuildSpec(), limits=ResourceLimits(),
             snapshot=SourceSnapshot(**snapshot.as_dict()),
         )

@@ -1,5 +1,0 @@
-{
-  "max_workers": 1,
-  "compute": {"cpus": 32, "memory_mib": 32768, "pids": 256},
-  "opencode_provider": {"max_calls": 0, "timeout": 0}
-}

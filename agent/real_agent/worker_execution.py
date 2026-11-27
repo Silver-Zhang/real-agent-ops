@@ -19,7 +19,7 @@ from pathlib import Path
 from . import evidence
 from .agent_backend import IncompleteReply, backend_for
 from .environments import MODES
-from .deployment import CONTROL_STATE, checked_worker_directory, mr_path
+from .deployment import SITE, SETTINGS, CONTROL_STATE, checked_worker_directory, mr_path
 from .executor import ExecutionArtifacts, ExecutionResult, ExecutionStatus
 from .local_docker import STANDARD_IMAGE
 from .local_runtime import _write_json
@@ -32,7 +32,7 @@ from .worker_source import stable_capture
 from .worker_launch import unit_name
 from .workspace import MergeRequestBaseline, WorkspaceIdentity
 
-WORKER_LOG_LIMIT = 8 * 1024**2
+WORKER_LOG_LIMIT = SITE["resources"]["worker"]["retained_log_mib"] * 1024**2
 # Exit status contract with the independently deployed Worker runner.
 WORKER_TIMEOUT_EXIT = 124
 CGROUP_ROOT = Path("/sys/fs/cgroup")
@@ -45,7 +45,7 @@ class SystemWorker:
     def __init__(self, workspaces, uid):
         self.workspaces = Path(workspaces).absolute()
         self.uid = uid
-        self.activation = RuntimeClient("/run/real-agent-worker-launch.sock", expected_uid=0)
+        self.activation = RuntimeClient(SETTINGS["LAUNCHER_SOCKET"], expected_uid=0)
         if type(uid) is not int or uid < 1 or uid == os.getuid():
             raise ValueError("a separate Worker UID is required")
 
@@ -342,12 +342,18 @@ class WorkerExecutor:
                     fields["dependencies"] = mounts
                 self.lease_attempted = True
                 while True:
-                    seconds = int(self.compute_deadline - time.monotonic()) if math.isfinite(self.compute_deadline) else None
-                    if self.cancelled.is_set() or (seconds is not None and seconds < 1):
+                    now = time.monotonic()
+                    remaining = self.compute_deadline - now
+                    lease_limit = SITE["resources"]["compute"]["max_lease_seconds"]
+                    duration = min(remaining, lease_limit) if lease_limit else remaining
+                    if self.cancelled.is_set() or duration < 1:
                         return {"error": "This task's budget ended while waiting for a compute slot."}
-                    response = self.environment("acquire", mode=self.compute_mode, seconds=seconds or 0,
+                    seconds = int(duration) if math.isfinite(duration) else 0
+                    response = self.environment("acquire", mode=self.compute_mode, seconds=seconds,
                                                 image=self.compute_image, **self.compute_limits, **fields)
                     if response.get("status") != "waiting":
+                        if lease_limit:
+                            self.compute_deadline = min(self.compute_deadline, now + seconds)
                         break
                     self.cancelled.wait(.25)
                 self.lease_acquired = True

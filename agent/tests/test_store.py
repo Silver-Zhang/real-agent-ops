@@ -188,7 +188,7 @@ class StoreTests(unittest.TestCase):
     def test_stats_and_ignored_reasons(self):
         enqueue(self.store, note_id=60)
         self.store.record_ignored(delivery_uuid="u1", note_id=61,
-                                  project_path="thu-real/RMC", reason="no_mention")
+                                  project_path="lab/sample", reason="no_mention")
         self.assertEqual(self.store.stats().get(STATE_QUEUED), 1)
         self.assertEqual(self.store.ignored_reasons().get("no_mention"), 1)
 
@@ -315,7 +315,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.get_session(f"98:MergeRequest:893:{DISCUSSION_A}").turns, 1)
 
     def test_reader_never_sees_replied_with_a_stale_turn(self):
-        """The failure seen on server29: replied visible before the turn was counted."""
+        """A reply must not be visible before the turn was counted."""
         for index in range(20):
             note_id = 600 + index
             to_sending(self.store, note_id)

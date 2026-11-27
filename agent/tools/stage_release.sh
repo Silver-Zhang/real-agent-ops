@@ -19,12 +19,18 @@ for p in "$archive" "$base" "$binary"; do
 done
 [[ $(sha256sum < "$archive" | cut -d ' ' -f 1) == "$digest" ]] || die "archive checksum mismatch"
 [[ $(git get-tar-commit-id < "$archive") == "$commit" ]] || die "unexpected Git provenance"
-root=/data/real-agent-compute
-release=$root/releases/$commit
-for p in /data "$root" "$root/releases"; do
-    [[ $(realpath -e -- "$p") == "$p" && $(stat -c %u -- "$p") == 0 ]] || die "untrusted release parent"
+profile=${RA_SITE_PROFILE:-}
+layout=$(tar -xOf "$archive" agent/real_agent/site_settings.py | python3 - "$profile" shell)
+eval "$layout"
+root=$RELEASE_HOME
+release=$RELEASES/$commit
+p=$RELEASES
+[[ $(realpath -e -- "$p") == "$p" ]] || die "noncanonical release parent"
+while [[ $p != / ]]; do
+    [[ -d $p && $(stat -c %u -- "$p") == 0 ]] || die "untrusted release parent"
     mode=$(stat -c %a -- "$p")
     (( (8#$mode & 022) == 0 )) || die "writable release parent"
+    p=$(dirname -- "$p")
 done
 [[ ! -e $release && ! -L $release ]] || die "release path already exists"
 stage=$(mktemp -d "$root/.prepare.XXXXXXXX")
@@ -36,34 +42,22 @@ cp -R "$stage/agent/tools" "$stage/product/"
 # Keep the installer's relative agent/{tools,deploy,real_agent} relationship.
 cp -R "$stage/agent/deploy" "$stage/product/"
 deploy=$stage/product/deploy
-# Publish site overrides at the established location in the release.
-cp -- "$deploy/control/gitconfig" "$deploy/gitconfig.example"
-site=${RA_DEPLOY_SITE:-}
-if [[ -z $site ]]; then
-    profiles=("$deploy/control/sites/"*/deployment.json)
-    [[ ${#profiles[@]} == 1 && -f ${profiles[0]} ]] || die "select the deployment site with RA_DEPLOY_SITE"
-    profile_dir=${profiles[0]%/deployment.json}
-    site=${profile_dir##*/}
-fi
-[[ $site =~ ^[a-z0-9][a-z0-9_-]*$ && -f $deploy/control/sites/$site/deployment.json ]] || die "unknown deployment site"
-install -d "$deploy/sites/$site"
-for component in control worker runtime; do
-    source=$deploy/$component/sites/$site
-    if [[ -d $source ]]; then
-        cp -R -- "$source/." "$deploy/sites/$site/"
+active_profile=$stage/product/deployment.toml
+install -m 0444 -- "$PROFILE" "$active_profile"
+render() {
+    python3 "$stage/agent/real_agent/site_settings.py" "$active_profile" render "$commit" "$1"
+}
+render "$deploy/control/gitconfig" > "$deploy/gitconfig.example"
+for template in "$deploy"/{control,worker,runtime}/*.{service,socket,timer,slice} "$deploy"/worker/systemd/*; do
+    if [[ -f $template ]]; then
+        render "$template" > "$stage/product/units/${template##*/}"
+    elif [[ -d $template && $template == *.d ]]; then
+        destination=$stage/product/units/${template##*/}
+        install -d -- "$destination"
+        for dropin in "$template"/*.conf; do
+            render "$dropin" > "$destination/${dropin##*/}"
+        done
     fi
-done
-for template in \
-    control/real-agent-control.service \
-    control/real-agent-retention.service \
-    control/real-agent-retention.timer \
-    runtime/real-agent-runtime.service \
-    worker/real-agent-worker@.service \
-    worker/real-agent-workers.slice \
-    worker/real-agent-worker-launch@.service \
-    worker/real-agent-worker-launch.socket; do
-    unit=${template##*/}
-    sed "s/RELEASE_COMMIT/$commit/g" "$deploy/$template" > "$stage/product/units/$unit"
 done
 guest=$stage/product/worker-root
 # Use only the installed base OS and offline loader data. No old /opt payload,
@@ -98,9 +92,11 @@ unexpected=$(find "$guest" -xdev \( ! -uid 0 -o \( ! -type l -perm /022 \) -o \(
 if [[ -f $base/var/lib/dpkg/status ]]; then
     LC_ALL=C dpkg-query --admindir="$base/var/lib/dpkg" -W -f='${db:Status-Status} ${Package} ${Version} ${Architecture}\n' |
         awk '$1 == "installed" {print $2, $3, $4}' | LC_ALL=C sort > "$stage/product/WORKER_PACKAGES"
-elif [[ $base =~ ^/data/real-agent-compute/releases/([0-9a-f]{40})/worker-root$ ]]; then
+elif [[ $base == "$RELEASES/"*/worker-root ]]; then
     previous=${base%/worker-root}
-    previous_commit=${BASH_REMATCH[1]}
+    previous_commit=${previous##*/}
+    [[ $previous == "$RELEASES/$previous_commit" && $previous_commit =~ ^[0-9a-f]{40}$ ]] ||
+        die "invalid prior release directory"
     if [[ -e $previous/WORKER_PACKAGES || -L $previous/WORKER_PACKAGES ]]; then
         for name in RELEASE_COMMIT SHA256SUMS WORKER_PACKAGES; do
             p=$previous/$name
@@ -114,10 +110,10 @@ elif [[ $base =~ ^/data/real-agent-compute/releases/([0-9a-f]{40})/worker-root$ 
         install -m 0444 -- "$previous/WORKER_PACKAGES" "$stage/product/WORKER_PACKAGES"
     fi
 fi
-printf '%s\n' 'root:x:0:0:root:/root:/usr/sbin/nologin' 'real-agent-worker:x:993:979::/home/agent:/usr/sbin/nologin' > "$guest/etc/passwd"
-printf '%s\n' 'root:x:0:' 'real-agent-worker:x:979:' > "$guest/etc/group"
+printf '%s\n' 'root:x:0:0:root:/root:/usr/sbin/nologin' "$WORKER_USER:x:$WORKER_UID:$WORKER_GID::/home/agent:/usr/sbin/nologin" > "$guest/etc/passwd"
+printf '%s\n' 'root:x:0:' "$WORKER_GROUP:x:$WORKER_GID:" > "$guest/etc/group"
 mkdir "$guest/opt"
-bash "$stage/agent/tools/prepare.sh" rootfs "$guest" "$binary"
+RA_SITE_PROFILE="$active_profile" bash "$stage/agent/tools/prepare.sh" rootfs "$guest" "$binary"
 printf '%s\n' "$commit" > "$stage/product/RELEASE_COMMIT"
 ( cd "$stage/product"
   find real_agent deploy units -type f -exec chmod 0444 {} +

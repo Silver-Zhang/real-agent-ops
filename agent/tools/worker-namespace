@@ -15,9 +15,13 @@ while IFS=: read -r interface counters; do
 done < /proc/net/dev
 [ "$loopback" -eq 1 ]
 
+for account_id in "${RA_WORKER_UID:?Worker UID required}" "${RA_WORKER_GID:?Worker GID required}"; do
+    case "$account_id" in ''|0*|*[!0-9]*) exit 1;; esac
+done
+
 exec /usr/bin/unshare --mount --pid --fork --kill-child --propagation private /bin/sh -ec '
     /usr/bin/mount -n -t proc -o ro,nosuid,nodev,noexec,subset=pid proc /proc
-    exec /usr/bin/setpriv --reuid=real-agent-worker --regid=real-agent-worker \
+    exec /usr/bin/setpriv --reuid="$1" --regid="$2" \
         --clear-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
         /usr/bin/python3 -B -s -P -m real_agent.worker_runner
-'
+' bootstrap "$RA_WORKER_UID" "$RA_WORKER_GID"

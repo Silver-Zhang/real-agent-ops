@@ -12,20 +12,27 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-STANDARD_IMAGE = ("registry.reallab.org.cn/thu-real/rmc/ci@sha256:"
-                  "8320e5859a150f13cb22d1495ccea02d9d1819aa95728c5042e52dec5e274544")
+from .deployment import SETTINGS, SITE
+from .site_settings import COMPUTE_MINIMUMS
+
+STANDARD_IMAGE = SETTINGS["IMAGE"]
+COMPUTE_POLICY = SITE["resources"]["compute"]
+LOG_MIB = COMPUTE_POLICY["log_mib"]
+LOG_BYTES = LOG_MIB * 1024**2
+THREADS = COMPUTE_POLICY["default_threads"]
 
 
 @dataclass(frozen=True)
 class ComputeLimits:
-    cpus: int = 2
-    memory_mib: int = 2048
-    pids: int = 128
+    cpus: int = COMPUTE_POLICY["cpus"]
+    memory_mib: int = COMPUTE_POLICY["memory_mib"]
+    pids: int = COMPUTE_POLICY["pids"]
 
     def __post_init__(self):
-        if any(type(value) is not int or value < minimum for value, minimum in
-               ((self.cpus, 1), (self.memory_mib, 256), (self.pids, 16))):
-            raise ValueError("invalid container budgets")
+        for key, minimum in COMPUTE_MINIMUMS.items():
+            value = getattr(self, key)
+            if type(value) is not int or value < minimum:
+                raise ValueError("invalid container budgets")
 
     @property
     def memory_bytes(self):
@@ -57,15 +64,15 @@ class DockerAdapter:
     the Runtime must retain its execution slot while liveness is uncertain.
     """
 
-    def __init__(self, *, socket="/run/user/994/docker.sock", docker="/usr/bin/docker",
-                 home="/data/real-agent-runtime", debug_tools=None, compute_limits=DEFAULT_COMPUTE_LIMITS):
+    def __init__(self, *, socket=SETTINGS["DOCKER_SOCKET"], docker="/usr/bin/docker",
+                 home=SETTINGS["RUNTIME_HOME"], debug_tools=None, compute_limits=DEFAULT_COMPUTE_LIMITS):
         self.prefix = [docker, "--host", "unix://" + socket, "--config", home + "/empty-docker-config"]
         self.env = {"PATH": "/usr/bin:/bin", "HOME": home, "LC_ALL": "C"}
         self.compute_limits = compute_limits
         self.debug_tools = None
         if debug_tools is not None:
             path = Path(debug_tools).absolute()
-            releases = Path("/data/real-agent-compute/releases")
+            releases = Path(SETTINGS["RELEASES"])
             if (path.name != "debug-tools" or path.parent.parent != releases
                     or not re.fullmatch(r"[0-9a-f]{40}", path.parent.name)):
                 raise DockerError("debugger mount must use the fixed release directory", operation="preflight")
@@ -108,32 +115,6 @@ class DockerAdapter:
         if detail.get("Config", {}).get("Volumes"):
             raise DockerError("image-declared volumes are not allowed", operation="preflight", kind="image_volumes_forbidden")
 
-    def create(self, name, request, source: Path, build: Path):
-        limits = request["task"]["limits"]
-        argv = request["argv"]
-        args = ["create", "--name", name, "--pull=never", "--network=none",
-                "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                "--user=0:0", "--init", "--no-healthcheck", "--restart=no",
-                "--cpus", str(limits["cpus"]), "--memory", f'{limits["memory_mb"]}m',
-                "--memory-swap", f'{limits["memory_mb"]}m', "--pids-limit", str(limits["pids"]),
-                "--ulimit", "core=0",
-                "--tmpfs", f'/tmp:rw,nosuid,nodev,size={limits["memory_mb"]}m',
-                f'--shm-size={limits["memory_mb"]}m',
-                "--log-driver=json-file", "--log-opt=max-size=1m", "--log-opt=max-file=1",
-                "--mount", f"type=bind,src={source},dst=/src,readonly",
-                "--mount", f"type=bind,src={build},dst=/build",
-                "--workdir", "/build", "--env", "HOME=/tmp",
-                "--env", "OMP_NUM_THREADS=1", "--env", "MAKEFLAGS=-j1",
-                "--entrypoint", argv[0], request["task"]["image"]["reference"], *argv[1:]]
-        self.call(*args)
-        configured = json.loads(self.call("inspect", "--format", "{{json .HostConfig}}", name))
-        expected = {"NanoCpus": round(limits["cpus"] * 1_000_000_000),
-                    "Memory": limits["memory_mb"] * 1048576,
-                    "MemorySwap": limits["memory_mb"] * 1048576,
-                    "PidsLimit": limits["pids"], "NetworkMode": "none", "ReadonlyRootfs": True}
-        if any(configured.get(key) != value for key, value in expected.items()):
-            raise DockerError("daemon did not accept container constraints", operation="inspect", kind="constraint_mismatch")
-
     def start(self, name):
         self.call("start", name)
 
@@ -172,7 +153,7 @@ class DockerAdapter:
                             continue
                         tail = tails[key.data]
                         tail.extend(chunk)
-                        del tail[:-1048576]
+                        del tail[:-LOG_BYTES]
             returncode = process.wait(timeout=max(0.01, deadline - time.monotonic()))
             if returncode:
                 result = subprocess.CompletedProcess([], returncode, stderr=bytes(tails["stderr"]))
@@ -224,11 +205,11 @@ class DockerAdapter:
                 f"--memory={limits.memory_mib}m", f"--memory-swap={limits.memory_mib}m", f"--pids-limit={limits.pids}",
                 "--ulimit", "core=0",
                 "--tmpfs", f"/tmp:rw,nosuid,nodev,size={limits.memory_mib}m", f"--shm-size={limits.memory_mib}m",
-                "--log-driver=json-file", "--log-opt=max-size=1m", "--log-opt=max-file=1",
+                "--log-driver=json-file", f"--log-opt=max-size={LOG_MIB}m", "--log-opt=max-file=1",
                 "--mount", f"type=bind,src={source},dst={mount_destination},readonly",
                 "--mount", f"type=bind,src={build},dst=/build",
                 "--workdir", "/build", "--env", "HOME=/tmp", "--env", "TERM=xterm",
-                "--env", "OMP_NUM_THREADS=1", "--env", "MAKEFLAGS=-j1",
+                "--env", f"OMP_NUM_THREADS={THREADS}", "--env", f"MAKEFLAGS=-j{THREADS}",
                 *debug_mount, *dependency_mounts, "--entrypoint", "/bin/sleep", image, "infinity"]
         self.call(*args)
         return self.find_environment(name, owner, image, dependencies=dependencies, limits=limits)

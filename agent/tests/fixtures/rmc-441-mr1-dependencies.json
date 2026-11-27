@@ -1,113 +1,11 @@
 {
   "baseline": "a71ff92d40c33b1b5d3669feb3752804d27aa35e",
   "submodules": {
-    "dependencies/Eigen3": {
-      "commit": "835e2d898d641e31ee377f4df9d51d4d9d20c52d",
-      "source": "https://gitlab.reallab.org.cn/thu-real/eigen.git",
-      "repository": "https://gitlab.reallab.org.cn/thu-real/eigen.git",
-      "key": "9e5c062ab659bd6c2f443b3fcf671e1763d4dd107f6281b78a7daec2ca29f718"
-    },
     "dependencies/HighFive": {
-      "commit": "6236501f2803bf00ba06012a432e1e3760cd2578",
-      "source": "https://gitlab.reallab.org.cn/thu-real/HighFive.git",
-      "repository": "https://gitlab.reallab.org.cn/thu-real/HighFive.git",
-      "key": "1515e83a39fb23542712234bfeea71b0c568a5361f0e33bb2db20f9e1d9ca9bf"
+      "commit": "6236501f2803bf00ba06012a432e1e3760cd2578"
     },
     "dependencies/HighFive/deps/git-cmake-format": {
-      "commit": "bb1ccdb422a94c9dd92a9a47b654ab43e82d0456",
-      "source": "https://github.com/tristan0x/git-cmake-format.git",
-      "repository": "https://gitlab.reallab.org.cn/thu-real/git-cmake-format.git",
-      "key": "c129362fedf534a3d575ebf8ce05f2834e98d828ba4ee4ec7166ffdfbc3e2846"
-    },
-    "dependencies/PNG": {
-      "commit": "e51f1cbaf05af22d830992ad460c4467b7118392",
-      "source": "https://gitlab.reallab.org.cn/thu-real/libpng.git",
-      "repository": "https://gitlab.reallab.org.cn/thu-real/libpng.git",
-      "key": "5b98a9682689bb8f9981222cbe98e8332080e36624c7f61b207a73351bc85514"
-    },
-    "dependencies/cgmf": {
-      "commit": "63cd9969b832e7b87c2a24b32ae216423b473968",
-      "source": "https://gitlab.reallab.org.cn/thu-real/cgmf.git",
-      "repository": "https://gitlab.reallab.org.cn/thu-real/cgmf.git",
-      "key": "6a65fba25ba5d3fd8f5ee83371d4efa3a068f9112f6aba5141b0dba5cad7f238"
-    },
-    "dependencies/coolprop": {
-      "commit": "bcd0d41457aa764bc485e2bfb245f7899fcde098",
-      "source": "https://gitlab.reallab.org.cn/thu-real/coolprop.git",
-      "repository": "https://gitlab.reallab.org.cn/thu-real/coolprop.git",
-      "key": "03726bd8f44a586c33eabfbe6f038332ec61143e8c91164e8464d9d9b3603bdf"
-    },
-    "dependencies/coolprop/externals/IF97": {
-      "commit": "7825468996539781816dc58aed994ee35b8e136a",
-      "source": "https://gitlab.reallab.org.cn/thu-real/IF97.git",
-      "repository": "https://gitlab.reallab.org.cn/thu-real/IF97.git",
-      "key": "0b9dc8a5b1f54de295a52e43253943e079b130db56f1e22e0d418603557ada99"
-    },
-    "dependencies/coolprop/externals/REFPROP-headers": {
-      "commit": "8df35c7cb557d385bb66431e92e836104a63a33c",
-      "source": "https://gitlab.reallab.org.cn/thu-real/REFPROP-headers.git",
-      "repository": "https://gitlab.reallab.org.cn/thu-real/REFPROP-headers.git",
-      "key": "5ce84bfdbd1253db40ce9affa3e6caf8a2e04d55c9bd4ee661a15e752e0dccbd"
-    },
-    "dependencies/coolprop/externals/msgpack-c": {
-      "commit": "99e1a203a2e44db2f37e18e465efabe1f4c2508a",
-      "source": "https://gitlab.reallab.org.cn/thu-real/msgpack-c.git",
-      "repository": "https://gitlab.reallab.org.cn/thu-real/msgpack-c.git",
-      "key": "5774e7ee8955fc735aa3bfc5a7f25335e92bc5d271700f5576e2428bc48e4504"
-    },
-    "dependencies/coolprop/externals/msgpack-c/external/boost/predef": {
-      "commit": "499d28e34f78950ede62fdb9b74cbe06eb5fdf96",
-      "source": "https://gitlab.reallab.org.cn/boost/predef.git",
-      "repository": "https://gitlab.reallab.org.cn/boost/predef.git",
-      "key": "7b99fd05d0fd5a1ce89a20b55fe104ed6364aa5eafa36e0baff7aa1c13a4c9d8"
-    },
-    "dependencies/coolprop/externals/msgpack-c/external/boost/preprocessor": {
-      "commit": "667e87b3392db338a919cbe0213979713aca52e3",
-      "source": "https://gitlab.reallab.org.cn/boost/preprocessor.git",
-      "repository": "https://gitlab.reallab.org.cn/boost/preprocessor.git",
-      "key": "adf201c7bb6562eb4fec64c1fe353bcc9789a4a5ce4bdbf742adbd8f757fcc6b"
-    },
-    "dependencies/coolprop/externals/rapidjson": {
-      "commit": "8fcfeef05b43c4eb27775727ce402fc01703133d",
-      "source": "https://gitlab.reallab.org.cn/thu-real/rapidjson.git",
-      "repository": "https://gitlab.reallab.org.cn/thu-real/rapidjson.git",
-      "key": "294956dc0daea6fd6dfaf534e95e0f0393b32c7145efd0b15fa6c20b11c122b8"
-    },
-    "dependencies/fission": {
-      "commit": "1d9d8b5ea64af77f78e93e70feebce241133d968",
-      "source": "https://gitlab.reallab.org.cn/thu-real/freya.git",
-      "repository": "https://gitlab.reallab.org.cn/thu-real/freya.git",
-      "key": "afe5a26d59b6b7ec828f3fe8493845fc65a5a25269b171519a2d4e5b2af3c015"
-    },
-    "dependencies/fmt": {
-      "commit": "cb1c789df5df85d5c67f431f723b97fd19036857",
-      "source": "https://gitlab.reallab.org.cn/thu-real/fmt.git",
-      "repository": "https://gitlab.reallab.org.cn/thu-real/fmt.git",
-      "key": "8e733b3624f423d2d7437b2b50f511e0d536eeeb2e3b72c9f8b4546aee81ab48"
-    },
-    "dependencies/spdlog": {
-      "commit": "ad0e89cbfb4d0c1ce4d097e134eb7be67baebb36",
-      "source": "https://gitlab.reallab.org.cn/thu-real/spdlog.git",
-      "repository": "https://gitlab.reallab.org.cn/thu-real/spdlog.git",
-      "key": "ab5f6fe041c0c4e376b864696fafba708321f7db3ebd2b9be6cfcfdc4cd5b340"
-    },
-    "dependencies/xtensor": {
-      "commit": "58c4b50ded737c9a8b9464f275764e1cffd89507",
-      "source": "https://gitlab.reallab.org.cn/thu-real/xtensor.git",
-      "repository": "https://gitlab.reallab.org.cn/thu-real/xtensor.git",
-      "key": "5e2db71078c73c03d21b4ec0caaa95f0e0ffb7e752ac9bd2e5f1c7e5592af4fa"
-    },
-    "dependencies/xtl": {
-      "commit": "9b9f46b070a17b213b84e8236f07fa220eedc9c1",
-      "source": "https://gitlab.reallab.org.cn/thu-real/xtl.git",
-      "repository": "https://gitlab.reallab.org.cn/thu-real/xtl.git",
-      "key": "b3c5c21951136377d946196f59253903cd50a76826f9c61f770987914cd3ba62"
-    },
-    "dependencies/zlib": {
-      "commit": "ac068a0854e244d10ee13a14da4c2c6187e04eb2",
-      "source": "https://gitlab.reallab.org.cn/thu-real/zlib.git",
-      "repository": "https://gitlab.reallab.org.cn/thu-real/zlib.git",
-      "key": "2a7848daf38e4fcca1564b643cb7aac08632c076a999a68246305c709a74061a"
+      "commit": "bb1ccdb422a94c9dd92a9a47b654ab43e82d0456"
     }
   }
 }

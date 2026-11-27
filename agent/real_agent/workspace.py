@@ -45,9 +45,11 @@ from pathlib import Path
 from typing import Callable, Sequence
 import re
 
+from .deployment import SITE
 from .store import Store, WorkspaceRecord
 
 LOGGER = logging.getLogger(__name__)
+GIT_TIMEOUTS = SITE["resources"]["git"]
 
 NOTEABLE_TYPES = ("MergeRequest", "Issue")
 
@@ -62,11 +64,6 @@ MAX_PATCH_BYTES = 1_048_576
 #: incomplete; an incomplete hash is never presented as a full code identity.
 MAX_UNTRACKED_FILES = 2000
 MAX_UNTRACKED_BYTES = 16 * 1024 * 1024
-
-#: The control service's private state root. Workspaces must never live inside
-#: it: doing so would force the execution identity to be granted read/write on
-#: the service's own state just to compile code.
-CONTROL_STATE_ROOT = "/srv/real-agent"
 
 _BRANCH_RE = re.compile(r"^(?!-)(?!.*\.\.)(?!.*@\{)[A-Za-z0-9._/-]+$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
@@ -388,8 +385,8 @@ class Workspace:
 class GitRepositoryCache:
     """Control-owned Git object cache without an expanded workspace."""
 
-    def __init__(self, repo_cache_root, *, git="git", git_timeout=60,
-                 user_name="real-agent", user_email="real-agent@localhost"):
+    def __init__(self, repo_cache_root, *, git="git", git_timeout=GIT_TIMEOUTS["cache_command_seconds"],
+                 user_name=SITE["gitlab"]["git_author_name"], user_email=SITE["gitlab"]["git_author_email"]):
         self.repo_cache_root = _checked_root(repo_cache_root, "repo_cache_root")
         _reject_control_state_root(self.repo_cache_root, "repo_cache_root")
         self.git, self.git_timeout = git, git_timeout
@@ -479,10 +476,10 @@ class WorkspaceManager(GitRepositoryCache):
         workspace_root: str | Path,
         repo_cache_root: str | Path,
         git: str = "git",
-        user_name: str = "real-agent",
-        user_email: str = "real-agent@localhost",
+        user_name: str = SITE["gitlab"]["git_author_name"],
+        user_email: str = SITE["gitlab"]["git_author_email"],
         archive_root: str | Path | None = None,
-        git_timeout: float = 300.0,
+        git_timeout: float = GIT_TIMEOUTS["workspace_command_seconds"],
         max_workspaces: int | None = None,
         remote_url_for: Callable[[str, int], str] | None = None,
     ):
@@ -504,10 +501,7 @@ class WorkspaceManager(GitRepositoryCache):
             "archive_root",
         )
 
-        # The execution identity must not need access to the control service's
-        # private state, and the control service must not write user code into
-        # it. Keeping the roots separate is what makes that possible without
-        # widening /srv/real-agent.
+        # Expanded source and archives are accessed by the execution identity.
         for name, root in (("workspace_root", self.workspace_root),
                            ("archive_root", self.archive_root)):
             _reject_control_state_root(root, name)
@@ -1323,24 +1317,15 @@ def _checked_root(root: str | Path, name: str) -> Path:
 
 
 def _reject_control_state_root(root: Path, name: str) -> None:
-    """Workspaces must not live inside the control service's state root.
+    """Protect both generations of Control state; allow its private bare Git cache."""
+    from .deployment import SETTINGS
 
-    The tempting shortcut when the execution identity cannot read
-    ``/srv/real-agent`` is to widen its permissions. That collapses the
-    separation between "service state" (SQLite, sessions, logs) and "user code",
-    so the code that runs the model would sit next to the database it feeds.
-    Root the workspaces somewhere else instead — S4.3 owns any cross-account
-    hand-off.
-    """
-    control = Path(CONTROL_STATE_ROOT)
-    try:
-        resolved_control = control.resolve()
-    except OSError:  # pragma: no cover - the path does not exist on dev machines
-        resolved_control = control
-    if root == resolved_control or resolved_control in root.parents:
-        raise WorkspaceUnsafeError(
-            f"{name} may not live inside {CONTROL_STATE_ROOT}; workspaces belong to the "
-            "execution identity, not to the control service's private state")
+    private_state = Path(SETTINGS["CONTROL_STATE"]).resolve()
+    if name == "repo_cache_root" and root == private_state / "tasks/repos":
+        return
+    for state in (private_state, Path(SETTINGS["LEGACY_CONTROL_HOME"]).resolve()):
+        if root.is_relative_to(state):
+            raise WorkspaceUnsafeError(f"{name} may not live inside {state}")
 
 
 def _assert_within(path: Path, root: Path, what: str) -> None:

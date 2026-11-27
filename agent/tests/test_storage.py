@@ -1,13 +1,13 @@
 import fcntl
+import io
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from real_agent.deployment import SITE
 from real_agent.storage import StorageBudget, StorageExceeded, StoragePolicy, inventory, main
-from tests.test_local_runtime import ComputeTestCase
 
 
 class StorageTests(unittest.TestCase):
@@ -96,34 +96,14 @@ class StorageTests(unittest.TestCase):
                 with self.assertRaises(BlockingIOError):
                     main()
 
-
-class RuntimeStorageTests(ComputeTestCase):
-    def test_admission_refuses_without_deleting_existing_data(self):
-        self.runtime.storage.policy = StoragePolicy(total_bytes=1)
-        with self.assertRaises(StorageExceeded):
-            self.runtime.submit(self.request())
-        self.assertEqual(self.docker.creates, 0)
-        self.assertTrue(self.runtime.root.exists())
-
-    def test_cache_budget_after_run_fails_and_blocks_new_admission(self):
-        original = self.docker.create
-        def create(name, request, source, build):
-            original(name, request, source, build)
-            (build / "too-large").write_bytes(b"x" * 1024)
-        self.docker.create = create
-        self.runtime.storage.policy = StoragePolicy(cache_bytes=512)
-        result = self.runtime.submit(self.request())
-        self.assertEqual(result["status"], "failed")
-        self.assertFalse(self.docker.jobs)
-        with self.assertRaises(StorageExceeded):
-            self.runtime.submit(self.request("next"))
-        self.assertTrue((self.runtime.root / "tasks/run-1/state.json").exists())
-
-    def test_service_uses_private_home_with_only_rootless_socket_exposed(self):
-        template = Path(__file__).parents[1] / "tests/fixtures/legacy-deploy/real-agent-compute.service.example"
-        text = template.read_text()
-        self.assertIn("ProtectHome=tmpfs", text)
-        self.assertIn("BindReadOnlyPaths=/run/user/994/docker.sock", text)
-        self.assertIn("RuntimeDirectory=real-agent-compute", text)
-        self.assertIn("Group=real-agent-compute", text)
-        self.assertNotIn("ProtectHome=yes", text)
+    def test_offline_shared_report_shows_the_runtime_policy(self):
+        shared = self.root / "shared"
+        shared.mkdir()
+        with (mock.patch.dict(SITE["resources"]["storage"], task_mib=17, max_entries=100),
+              mock.patch("real_agent.storage.RUNTIME_ENVIRONMENTS", shared),
+              mock.patch("sys.argv", ["storage", str(self.root), "report", "--shared-environments"]),
+              mock.patch("sys.stdout", new_callable=io.StringIO) as output):
+            main()
+        policy = json.loads(output.getvalue())["policy"]
+        self.assertEqual(policy["task_bytes"], 17 * 1024**2)
+        self.assertEqual(policy["max_entries"], 100)

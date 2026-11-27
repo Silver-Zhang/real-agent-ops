@@ -3,41 +3,45 @@
 # fixture location with the existing Worker account and confirmed Docker budget.
 set -euo pipefail
 umask 077
-base=${1:?usage: docker_acl_probe.sh /data/disposable-test-parent /path/to/worker-root}
+base=${1:?usage: docker_acl_probe.sh /path/to/disposable-test-parent /path/to/worker-root}
 worker_root=${2:?supply approved immutable Worker root}
 test "$(id -u)" = 0
 test "$(findmnt -nT "$base" -o FSTYPE)" = ext4
 test -d "$worker_root"
-worker=real-agent-worker
-runtime=real-agent-runtime
-worker_id=$(id -u "$worker")
-runtime_id=$(id -u "$runtime")
-runtime_gid=$(id -g "$runtime")
-test "$runtime_id" = 994
-test "$runtime_gid" = 981
-test "$worker_id" = 993
-test "$(id -g "$worker")" = 979
-image=registry.reallab.org.cn/thu-real/rmc/ci@sha256:8320e5859a150f13cb22d1495ccea02d9d1819aa95728c5042e52dec5e274544
+agent=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+layout=$(python3 "$agent/real_agent/site_settings.py" "${RA_SITE_PROFILE:-}" shell)
+eval "$layout"
+worker=$WORKER_USER
+runtime=$RUNTIME_USER
+worker_id=$WORKER_UID
+runtime_id=$RUNTIME_UID
+runtime_gid=$RUNTIME_GID
+test "$(id -u "$runtime"):$(id -g "$runtime")" = "$runtime_id:$runtime_gid"
+test "$(id -u "$worker"):$(id -g "$worker")" = "$worker_id:$WORKER_GID"
+image=$IMAGE
 name=ra-worker-acl-probe-$$
 root=$(mktemp -d "$base/worker-acl-XXXXXX")
-docker=(runuser -u "$runtime" -- env -i PATH=/usr/bin:/bin /usr/bin/docker --host unix:///run/user/994/docker.sock --config "$root/empty-docker")
+docker=(runuser -u "$runtime" -- env -i PATH=/usr/bin:/bin /usr/bin/docker --host "unix://$DOCKER_SOCKET" --config "$root/empty-docker")
 cleanup() {
     "${docker[@]}" rm -f "$name" >/dev/null 2>&1 || true
     printf 'Retained synthetic evidence in %s\n' "$root"
 }
 trap cleanup EXIT
 chmod 0755 "$root"
-worker_home=$root/real-agent-worker
+worker_home=$root/worker
 workspaces=$worker_home/workspaces
-repo=$workspaces/496/mr-1/repo
-other=$workspaces/496/mr-2/repo
-build=$root/real-agent-runtime/environments/496/mr-1/build
-install -d -o "$worker" -g 979 -m 0700 "$worker_home"
+project=$workspaces/1
+repo=$project/mr-1/repo
+other=$project/mr-2/repo
+runtime_home=$root/runtime
+runtime_project=$runtime_home/environments/1
+build=$runtime_project/mr-1/build
+install -d -o "$worker" -g "$WORKER_GID" -m 0700 "$worker_home"
 runuser -u "$worker" -- /bin/mkdir -p -m 0700 "$repo" "$other"
 install -d -o "$runtime" -g "$runtime_gid" -m 0700 \
-    "$root/real-agent-runtime" "$root/real-agent-runtime/environments" \
-    "$root/real-agent-runtime/environments/496" "${build%/build}" "$build" "$root/empty-docker"
-setfacl -m "u:$runtime_id:--x" "$worker_home" "$workspaces" "$workspaces/496" "$workspaces/496/mr-1"
+    "$runtime_home" "$runtime_home/environments" \
+    "$runtime_project" "${build%/build}" "$build" "$root/empty-docker"
+setfacl -m "u:$runtime_id:--x" "$worker_home" "$workspaces" "$project" "${repo%/repo}"
 setfacl -m "u:$runtime_id:rx,d:u:$runtime_id:rx,g::---,o::---,d:g::---,d:o::---" "$repo"
 setfacl -m "u:$worker_id:rx,d:u:$worker_id:rx,g::---,o::---,d:g::---,d:o::---" "$build"
 runuser -u "$worker" -- /bin/bash -euc '
@@ -52,6 +56,7 @@ runuser -u "$runtime" -- /bin/sh -euc '
     test ! -r "$2/source"
 ' probe "$repo" "$other"
 "${docker[@]}" image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" | grep -Fx "$image"
+# Tiny fixture budget for the two GCC invocations. Run twice to verify build reuse.
 for round in 1 2; do
     "${docker[@]}" create --name "$name" --pull=never --network=none --read-only --cap-drop=ALL \
         --security-opt=no-new-privileges --cpus=1 --memory=256m --memory-swap=256m --pids-limit=32 \
@@ -67,7 +72,7 @@ for round in 1 2; do
         test -r /workspace/new/source.c
         test ! -w /workspace/new/source.c
         test ! -e "$4"
-        test ! -e /run/user/994/docker.sock
+        test ! -e "$5"
         export TMPDIR=/build
         if test "$1" = 1; then
             gcc -c /workspace/new/source.c -o /build/source.o
@@ -77,7 +82,7 @@ for round in 1 2; do
         gcc /build/source.o -o /build/probe
         /build/probe > /build/result
         test "$(cat /build/result)" = worker-created
-    ' probe "$round" "$runtime_id" "$runtime_gid" "$other/source"
+    ' probe "$round" "$runtime_id" "$runtime_gid" "$other/source" "$DOCKER_SOCKET"
     "${docker[@]}" exec --user=1000:1000 "$name" /bin/sh -euc '
         id
         cat /proc/self/uid_map /proc/self/gid_map
@@ -95,10 +100,10 @@ systemd-run --system --quiet --wait --collect --pipe --unit="real-agent-acl-prob
         test -r /workspace/new/source.c
         test "$(cat /build/result)" = worker-created
         test ! -e "$1"
-        test ! -e /run/user/994/docker.sock
-        test ! -e /run/real-agent-worker-launch.sock
-        test ! -e /data/real-agent-control
-    ' probe "$other/source"
+        test ! -e "$2"
+        test ! -e "$3"
+        test ! -e "$4"
+    ' probe "$other/source" "$DOCKER_SOCKET" "$LAUNCHER_SOCKET" "$CONTROL_HOME"
 stat -c '%u:%g %a %n' "$repo/new/source.c" "$build/result"
 getfacl -nc "$repo/new" "$build/result"
 printf '%s\n' 'PASS: Rootless Docker mapping, per-MR ACL, GCC, Worker readback and cache reuse'

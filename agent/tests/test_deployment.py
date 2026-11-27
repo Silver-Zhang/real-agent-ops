@@ -1,4 +1,5 @@
 """Isolated filesystem and SQLite tests for release transactions."""
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -8,16 +9,20 @@ import tempfile
 import unittest
 from unittest import mock
 
+from real_agent.site_settings import render, values
+from tests.site_fixture import fixture_site, write_profile
+
 AGENT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("deploy_agent", AGENT / "tools/deploy_agent.py")
 deploy = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(deploy)
-SITE_EXAMPLE = json.loads((AGENT / "deploy/control/sites/server29/deployment.json").read_text())
 
 
 class FakeDeployment(deploy.Deployment):
     def __init__(self, location):
-        super().__init__({**SITE_EXAMPLE, "site": "test-lab", "health_url": "http://localhost:18080/healthz"})
+        site = fixture_site()
+        super().__init__({**site, "health_url": site["control_url"] + "/healthz",
+                          "webhook_url": site["control_url"] + "/webhook/gitlab"})
         self.releases = location / "releases"
         self.systemd = location / "systemd"
         self.config = location / "config"
@@ -61,6 +66,9 @@ class DeploymentTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.host = FakeDeployment(self.root)
+        hostname = mock.patch.object(deploy.socket, "gethostname", return_value=self.host.site["hostname"])
+        hostname.start()
+        self.addCleanup(hostname.stop)
         self.old = self.host.releases / ("1" * 40)
         self.new = self.host.releases / ("2" * 40)
         self.host.config.mkdir()
@@ -82,10 +90,12 @@ class DeploymentTests(unittest.TestCase):
             binary = release / "worker-root/opt/real-agent/opencode"
             binary.parent.mkdir(parents=True)
             binary.touch()
-            site = self.host.release_site(release)
-            for component in ("control", "worker", "runtime"):
-                shutil.copytree(AGENT / f"deploy/{component}/sites/server29", site, dirs_exist_ok=True)
-            shutil.copyfile(AGENT / "deploy/control/gitconfig", release / "deploy/gitconfig.example")
+            binary.chmod(0o555)
+            (release / "deploy").mkdir()
+            write_profile(release / "deployment.toml", fixture_site())
+            profile = {**fixture_site(), "paths": {**self.host.site["paths"], "release_home": str(self.root)}}
+            gitconfig = (AGENT / "deploy/control/gitconfig").read_text()
+            (release / "deploy/gitconfig.example").write_text(render(gitconfig, values(profile, commit=release.name)))
             for source in self.host.files(release).values():
                 if not source.exists():
                     source.parent.mkdir(parents=True, exist_ok=True)
@@ -104,29 +114,84 @@ class DeploymentTests(unittest.TestCase):
         ownership.start()
         self.addCleanup(ownership.stop)
         health = mock.patch.object(deploy.urllib.request, "urlopen")
-        response = health.start()
-        response.return_value.__enter__.return_value.status = 200
+        self.health = health.start()
+        self.health.return_value.__enter__.return_value.status = 200
         self.addCleanup(health.stop)
 
     def test_apply_and_rollback_restore_policy_preserving_new_projects(self):
+        new_site = {**fixture_site(), "control_url": "http://127.0.0.1:18222"}
+        write_profile(self.new / "deployment.toml", new_site)
         self.host.switch(self.new)
+        self.health.assert_called_with(new_site["control_url"] + "/healthz", timeout=2)
         self.assertEqual(self.host.current(), self.new)
         data = self.host.settings()
-        self.assertEqual(data["compute"]["cpus"], 32)
+        self.assertNotIn("cpus", data["compute"])
         self.assertEqual(data["compute"]["preserved"], 9)
-        self.assertEqual(data["backends"]["opencode"]["provider"]["timeout"], 0)
+        self.assertNotIn("timeout", data["backends"]["opencode"]["provider"])
         self.assertEqual(Path(data["backends"]["opencode"]["binary"]).parents[3], self.new)
         self.assertIn(self.new.name, (self.host.config / "gitconfig").read_text())
         self.assertFalse(self.host.active(deploy.TIMER))
         data["projects"]["441"] = {"path": "test/another-project"}
         self.host.worker_settings.write_text(json.dumps(data))
         self.host.switch()
+        self.health.assert_called_with(self.host.site["health_url"], timeout=2)
         self.assertEqual(self.host.current(), self.old)
         self.assertEqual(self.host.receipts(), {(4, 5)})
         self.assertEqual(self.host.settings()["compute"], self.previous_policy["compute"])
         self.assertEqual(set(self.host.settings()["projects"]), {"441", "496"})
         for path, content in self.original_files.items():
             self.assertEqual(path.read_bytes(), content)
+
+    def test_legacy_unit_is_removed_during_upgrade_and_restored_on_rollback(self):
+        (self.old / "deployment.toml").unlink()
+        installed = self.host.systemd / deploy.LEGACY_RUNTIME_DROPIN
+        historical = self.old / "deploy/sites/previous-site/systemd" / deploy.LEGACY_RUNTIME_DROPIN
+        for path in (installed, historical):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("[Service]\nEnvironment=FIXTURE=1\n")
+        installed.write_text("[Service]\nEnvironment=LOCAL_OVERRIDE=1\n")
+        with self.assertRaises(deploy.DeploymentError):
+            self.host.switch(self.new)
+        self.assertFalse(any(action[0] == "stop" for action in self.host.actions))
+        installed.write_bytes(historical.read_bytes())
+        self.host.switch(self.new)
+        self.assertFalse(installed.exists())
+        self.host.switch()
+        self.assertEqual(installed.read_bytes(), historical.read_bytes())
+
+    def test_external_runtime_overrides_require_the_source_release_and_exact_content(self):
+        # Both files reset ExecStart. Leaving the earlier one installed reactivates it.
+        overrides = {}
+        digests = {}
+        for name in (deploy.LEGACY_RUNTIME_TIME_DROPIN, deploy.LEGACY_RUNTIME_DROPIN):
+            path = self.host.systemd / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            content = f"[Service]\nExecStart=\nExecStart=/bin/echo {path.stem}\n".encode()
+            path.write_bytes(content)
+            path.chmod(0o640)
+            overrides[path] = content
+            digests["systemd/" + name] = hashlib.sha256(content).hexdigest()
+        directory = self.new / "deploy/migrations"
+        directory.mkdir()
+        manifest = directory / (self.new.name + ".json")
+        manifest.write_text(json.dumps(digests))
+        with self.assertRaisesRegex(deploy.DeploymentError, "unrecognized retired site file"):
+            self.host.switch(self.new)
+        manifest.rename(directory / (self.old.name + ".json"))
+        for path, content in overrides.items():
+            with self.subTest(override=path.name):
+                path.write_bytes(content + b"Environment=LOCAL_EDIT=1\n")
+                with self.assertRaisesRegex(deploy.DeploymentError, "unrecognized retired site file"):
+                    self.host.switch(self.new)
+                self.assertEqual(path.read_bytes(), content + b"Environment=LOCAL_EDIT=1\n")
+                self.assertFalse(any(action[0] == "stop" for action in self.host.actions))
+                path.write_bytes(content)
+        self.host.switch(self.new)
+        self.assertTrue(all(not path.exists() for path in overrides))
+        self.host.switch()
+        for path, content in overrides.items():
+            self.assertEqual(path.read_bytes(), content)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
 
     def test_failed_activation_automatically_restores_prior_files_and_receipts(self):
         self.host.unhealthy = self.new
@@ -155,12 +220,15 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(self.host.current(), self.old)
         self.assertFalse(any(action[0] == "stop" for action in self.host.actions))
 
-    def test_policy_manifest_is_valid(self):
-        policy = deploy.read_policy(AGENT / "deploy/worker/sites/server29/worker-policy.json")
-        runtime_site = AGENT / "deploy/runtime/sites/server29"
-        runtime = (runtime_site / f"systemd/{deploy.RUNTIME}.d/95-validation-compute.conf").read_text()
-        for flag, value in zip(("--compute-cpus", "--compute-memory-mib", "--compute-pids"), policy[1:4]):
-            self.assertIn(f"{flag}={value}", runtime)
+    def test_runtime_limits_follow_the_deployed_policy(self):
+        profile = fixture_site()
+        compute = profile["resources"]["compute"]
+        compute.update(cpus=3, memory_mib=3000, pids=88)
+        runtime = render((AGENT / "deploy/runtime" / deploy.RUNTIME).read_text(), values(profile, commit="a" * 40))
+        mapping = values(profile, commit="a" * 40)
+        self.assertIn(f"RA_SITE_PROFILE={mapping['ACTIVE_PROFILE']}", runtime)
+        for field, value in compute.items():
+            self.assertEqual(mapping["RESOURCE_COMPUTE_" + field.upper()], str(value))
 
     def test_unconfirmed_runtime_lease_refuses_to_switch(self):
         directory = self.host.runtime_environments / "496-mr-1"
@@ -171,22 +239,57 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(self.host.current(), self.old)
 
     def test_profile_validation_rejects_another_host_and_unsafe_paths(self):
-        profile = self.root / "deployment.json"
-        site = {**self.host.site, "hostname": "test-host"}
+        profile = self.root / "deployment.toml"
+        site = {**fixture_site(), "hostname": "test-host"}
         with mock.patch.object(deploy.socket, "gethostname", return_value="test-host.example.test"):
-            profile.write_text(json.dumps(site))
-            self.assertEqual(deploy.read_site(profile), site)
-            profile.write_text(json.dumps({**site, "hostname": "another-host"}))
+            write_profile(profile, site)
+            self.assertEqual(deploy.read_site(profile)["hostname"], "test-host")
+            write_profile(profile, {**site, "hostname": "another-host"})
             with self.assertRaisesRegex(deploy.DeploymentError, "does not match this host"):
                 deploy.read_site(profile)
-            profile.write_text(json.dumps({**site, "systemd": ["../other.service"]}))
-            with self.assertRaisesRegex(deploy.DeploymentError, "invalid deployment profile systemd"):
+            write_profile(profile, {**site, "paths": {**site["paths"], "control_home": "../unsafe"}})
+            with self.assertRaises((deploy.DeploymentError, ValueError)):
                 deploy.read_site(profile)
+
+    def test_incomplete_candidate_keeps_the_current_service_online(self):
+        settings = self.host.settings()
+        settings["backends"]["alternate"] = {"type": "text-command", "binary": "/previous/alternate",
+                                              "sha256": hashlib.sha256(b"registered executable").hexdigest()}
+        self.host.worker_settings.write_text(json.dumps(settings))
+        registered = self.host.worker_settings.read_bytes()
+        binary = self.new / "worker-root/opt/real-agent/adapters/alternate"
+        binary.parent.mkdir()
+        unit = self.new / "units" / deploy.RUNTIME
+        for defect, expected in (("missing backend", "release lacks"), ("mode", "readable and executable"),
+                                 ("digest", "digest mismatch"), ("missing unit", "release lacks")):
+            with self.subTest(defect=defect):
+                if defect == "mode":
+                    binary.touch(mode=0o644)
+                elif defect == "digest":
+                    binary.chmod(0o555)
+                elif defect == "missing unit":
+                    unit.unlink()
+                with self.assertRaisesRegex(deploy.DeploymentError, expected):
+                    self.host.switch(self.new)
+                self.assertFalse(any(action[0] == "stop" for action in self.host.actions))
+                self.assertTrue(self.host.active(deploy.CONTROL))
+                self.assertEqual(self.host.current(), self.old)
+                self.assertEqual(self.host.worker_settings.read_bytes(), registered)
+                self.assertFalse((self.host.state / "pending").exists())
+        unit.write_text(f"WorkingDirectory={self.new}\n")
+        binary.unlink()
+        binary.write_bytes(b"registered executable")
+        binary.chmod(0o555)
+        self.host.switch(self.new)
+        self.assertEqual(self.host.settings()["backends"]["alternate"]["binary"], str(binary))
 
     def test_rollback_refuses_changed_site_paths_before_stopping_services(self):
         self.host.switch(self.new)
         self.host.actions.clear()
-        self.host.site["environment"] = ["another.env"]
+        snapshot = self.host.state / "previous/state.json"
+        saved = json.loads(snapshot.read_text())
+        saved["destinations"][0] = str(self.root / "unexpected-destination")
+        snapshot.write_text(json.dumps(saved))
         with self.assertRaisesRegex(deploy.DeploymentError, "destinations differ"):
             self.host.switch()
         self.assertFalse(any(action[0] == "stop" for action in self.host.actions))

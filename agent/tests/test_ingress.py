@@ -10,7 +10,7 @@ from real_agent.gitlab import GitLabPreflightTransient
 from real_agent.ingress import Ingress
 from tests.support import DISCUSSION_B, encoded, headers, make_config, make_store, note_payload
 
-SOURCE = "192.168.9.74"
+SOURCE = "192.0.2.42"
 OTHER_SOURCE = "10.0.0.9"
 
 
@@ -176,7 +176,7 @@ class IngressTests(unittest.TestCase):
         self.assertIsNone(self.store.get_task(131))
 
     def test_developer_projects_use_membership_instead_of_explicit_author_ids(self):
-        projects = {"98": {"path": "thu-real/RMC", "allow_developer_members": True}}
+        projects = {"98": {"path": "lab/sample", "allow_developer_members": True}}
         self.ingress.config = make_config(worker_settings={"projects": projects}, allowed_projects=("98",))
         membership = Mock(side_effect=[False, True, GitLabPreflightTransient("unavailable")])
         self.ingress.gitlab = Mock(project_member_has_role=membership)

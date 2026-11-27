@@ -15,6 +15,7 @@ import threading
 import time
 from typing import Callable
 
+from .config import Config
 from .executor import (
     ExecutionContext,
     ExecutionResult,
@@ -43,10 +44,10 @@ class Worker(threading.Thread):
         store: Store,
         executor: Executor,
         gitlab: GitLabClient | None,
-        poll_interval: float = 1.0,
-        max_attempts: int = 3,
+        poll_interval: float = Config.poll_interval,
+        max_attempts: int = Config.max_attempts,
         dry_run: bool = False,
-        timeout_seconds: float = 900.0,
+        timeout_seconds: float = Config.executor_timeout_seconds,
         workspace_manager: WorkspaceManager | None = None,
         baseline_resolver=None,
         stop_event: threading.Event | None = None,

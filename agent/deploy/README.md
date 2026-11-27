@@ -1,11 +1,12 @@
-# 部署配置
+# 部署模板
 
-各组件目录保存通用的服务模板。组件下的 `sites/<站点>/` 保存仅用于该站点的配置和 systemd 覆盖。目前的站点是 Server 29。
+服务的站点参数与资源预算见仓库根目录的 [deployment.toml](../../deployment.toml)。发布时根据选定的配置生成 systemd 单元，生效版本在发布目录内保存同名快照。
 
-| 组件 | 通用配置 | Server 29 覆盖 |
-| --- | --- | --- |
-| [Control](control/) | 服务和清理定时器、环境示例、Git 配置 | [Control 站点配置](control/sites/README.md) |
-| [Worker](worker/) | 服务、启动器、[Agent.md](worker/Agent.md)、[公共 Skills](worker/skills/) 和配置示例 | [Worker 站点配置](worker/sites/README.md) |
-| [Runtime](runtime/) | Runtime 服务模板 | [Runtime 站点配置](runtime/sites/README.md) |
+| 目录 | 用途 |
+| --- | --- |
+| [control](control/) | 接收 Webhook、任务调度、日志保留、Git 凭据配置 |
+| [worker](worker/) | Worker 启动器、隔离单元、GitLab TLS 代理、公共指令和 Skills |
+| [runtime](runtime/) | Rootless Docker 计算服务单元 |
+| [migrations](migrations/) | 以旧发布提交号命名的文件校验清单，供首次迁移现场配置时核对 |
 
-首次安装时参考 `control.env.example` 和 `worker.example.json` 准备现场配置。发布脚本生成 systemd 单元，并将站点文件汇总到制品的 `deploy/sites/server29/`。管理员在发布前核对拟生效的覆盖和现场值。 [部署与回退](../../docs/deployment.md)
+[部署与回退](../../docs/deployment.md)

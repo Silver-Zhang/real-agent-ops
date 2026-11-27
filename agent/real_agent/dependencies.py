@@ -21,7 +21,9 @@ from .evidence import durable_bytes, sync_directory
 from .storage import available_storage
 
 
-CACHE_ROOT = Path("/data/real-agent-compute/dependencies")
+from .deployment import SETTINGS
+
+CACHE_ROOT = Path(SETTINGS["DEPENDENCIES"])
 OID = re.compile(r"[0-9a-f]{40}")
 KEY = re.compile(r"[0-9a-f]{64}")
 # Docker --mount uses CSV. Keep destinations unambiguous across Git, Docker and OCI.

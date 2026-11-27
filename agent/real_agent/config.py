@@ -1,18 +1,17 @@
-"""Runtime configuration, read from the environment.
-
-Nothing here may be secret-bearing by default: the only secret is the webhook
-token, and it is read from the environment rather than from a config file so
-that it never enters the repository.
-"""
+"""Control configuration from the site profile and private environment."""
 
 from __future__ import annotations
 
 import ipaddress
 import os
+from pathlib import Path
 from dataclasses import dataclass, field, replace
 from typing import Iterable, Mapping
 
-DEFAULT_ALLOWED_SOURCES = ("127.0.0.1/32", "192.168.9.74/32")
+from .deployment import SITE, SETTINGS
+from .site_settings import PROFILE, read_profile, values
+
+DEFAULT_ALLOWED_SOURCES = tuple(SETTINGS["ALLOWED_SOURCES"].split(","))
 
 
 class ConfigError(RuntimeError):
@@ -75,29 +74,29 @@ class Config:
     """Immutable service configuration."""
 
     webhook_secret: str
-    gitlab_base_url: str = "https://gitlab.reallab.org.cn"
+    gitlab_base_url: str = SETTINGS["GITLAB_URL"]
     gitlab_token: str = ""
-    bot_username: str = "real-agent"
+    bot_username: str = SETTINGS["GITLAB_BOT_USERNAME"]
     bot_user_id: int | None = None
     allowed_projects: tuple[str, ...] = ()
+    enrollment_projects: tuple[str, ...] = ()
     # Who may open an assignment. Empty by default: nobody. GitLab user ids are
     # the only stable identifier here; usernames can be renamed.
     allowed_author_ids: frozenset[int] = field(default_factory=frozenset)
-    db_path: str = "/srv/real-agent/db/agent.sqlite3"
-    listen_host: str = "127.0.0.1"
-    listen_port: int = 18080
+    task_root: str = SETTINGS["CONTROL_TASK_ROOT"]
+    db_path: str = SETTINGS["LEGACY_MOCK_DB"]
+    listen_host: str = SITE["mock"]["listen_host"]
+    listen_port: int = SITE["mock"]["listen_port"]
     allowed_sources: tuple[str, ...] = DEFAULT_ALLOWED_SOURCES
     allow_any_source: bool = False
-    max_attempts: int = 3
-    poll_interval: float = 1.0
-    http_timeout: float = 30.0
-    max_body_bytes: int = 1_000_000
+    max_attempts: int = SITE["mock"]["max_attempts"]
+    poll_interval: float = SITE["control"]["poll_seconds"]
+    http_timeout: float = SITE["control"]["http_timeout_seconds"]
+    max_body_bytes: int = SITE["control"]["max_body_bytes"]
     dry_run: bool = False
     executor_name: str = "mock"
     worker_config: str = ""
     worker_settings: dict | None = field(default=None, repr=False, compare=False)
-    broker_socket: str = "/run/real-agent-broker/broker.sock"
-    broker_uid: int = 995
     # Workspaces are opt-in: an empty root means "no checkout management",
     # which is exactly the Stage 3 behaviour.
     workspace_root: str = ""
@@ -106,8 +105,8 @@ class Config:
     # Wall-clock budget handed to the executor for one task. The executor must
     # stop itself; the worker treats an overrun as a warning, not a failure,
     # because by then work has already been done.
-    executor_timeout_seconds: float = 900.0
-    log_level: str = "INFO"
+    executor_timeout_seconds: float = SITE["mock"]["executor_timeout_seconds"]
+    log_level: str = SITE["control"]["log_level"]
     _networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = field(
         default=(), repr=False, compare=False
     )
@@ -122,61 +121,104 @@ class Config:
         if not secret:
             raise ConfigError("RA_WEBHOOK_SECRET is required")
 
-        base_url = _get(env, "RA_GITLAB_BASE_URL", "https://gitlab.reallab.org.cn")
+        executor_name = _get(env, "RA_EXECUTOR", "mock")
+        if executor_name == "worker":
+            return cls.from_site(env, secret)
+
+        if executor_name != "mock":
+            raise ConfigError(f"unsupported executor {executor_name!r}; expected worker or mock")
+
+        # The standalone mock uses its own local listener and database.
+        base_url = _get(env, "RA_GITLAB_BASE_URL", SETTINGS["GITLAB_URL"])
         if not base_url.startswith(("http://", "https://")):
             raise ConfigError("RA_GITLAB_BASE_URL must start with http:// or https://")
-
-        bot_user_id_raw = _get(env, "RA_BOT_USER_ID")
-        bot_user_id = int(bot_user_id_raw) if bot_user_id_raw else None
-
-        sources_raw = _get(env, "RA_ALLOWED_SOURCES")
-        allow_any = sources_raw == "*"
-        if allow_any:
-            sources: tuple[str, ...] = ()
-        elif sources_raw:
-            sources = _get_tuple(env, "RA_ALLOWED_SOURCES")
-        else:
-            sources = DEFAULT_ALLOWED_SOURCES
-
-        executor_name = _get(env, "RA_EXECUTOR", "mock")
-        cfg = cls(
+        sources = _get_tuple(env, "RA_ALLOWED_SOURCES")
+        allow_any = sources == ("*",)
+        return cls(
             webhook_secret=secret,
             gitlab_base_url=base_url.rstrip("/"),
             gitlab_token=_get(env, "RA_GITLAB_TOKEN"),
-            bot_username=_get(env, "RA_BOT_USERNAME", "real-agent"),
-            bot_user_id=bot_user_id,
+            bot_username=_get(env, "RA_BOT_USERNAME", SETTINGS["GITLAB_BOT_USERNAME"]),
+            bot_user_id=_get_int(env, "RA_BOT_USER_ID", 0) or None,
             allowed_projects=_get_tuple(env, "RA_ALLOWED_PROJECTS"),
             allowed_author_ids=_get_int_set(env, "RA_ALLOWED_AUTHOR_IDS"),
-            db_path=_get(env, "RA_DB_PATH", "/srv/real-agent/db/agent.sqlite3"),
-            listen_host=_get(env, "RA_LISTEN_HOST", "127.0.0.1"),
-            listen_port=_get_int(env, "RA_LISTEN_PORT", 18080),
-            allowed_sources=sources,
+            db_path=_get(env, "RA_DB_PATH", cls.db_path),
+            listen_host=_get(env, "RA_LISTEN_HOST", cls.listen_host),
+            listen_port=_get_int(env, "RA_LISTEN_PORT", cls.listen_port),
+            allowed_sources=() if allow_any else sources or DEFAULT_ALLOWED_SOURCES,
             allow_any_source=allow_any,
-            max_attempts=_get_int(env, "RA_MAX_ATTEMPTS", 3),
-            poll_interval=float(_get(env, "RA_POLL_INTERVAL") or 1.0),
-            http_timeout=float(_get(env, "RA_HTTP_TIMEOUT") or 30.0),
-            max_body_bytes=_get_int(env, "RA_MAX_BODY_BYTES", 1_000_000),
+            max_attempts=_get_int(env, "RA_MAX_ATTEMPTS", cls.max_attempts),
+            poll_interval=float(_get(env, "RA_POLL_INTERVAL") or cls.poll_interval),
+            http_timeout=float(_get(env, "RA_HTTP_TIMEOUT") or cls.http_timeout),
+            max_body_bytes=_get_int(env, "RA_MAX_BODY_BYTES", cls.max_body_bytes),
             dry_run=_get_bool(env, "RA_DRY_RUN", False),
             executor_name=executor_name,
-            worker_config=_get(env, "RA_WORKER_CONFIG", ""),
-            broker_socket=_get(env, "RA_BROKER_SOCKET", "/run/real-agent-broker/broker.sock"),
-            broker_uid=_get_int(env, "RA_BROKER_UID", 995),
+            worker_config=_get(env, "RA_WORKER_CONFIG"),
             workspace_root=_get(env, "RA_WORKSPACE_ROOT"),
             repo_cache_root=_get(env, "RA_REPO_CACHE_ROOT"),
             git_remote_template=_get(env, "RA_GIT_REMOTE_TEMPLATE"),
-            executor_timeout_seconds=float(_get(env, "RA_EXECUTOR_TIMEOUT") or (0 if executor_name == "worker" else 900)),
-            log_level=_get(env, "RA_LOG_LEVEL", "INFO").upper(),
-        )
-        if cfg.executor_name == "worker":
-            from .control_worker import read_settings
-            settings = read_settings(cfg.worker_config)
-            mapped = settings["projects"]
-            # A previously configured ingress allow-list can only narrow access.
-            allowed = tuple(pid for pid, item in mapped.items()
-                            if not cfg.allowed_projects or pid in cfg.allowed_projects
-                            or item["path"] in cfg.allowed_projects)
-            cfg = replace(cfg, worker_settings=settings, allowed_projects=allowed)
-        return cfg.compile_networks()
+            executor_timeout_seconds=float(_get(env, "RA_EXECUTOR_TIMEOUT") or cls.executor_timeout_seconds),
+            log_level=_get(env, "RA_LOG_LEVEL", cls.log_level).upper(),
+        ).compile_networks()
+
+    @classmethod
+    def from_site(cls, env, secret):
+        from .control_worker import read_settings
+
+        profile = Path(env.get("RA_SITE_PROFILE", PROFILE))
+        site = read_profile(profile) if profile != PROFILE else SITE
+        layout = values(site, profile)
+        control = site["control"]
+        projects = tuple(control["allowed_projects"])
+        authors = frozenset(control["allowed_author_ids"])
+        old_projects = _get_tuple(env, "RA_ALLOWED_PROJECTS")
+        old_authors = _get_int_set(env, "RA_ALLOWED_AUTHOR_IDS")
+        if projects and old_projects and set(projects) != set(old_projects):
+            raise ConfigError("migrate RA_ALLOWED_PROJECTS into control.allowed_projects")
+        if authors and old_authors and authors != old_authors:
+            raise ConfigError("migrate RA_ALLOWED_AUTHOR_IDS into control.allowed_author_ids")
+        projects = projects or old_projects
+        bot_id = site["gitlab"].get("bot_user_id")
+        old_bot_id = _get_int(env, "RA_BOT_USER_ID", 0)
+        if bot_id and old_bot_id and bot_id != old_bot_id:
+            raise ConfigError("migrate RA_BOT_USER_ID into gitlab.bot_user_id")
+        if _get_bool(env, "RA_DRY_RUN", False) and not control["dry_run"]:
+            raise ConfigError("confirm control.dry_run before removing the legacy simulation setting")
+
+        worker_path = str(Path(layout["CONFIG_DIR"]) / "worker.json")
+        settings = read_settings(worker_path, site)
+        mapped = settings["projects"]
+        allowed = tuple(pid for pid, item in mapped.items()
+                        if not projects or pid in projects or item["path"] in projects)
+        policy = site["resources"]["worker_policy"]
+        settings = {**settings, "backend": site["agent"]["backend"]}
+        backends = settings.get("backends", {})
+        if "opencode" in backends:
+            backend = backends["opencode"]
+            old = backend.get("provider", {})
+            model = site["agent"]["opencode"]
+            key = _get(env, "RA_MODEL_API_KEY")
+            if not key and old.get("api_key") and old.get("endpoint") != model["endpoint"]:
+                raise ConfigError("configure RA_MODEL_API_KEY for the selected model endpoint")
+            provider = {"endpoint": model["endpoint"], "model": model["model"], "api_key": key or old.get("api_key", ""),
+                        "limits": {"context": model["context_tokens"], "output": model["output_tokens"]},
+                        "max_calls": policy["provider_max_calls"], "timeout": policy["provider_timeout_seconds"]}
+            settings["backends"] = {**backends, "opencode": {**backend, "provider": provider}}
+
+        return cls(
+            webhook_secret=secret, gitlab_token=_get(env, "RA_GITLAB_TOKEN"),
+            gitlab_base_url=layout["GITLAB_URL"], bot_username=layout["GITLAB_BOT_USERNAME"],
+            bot_user_id=bot_id or old_bot_id or None, allowed_projects=allowed,
+            enrollment_projects=projects, allowed_author_ids=authors or old_authors,
+            allowed_sources=tuple(layout["ALLOWED_SOURCES"].split(",")),
+            db_path=str(Path(layout["CONTROL_STATE"]) / "database/agent.sqlite3"),
+            task_root=layout["CONTROL_TASK_ROOT"], listen_host=layout["LISTEN_HOST"],
+            listen_port=int(layout["LISTEN_PORT"]), max_attempts=control["max_attempts"],
+            poll_interval=control["poll_seconds"], http_timeout=control["http_timeout_seconds"],
+            max_body_bytes=control["max_body_bytes"], dry_run=control["dry_run"],
+            executor_name="worker", worker_config=worker_path, worker_settings=settings,
+            executor_timeout_seconds=policy["executor_timeout_seconds"], log_level=control["log_level"],
+        ).compile_networks()
 
     def compile_networks(self) -> "Config":
         networks = []

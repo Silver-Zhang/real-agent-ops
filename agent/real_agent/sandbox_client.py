@@ -9,9 +9,7 @@ import json
 import os
 import socket
 import struct
-import subprocess
 import sys
-import threading
 import time
 
 MAX_MESSAGE = 8 * 1024 * 1024
@@ -142,37 +140,7 @@ def main():
             parser.exit(1, result["error"] + "\n")
         print(json.dumps(result, ensure_ascii=False))
         return
-    if len(sys.argv) > 1 and sys.argv[1] == "mcp":
-        for line in sys.stdin:
-            try:
-                message = json.loads(line)
-                result = call({"kind": "mcp", "message": message})
-                if "id" in message:
-                    print(json.dumps(result), flush=True)
-            except Exception:
-                print(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": "job tool failed"}}), flush=True)
-        return
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 27080), Provider)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    config = {
-        "model": "broker/model", "small_model": "broker/model", "autoupdate": False,
-        "share": "disabled", "snapshot": False,
-        "permission": {"*": "allow", "bash": "deny", "edit": "deny", "task": "deny", "question": "deny"},
-        "provider": {"broker": {"npm": "@ai-sdk/openai-compatible", "name": "Scoped gateway",
-                                "options": {"baseURL": "http://127.0.0.1:27080/v1", "apiKey": "local-job",
-                                            "timeout": False, "headerTimeout": False, "chunkTimeout": False},
-                                "models": {"model": {"name": "model"}}}},
-        "mcp": {"agent": {"type": "local", "command": ["/usr/bin/python3", "-B", "/channel.py", "mcp"], "enabled": True}},
-    }
-    os.environ["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
-    # Prompt via stdin: never interpreted as CLI flags, never host argv.
-    prompt = sys.stdin.read()
-    child = subprocess.Popen(["/opencode", "run", "--pure", "--format", "json", "--model", "broker/model"], stdin=subprocess.PIPE)
-    try:
-        child.communicate(input=prompt.encode())
-        raise SystemExit(child.returncode)
-    finally:
-        server.shutdown()
+    raise SystemExit("expected publish or discussions")
 
 
 if __name__ == "__main__":

@@ -36,7 +36,7 @@ from real_agent.store import (
 from real_agent.worker import Worker
 from tests.support import DISCUSSION_A, encoded, headers, make_config, make_store, note_payload
 
-SOURCE = "192.168.9.74"
+SOURCE = "192.0.2.42"
 
 
 class ArtifactTests(unittest.TestCase):
@@ -45,7 +45,7 @@ class ArtifactTests(unittest.TestCase):
             files_changed=("src/a.py", "src/b.py"),
             branch="agent/task-7",
             commit_sha="0" * 40,
-            merge_request_url="https://gitlab.example.invalid/thu-real/RMC/-/merge_requests/12",
+            merge_request_url="https://gitlab.example.invalid/lab/sample/-/merge_requests/12",
             merge_request_iid=12,
         )
         restored = ExecutionArtifacts.from_dict(artifacts.as_dict())
@@ -154,7 +154,7 @@ class ProtocolTests(unittest.TestCase):
 
 class _StubTask:
     note_id = 1
-    project_path = "thu-real/RMC"
+    project_path = "lab/sample"
     noteable_type = "MergeRequest"
     noteable_iid = 893
     note_type = None

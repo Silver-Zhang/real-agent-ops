@@ -2,7 +2,7 @@
 Description=Daily REAL Agent merge request reconciliation
 
 [Timer]
-OnCalendar=daily
+OnCalendar=@RETENTION_CALENDAR@
 Persistent=true
 
 [Install]

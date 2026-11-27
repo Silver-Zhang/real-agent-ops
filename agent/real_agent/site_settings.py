@@ -1,0 +1,320 @@
+"""Read the site profile and expose the values used by release templates."""
+import ipaddress
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
+import sys
+import tomllib
+from urllib.parse import urlsplit
+
+DEFAULT_PROFILE = Path("/etc/real-agent-platform/deployment.toml")
+
+
+def default_profile():
+    package = Path(__file__).resolve().parent
+    release = package.parent
+    if (release / "RELEASE_COMMIT").is_file():
+        return release / "deployment.toml"
+    if package.name == "real_agent" and release.name == "agent" and (release / "deploy").is_dir():
+        return release.parent / "deployment.toml"
+    return DEFAULT_PROFILE
+
+
+PROFILE = Path(os.environ.get("RA_SITE_PROFILE") or default_profile())
+MARKER = re.compile(r"@([A-Z][A-Z0-9_]+)@")
+PATH_KEYS = (
+    "config_dir", "control_home", "worker_home", "runtime_home", "release_home",
+    "runtime_run", "launcher_socket", "gitlab_socket", "gitlab_ca",
+    "gitlab_header", "legacy_control_home",
+)
+
+
+def check_keys(section, data, required, optional=()):
+    if not isinstance(data, dict) or not set(required) <= data.keys() <= set(required) | set(optional):
+        raise ValueError(f"invalid fields in {section}")
+
+
+def read_profile(path=PROFILE, *, trusted=False):
+    path = Path(path)
+    if trusted:
+        if not path.is_absolute() or path.resolve(strict=True) != path:
+            raise ValueError("deployment profile path must be canonical")
+        for part in (path, *path.parents):
+            info = part.lstat()
+            if part.is_symlink() or info.st_uid or info.st_mode & 0o022:
+                raise ValueError("deployment profile must have root-controlled ancestry")
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError("expected a regular deployment profile")
+    with path.open("rb") as source:
+        site = tomllib.load(source)
+    origin = site["control_url"].rstrip("/")
+    parsed = urlsplit(origin)
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None
+            or parsed.path or parsed.query or parsed.fragment or parsed.port == 0):
+        raise ValueError("control_url must be an HTTP(S) origin")
+    if any(c.isspace() for c in origin):
+        raise ValueError("control_url must not contain whitespace")
+    if "health_url" in site or "webhook_url" in site:
+        raise ValueError("configure control_url once for both Control endpoints")
+    return {**site, "health_url": origin + "/healthz", "webhook_url": origin + "/webhook/gitlab"}
+
+
+def values(site, path=PROFILE, commit=None):
+    path = Path(path).absolute()
+    check_keys("deployment profile", site, (
+        "hostname", "control_url", "listen_host", "accounts", "paths", "gitlab",
+        "control", "compute", "agent", "resources", "mock",
+    ), ("health_url", "webhook_url"))
+    mock = site["mock"]
+    check_keys("mock", mock, ("listen_host", "listen_port", "max_attempts", "executor_timeout_seconds"))
+    if not isinstance(mock["listen_host"], str):
+        raise ValueError("mock.listen_host must be an IPv4 address")
+    ipaddress.IPv4Address(mock["listen_host"])
+    if type(mock["listen_port"]) is not int or not 0 < mock["listen_port"] <= 65535:
+        raise ValueError("invalid mock Control port")
+    if any(type(mock[key]) is not int or mock[key] <= 0 for key in ("max_attempts", "executor_timeout_seconds")):
+        raise ValueError("mock Control attempts and executor timeout must be positive integers")
+    accounts, paths, gitlab = (site[key] for key in ("accounts", "paths", "gitlab"))
+    result = {"PROFILE": str(path)}
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", site["hostname"]):
+        raise ValueError("invalid deployment hostname")
+    check_keys("accounts", accounts, ("control", "worker", "runtime", "rpc", "workspace"))
+    for role in ("control", "worker", "runtime"):
+        account = accounts[role]
+        check_keys(role, account, ("user", "group", "uid", "gid"))
+        for key in ("user", "group"):
+            value = account[key]
+            if not re.fullmatch(r"[a-z_][a-z0-9_-]*", value):
+                raise ValueError(f"invalid {role} {key}")
+            result[f"{role.upper()}_{key.upper()}"] = value
+        for key in ("uid", "gid"):
+            value = account[key]
+            if type(value) is not int or not 0 < value < 2**31:
+                raise ValueError(f"invalid {role} {key}")
+            result[f"{role.upper()}_{key.upper()}"] = str(value)
+    for key in ("UID", "GID"):
+        if len({result[f"{role}_{key}"] for role in ("CONTROL", "WORKER", "RUNTIME")}) != 3:
+            raise ValueError(f"service {key}s must be distinct")
+    for kind in ("rpc", "workspace"):
+        item = accounts[kind]
+        check_keys(kind, item, ("group", "gid"))
+        if not re.fullmatch(r"[a-z_][a-z0-9_-]*", item["group"]):
+            raise ValueError(f"invalid {kind} group")
+        if type(item["gid"]) is not int or not 0 < item["gid"] < 2**31:
+            raise ValueError(f"invalid {kind} gid")
+        result[f"{kind.upper()}_GROUP"] = item["group"]
+        result[f"{kind.upper()}_GID"] = str(item["gid"])
+    check_keys("paths", paths, PATH_KEYS, ("docker_socket",))
+    for key in paths:
+        value = paths[key]
+        if not re.fullmatch(r"(?:/[A-Za-z0-9_.-]+)+", value) or {"..", "."}.intersection(value.split("/")):
+            raise ValueError(f"invalid absolute path: {key}")
+        result[key.upper()] = value
+    result.setdefault("DOCKER_SOCKET", f"/run/user/{result['RUNTIME_UID']}/docker.sock")
+    result["LEGACY_MOCK_DB"] = str(Path(result["LEGACY_CONTROL_HOME"]) / "db/agent.sqlite3")
+    gids = [value for key, value in result.items() if key.endswith("_GID")]
+    if len(gids) != len(set(gids)):
+        raise ValueError("service and shared group IDs must be distinct")
+    homes = [Path(result[key]) for key in ("CONTROL_HOME", "WORKER_HOME", "RUNTIME_HOME", "RELEASE_HOME")]
+    if any(left == right or left in right.parents or right in left.parents
+           for index, left in enumerate(homes) for right in homes[index + 1:]):
+        raise ValueError("service and release directories must be separate")
+    # ProtectHome hides these host paths from the services. The Docker socket
+    # has a dedicated bind mount and may legitimately live under /run/user.
+    protected = (Path("/home"), Path("/root"), Path("/run/user"))
+    for key in ("CONFIG_DIR", "CONTROL_HOME", "WORKER_HOME", "RUNTIME_HOME", "RELEASE_HOME",
+                "GITLAB_CA", "GITLAB_HEADER", "GITLAB_SOCKET", "LAUNCHER_SOCKET"):
+        if any(Path(result[key]).is_relative_to(base) for base in protected):
+            raise ValueError(f"{key} is hidden by systemd ProtectHome")
+    if len({account["user"] for account in (accounts["control"], accounts["worker"], accounts["runtime"])}) != 3:
+        raise ValueError("service usernames must be distinct")
+    if len({accounts[role]["group"] for role in ("control", "worker", "runtime", "workspace", "rpc")}) != 5:
+        raise ValueError("service and shared group names must be distinct")
+    if Path(result["RUNTIME_RUN"]).parent != Path("/run"):
+        raise ValueError("runtime_run must name a directory directly under /run")
+    for key, value in {
+        "RUNTIME_DIRECTORY": Path(result["RUNTIME_RUN"]).name,
+        "CONTROL_STATE": Path(result["CONTROL_HOME"]) / "state",
+        "CONTROL_TASK_ROOT": Path(result["CONTROL_HOME"]) / "state/tasks",
+        "WORKER_WORKSPACES": Path(result["WORKER_HOME"]) / "workspaces",
+        "RUNTIME_STATE": Path(result["RUNTIME_HOME"]) / "runtime-state",
+        "RUNTIME_ENVIRONMENTS": Path(result["RUNTIME_HOME"]) / "environments",
+        "RUNTIME_SOCKET": Path(result["RUNTIME_RUN"]) / "runtime.sock",
+        "RELEASES": Path(result["RELEASE_HOME"]) / "releases",
+        "DEPENDENCIES": Path(result["RELEASE_HOME"]) / "dependencies",
+        "RETENTION_SOCKET": Path(result["CONTROL_HOME"]) / "state/tasks/retention.sock",
+    }.items():
+        result[key] = str(value)
+    check_keys("gitlab", gitlab, ("url", "proxy_ip", "allowed_sources", "bot_username",
+                              "git_author_name", "git_author_email"), ("bot_user_id",))
+    url = gitlab["url"].rstrip("/")
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+            or parsed.port == 0 or parsed.path or parsed.query or parsed.fragment or not re.fullmatch(r"https://[A-Za-z0-9.:-]+", url)):
+        raise ValueError("GitLab URL must be an HTTPS origin")
+    ip = ipaddress.IPv4Address(gitlab["proxy_ip"])
+    sources = gitlab["allowed_sources"]
+    if not isinstance(sources, list) or not sources or not all(isinstance(net, str) for net in sources):
+        raise ValueError("configure the allowed GitLab webhook sources")
+    author = gitlab["git_author_name"]
+    email = gitlab["git_author_email"]
+    if (not author.strip() or author != author.strip() or not author.isprintable()
+            or "<" in author or ">" in author or not re.fullmatch(r"[^@<>\s]+@[^@<>\s]+", email)):
+        raise ValueError("invalid public Git author name or email")
+    username = gitlab["bot_username"]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", username):
+        raise ValueError("invalid GitLab bot username")
+    if "bot_user_id" in gitlab and (type(gitlab["bot_user_id"]) is not int or gitlab["bot_user_id"] <= 0):
+        raise ValueError("gitlab.bot_user_id must be a positive integer")
+    result["GITLAB_BOT_USERNAME"] = username
+    result["GITLAB_URL"] = url
+    result["GITLAB_UPSTREAM"] = f"{ip}:{parsed.port or 443}"
+    result["GITLAB_NETWORK"] = f"{ip}/32"
+    result["ALLOWED_SOURCES"] = ",".join(str(ipaddress.ip_network(net)) for net in sources)
+    compute = site["compute"]
+    check_keys("compute", compute, ("image",), ("allowed_images",))
+    image = compute["image"]
+    additional_images = compute.get("allowed_images", [])
+    if not isinstance(additional_images, list):
+        raise ValueError("allowed_images must be a list")
+    for ref in [image, *additional_images]:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./:_-]+@sha256:[0-9a-f]{64}", ref):
+            raise ValueError("compute image must be pinned by digest")
+    validate_control(site["control"])
+    result["GITLAB_HTTP_TIMEOUT"] = str(site["control"]["http_timeout_seconds"])
+    validate_agent(site["agent"])
+    result["RETENTION_CALENDAR"] = site["control"]["retention_calendar"]
+    budgets = resource_values(site["resources"])
+    if result.keys() & budgets.keys():
+        raise ValueError("resource marker conflicts with a site setting")
+    result.update(budgets)
+    result["IMAGE"] = image
+    origin = site["control_url"].rstrip("/")
+    result["HEALTH_URL"] = origin + "/healthz"
+    result["WEBHOOK_URL"] = origin + "/webhook/gitlab"
+    result["LISTEN_HOST"] = str(ipaddress.ip_address(site["listen_host"]))
+    port = urlsplit(site["control_url"]).port
+    result["LISTEN_PORT"] = str(port or (443 if site["control_url"].startswith("https:") else 80))
+    if commit is not None:
+        if not re.fullmatch(r"[a-f0-9]{40}", commit):
+            raise ValueError("expected full release commit")
+        release = Path(result["RELEASES"]) / commit
+        result["RELEASE"] = str(release)
+        result["ACTIVE_PROFILE"] = str(release / "deployment.toml")
+    return result
+
+
+def validate_control(control):
+    positive = ("max_attempts", "http_timeout_seconds", "max_body_bytes", "service_log_days")
+    check_keys("control", control, (*positive, "poll_seconds", "dry_run", "allowed_author_ids",
+                                   "allowed_projects", "log_level", "retention_calendar"))
+    for key in positive:
+        if type(control[key]) is not int or control[key] < 1:
+            raise ValueError(f"control.{key} must be a positive integer")
+    if type(control["poll_seconds"]) not in (int, float) or not 0 < control["poll_seconds"] < float("inf"):
+        raise ValueError("invalid Control polling interval")
+    if type(control["dry_run"]) is not bool or control["log_level"] not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+        raise ValueError("invalid Control execution or logging mode")
+    ids, projects = control["allowed_author_ids"], control["allowed_projects"]
+    if not isinstance(ids, list) or any(type(i) is not int or i <= 0 for i in ids):
+        raise ValueError("invalid Control author IDs")
+    if not isinstance(projects, list) or any(not isinstance(p, str) or not p.strip() for p in projects):
+        raise ValueError("invalid Control project names or IDs")
+    if not re.fullmatch(r"[a-zA-Z0-9*:.,/ ~+_-]+", control["retention_calendar"]):
+        raise ValueError("invalid retention calendar")
+
+
+def validate_agent(agent):
+    check_keys("agent", agent, ("backend", "opencode"))
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", agent["backend"]):
+        raise ValueError("invalid default backend name")
+    provider = agent["opencode"]
+    check_keys("agent.opencode", provider, ("endpoint", "model", "context_tokens", "output_tokens"))
+    endpoint = urlsplit(provider["endpoint"])
+    if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
+            or endpoint.query or endpoint.fragment or not provider["model"].strip()):
+        raise ValueError("invalid OpenCode provider endpoint or model")
+    if (any(type(provider[key]) is not int for key in ("output_tokens", "context_tokens"))
+            or not 0 < provider["output_tokens"] <= provider["context_tokens"]):
+        raise ValueError("invalid OpenCode model token limits")
+
+
+# Resource names carry their unit through validation, Docker, and systemd.
+COMPUTE_MINIMUMS = {"cpus": 1, "memory_mib": 256, "pids": 16}
+
+RESOURCE_FIELDS = {
+    "compute": ("cpus", "memory_mib", "pids", "max_environments", "max_lease_seconds",
+                "default_threads", "log_mib", "idle_seconds"),
+    "git": ("cache_command_seconds", "workspace_command_seconds"),
+    "storage": ("task_start_reserve_mib", "min_free_mib", "task_mib", "cache_mib", "total_mib", "max_entries"),
+    "worker_policy": ("max_workers", "executor_timeout_seconds", "provider_max_calls", "provider_timeout_seconds"),
+    "control": ("cpu_percent", "memory_mib", "tasks"),
+    "runtime": ("cpu_percent", "memory_mib", "tasks", "rpc_timeout_seconds", "max_connections"),
+    "worker": ("cpu_percent", "memory_mib", "tasks", "tmp_mib", "swap_mib", "file_mib", "run_seconds",
+               "stop_seconds", "retained_log_mib"),
+    "workers_slice": ("cpu_percent", "memory_mib", "tasks", "swap_mib"),
+    "launcher": ("cpu_percent", "memory_mib", "tasks", "run_seconds", "max_connections"),
+    "services": ("restart_seconds", "stop_seconds", "start_limit_seconds", "start_limit_burst"),
+}
+
+
+def resource_values(resources):
+    check_keys("resources", resources, RESOURCE_FIELDS)
+    allow_zero = {
+        ("compute", "max_lease_seconds"), ("worker", "run_seconds"), ("worker", "file_mib"),
+        ("worker", "swap_mib"), ("workers_slice", "swap_mib"),
+        ("worker_policy", "executor_timeout_seconds"), ("worker_policy", "provider_max_calls"),
+        ("worker_policy", "provider_timeout_seconds"), ("storage", "task_mib"),
+        ("storage", "cache_mib"), ("storage", "total_mib"), ("storage", "max_entries"),
+        ("storage", "task_start_reserve_mib"),
+    }
+    result = {}
+    for section, fields in RESOURCE_FIELDS.items():
+        row = resources[section]
+        check_keys(f"resources.{section}", row, fields)
+        for field in fields:
+            value = row[field]
+            minimum = 0 if (section, field) in allow_zero else 1
+            if section == "compute":
+                minimum = COMPUTE_MINIMUMS.get(field, minimum)
+            if section == "runtime" and field == "max_connections":
+                minimum = 2  # A synchronous job needs a separate status/cancel connection.
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"resources.{section}.{field} must be an integer >= {minimum}")
+            if section == "worker" and field == "run_seconds" and value == 0:
+                value = "infinity"
+            if section == "worker" and field == "file_mib":
+                value = f"{value}M" if value else "infinity"
+            result[f"RESOURCE_{section}_{field}".upper()] = str(value)
+    return result
+
+
+def render(source, mapping):
+    return MARKER.sub(lambda match: mapping[match[1]], source)
+
+
+def main():
+    path, operation, *args = sys.argv[1:]
+    path = path or PROFILE
+    site = read_profile(path, trusted=os.geteuid() == 0 and operation != "check")
+    if operation == "check" and not args:
+        values(site, path)
+    elif operation == "get" and len(args) == 1:
+        print(values(site, path)[args[0]])
+    elif operation == "shell" and not args:
+        for key, value in values(site, path).items():
+            print(f"{key}={shlex.quote(value)}")
+    elif operation == "render" and len(args) == 2:
+        commit, source = args
+        print(render(Path(source).read_text(), values(site, path, commit)), end="")
+    else:
+        raise ValueError("expected check, get KEY, shell, or render COMMIT TEMPLATE")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, TypeError, ValueError, OSError) as error:
+        sys.exit(f"Invalid site configuration: {error}")

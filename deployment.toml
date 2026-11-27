@@ -1,0 +1,143 @@
+# REAL Agent 部署配置。每次发布保存此文件的只读快照。
+# 首次安装按目标主机修改以下值。凭据通过 control.env 或受限文件交付。
+# 项目 ID、仓库地址、成员授权和项目级覆盖由接入工具登记在 paths.config_dir/worker.json。
+hostname = "server29"                     # hostname -s，用于部署前核对目标主机
+control_url = "http://192.168.9.29:18081" # GitLab 能访问的 Control 地址；健康检查和 Webhook 路径自动追加
+listen_host = "0.0.0.0"                    # Control 绑定的本机接口；监听端口取自 control_url
+
+[gitlab]
+url = "https://gitlab.reallab.org.cn"      # 实例对外的 HTTPS 地址，Control、Git 和 Job 日志 Skill 共用
+proxy_ip = "192.168.9.74"                 # Worker TLS 代理实际连接的 IPv4 地址
+allowed_sources = ["192.168.9.74/32", "127.0.0.1/32"] # 现役 GitLab 和本机；填写实际 Webhook 来源 IP 或 CIDR
+bot_username = "real-agent"               # GitLab 上用于 @ 提及的 Bot 用户名
+git_author_name = "REAL Agent"            # Agent 创建 Git 提交时写入的公开作者名
+git_author_email = "real-agent@localhost" # 公开提交邮箱；需要 GitLab 关联账号时填写该 Bot 的提交邮箱
+# bot_user_id = 12345                     # 可选。GitLab Bot 的数字 ID；迁移时可沿用原 RA_BOT_USER_ID
+
+[control]
+dry_run = false                           # true 记录模拟执行，false 允许真实回复
+allowed_author_ids = []                   # 允许发起任务的 GitLab 用户 ID；空列表不单独授权用户
+allowed_projects = []                     # 在已登记项目内进一步限制 ID 或路径；空列表采用项目登记范围
+max_attempts = 1                          # 可重试任务的总尝试次数
+poll_seconds = 1                          # Control 空闲时查询待处理任务的间隔
+http_timeout_seconds = 30                 # Control 和 Worker Job 日志 Skill 请求 GitLab API 的时限
+max_body_bytes = 1000000                  # Webhook 请求体大小上限
+log_level = "INFO"                        # Python 日志级别
+service_log_days = 14                     # Control/Runtime 服务日志轮换后的保留天数
+retention_calendar = "daily"              # systemd OnCalendar，触发已结束 MR 的清理
+
+[agent]
+backend = "opencode"                      # 默认 Worker 后端；已登记的项目可单独选择已安装的后端
+# 二进制版本、下载地址与校验值由 agent/real_agent/opencode.lock.json 固定，随代码发布。
+[agent.opencode]
+endpoint = "https://api.deepseek.com"     # 模型提供方的 HTTPS 服务地址，API key 用 RA_MODEL_API_KEY 注入
+model = "deepseek-flash"                  # 提供方公布的模型标识
+context_tokens = 1048576                  # 模型支持的上下文长度（token）
+output_tokens = 393216                    # 单次回复的输出上限（token）
+
+[compute]
+# 从本机已批准的计算镜像取 RepoDigest；替换镜像时同时核对仓库和摘要。
+image = "registry.reallab.org.cn/thu-real/rmc/ci@sha256:8320e5859a150f13cb22d1495ccea02d9d1819aa95728c5042e52dec5e274544"
+allowed_images = []                       # 其他已安装的计算镜像，使用 Registry 的 repo@sha256 摘要
+
+# 系统身份取自目标机的 id 与 getent group。uid、gid 必须与已有数据所有者一致。
+[accounts]
+control = { user = "real-agent-control", group = "real-agent-control", uid = 997, gid = 983 }
+worker = { user = "real-agent-worker", group = "real-agent-worker", uid = 993, gid = 979 }
+runtime = { user = "real-agent-runtime", group = "real-agent-runtime", uid = 994, gid = 981 }
+rpc = { group = "real-agent-rpc", gid = 977 }             # Control 与 Runtime 的 socket 访问组
+workspace = { group = "real-agent-workspace", gid = 978 } # 共享工作区的访问组
+
+# 服务目录应在持久化文件系统，避开 systemd 隔离的 /home、/root、/run/user 和临时目录。
+[paths]
+config_dir = "/etc/real-agent-platform"        # 受限的 control.env、worker.json 和受管 gitconfig
+release_home = "/data/real-agent-compute"       # 程序发布、部署事务、依赖缓存
+control_home = "/data/real-agent-control"       # 任务库、通道、证据和回执
+worker_home = "/data/real-agent-worker"         # 按项目和 MR 分配源码工作区
+runtime_home = "/data/real-agent-runtime"       # 运行状态和持久化构建目录
+runtime_run = "/run/real-agent-runtime"         # systemd 管理的 Runtime socket 目录
+launcher_socket = "/run/real-agent-worker-launch.sock" # 本机 Worker 启动器监听地址
+gitlab_socket = "/run/real-agent-gitlab-https/socket"   # Worker 访问 GitLab 的宿主机代理 socket
+gitlab_ca = "/etc/ssl/certs/ca-certificates.crt"       # 用于校验 GitLab 证书的 CA bundle
+gitlab_header = "/etc/real-agent-ci/gitlab-api-header" # Job 日志只读凭据所在文件
+# Rootless Docker 按 Linux 用户会话约定使用 /run/user/<accounts.runtime.uid>/docker.sock。
+# 仅在 Docker 监听自定义地址时设置 docker_socket = "/absolute/path/to/docker.sock"。
+legacy_control_home = "/srv/real-agent"         # 旧任务库所在根目录，用于迁移与路径保护
+
+[resources.compute]
+default_threads = 1          # 容器启动时提供给 OpenMP 和 make 的默认并行度
+log_mib = 1                  # Docker 本地日志大小、Runtime 保留的每个输出流尾部容量
+idle_seconds = 60            # 可暂停计算环境释放后保温时间
+cpus = 32                    # 单个计算容器的默认 CPU 核数及 Runtime 批准上限
+memory_mib = 32768           # 单容器内存上限，单位 MiB
+pids = 256                   # 单容器进程数上限
+max_environments = 1         # 同时运行的计算环境数
+max_lease_seconds = 0        # 省略 seconds 时使用此值；临时共享环境设 0 表示持续到任务释放
+
+[resources.worker_policy]
+max_workers = 1              # Control 同时处理的任务数
+executor_timeout_seconds = 0 # 单个任务的总时限；0 表示不设总时限
+provider_max_calls = 0       # 每个任务允许的模型调用次数；0 表示不限次数
+provider_timeout_seconds = 0 # 每个模型请求的时限；0 表示不设请求时限
+
+# 下列 systemd 预算由主机管理员分配。cpu_percent 的 100 表示一个逻辑 CPU，
+# memory_mib 为单元的内存上限，tasks 为单元允许的线程和进程总数。
+[resources.control]
+cpu_percent = 25
+memory_mib = 1024
+tasks = 64
+
+[resources.runtime]          # Runtime 管理进程自身；计算容器使用 resources.compute
+cpu_percent = 50
+memory_mib = 1024
+tasks = 128
+rpc_timeout_seconds = 380    # 本机 RPC 等待响应的时限
+max_connections = 8          # 每个本机 RPC 监听器同时处理的连接上限
+
+[resources.worker]           # 一个 Worker 实例
+retained_log_mib = 8         # 每个任务分别保留 stdout、stderr 的前多少 MiB，不限制最终回复长度
+cpu_percent = 200
+memory_mib = 2048
+tasks = 128
+swap_mib = 0                 # Worker 可用的交换空间；0 禁止交换
+file_mib = 0                 # 单文件写入上限；0 不限制大小
+tmp_mib = 64                 # 隔离环境中 /tmp 的容量
+run_seconds = 0              # 服务实例运行时限；0 对应 systemd infinity
+stop_seconds = 15            # systemd 停止 Worker 时的等待秒数
+
+[resources.workers_slice]    # 同一台主机上所有 Worker 实例共享的总预算
+swap_mib = 0                 # 全部 Worker 可用的交换空间
+cpu_percent = 200
+memory_mib = 2048
+tasks = 128
+
+[resources.launcher]         # 每个启动器请求和监听 socket 的预算
+cpu_percent = 25
+memory_mib = 128
+tasks = 16
+run_seconds = 30
+max_connections = 10         # 可并发处理的启动器连接数
+
+[resources.services]         # systemd 守护进程的重启和停止策略
+restart_seconds = 10
+stop_seconds = 90
+start_limit_seconds = 60
+start_limit_burst = 3        # 在上述时间段内允许的启动次数
+
+[resources.git]
+cache_command_seconds = 60      # Git 裸仓库 执行单次 Git 命令的时限，包括 fetch、bundle 和本地操作
+workspace_command_seconds = 300 # 独立旧工作区工具执行单次 Git 命令的时限
+
+[resources.storage]
+task_start_reserve_mib = 16     # Control 接受任务时，需额外预留的磁盘空间；0 表示仅保留 min_free_mib
+min_free_mib = 1024          # 写入后需要保留的磁盘可用空间
+task_mib = 0                 # 每个 MR 的 Runtime 目录额度（含 build、终端日志）；以下四项为 0 时不限
+cache_mib = 0                # 缓存预算
+total_mib = 0                # Runtime 总存储预算
+max_entries = 0              # 存储目录允许的条目数
+
+[mock]                       # 本地模拟模式的监听和任务默认值
+listen_host = "127.0.0.1"    # 模拟服务默认绑定的本机 IPv4 地址
+listen_port = 18080          # 模拟服务的 HTTP 监听端口
+max_attempts = 3             # 模拟任务失败后允许的总尝试次数
+executor_timeout_seconds = 900 # 模拟服务分给单个任务的总时限

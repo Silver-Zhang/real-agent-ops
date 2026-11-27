@@ -4,13 +4,21 @@ import pwd
 import re
 import stat
 
-CONTROL_ACCOUNT = "real-agent-control"
-CONTROL_UID = 997
-CONTROL_GID = 983
-WORKER_WORKSPACES = "/data/real-agent-worker/workspaces"
-CONTROL_STATE = "/data/real-agent-control/state"
-RUNTIME_ENVIRONMENTS = "/data/real-agent-runtime/environments"
-RUNTIME_SOCKET = "/run/real-agent-runtime/runtime.sock"
+from .site_settings import read_profile, values
+
+SITE = read_profile()
+SETTINGS = values(SITE)
+CONTROL_ACCOUNT = SETTINGS["CONTROL_USER"]
+CONTROL_UID = int(SETTINGS["CONTROL_UID"])
+CONTROL_GID = int(SETTINGS["CONTROL_GID"])
+WORKER_UID = int(SETTINGS["WORKER_UID"])
+WORKER_GID = int(SETTINGS["WORKER_GID"])
+RUNTIME_UID = int(SETTINGS["RUNTIME_UID"])
+RUNTIME_GID = int(SETTINGS["RUNTIME_GID"])
+WORKER_WORKSPACES = SETTINGS["WORKER_WORKSPACES"]
+CONTROL_STATE = SETTINGS["CONTROL_STATE"]
+RUNTIME_ENVIRONMENTS = SETTINGS["RUNTIME_ENVIRONMENTS"]
+RUNTIME_SOCKET = SETTINGS["RUNTIME_SOCKET"]
 ENV_KEY = re.compile(r"[1-9][0-9]{0,14}-mr-[1-9][0-9]{0,14}")
 
 
@@ -40,12 +48,12 @@ def checked_worker_directory(root, key, name, uid):
 def control_uid():
     account = pwd.getpwnam(CONTROL_ACCOUNT)
     if (account.pw_uid, account.pw_gid) != (CONTROL_UID, CONTROL_GID):
-        raise ValueError("Control account must use UID 997 and GID 983")
+        raise ValueError("Control account does not match the deployment profile")
     return account.pw_uid
 
 
 def worker_uid():
-    account = pwd.getpwnam("real-agent-worker")
-    if (account.pw_uid, account.pw_gid) != (993, 979):
-        raise ValueError("Worker account must use UID 993 and GID 979")
+    account = pwd.getpwnam(SETTINGS["WORKER_USER"])
+    if (account.pw_uid, account.pw_gid) != (WORKER_UID, WORKER_GID):
+        raise ValueError("Worker account does not match the deployment profile")
     return account.pw_uid

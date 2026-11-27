@@ -22,9 +22,9 @@ from urllib.parse import quote, unquote, urlencode, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from real_agent.config import Config, ConfigError
-from real_agent.control_worker import read_settings
-from real_agent.gitlab import GitLabClient, GitLabError, urllib_transport
-from real_agent.httpd import HEALTH_PATH
+from real_agent.control_worker import parse_settings, read_settings
+from real_agent.deployment import CONTROL_UID
+from real_agent.gitlab import DEVELOPER_ACCESS, GitLabClient, GitLabError, urllib_transport
 if __package__:
     from .deploy_agent import DeploymentError, SITE_PROFILE, read_site
 else:
@@ -32,7 +32,8 @@ else:
 
 
 CONTROL = "real-agent-control.service"
-DEVELOPER = 30
+HOOKS_PER_PAGE = 100  # GitLab REST pagination maximum.
+MAX_HOOK_PAGES = 100  # Bound work when a project has an unexpectedly large hook registry.
 
 
 def project_path(link, gitlab):
@@ -46,17 +47,18 @@ def project_path(link, gitlab):
 
 
 class GitLab:
-    def __init__(self, base, token, transport=urllib_transport):
+    def __init__(self, base, token, transport=urllib_transport, *, timeout=GitLabClient.timeout):
         self.base = base
         self.token = token
         self.transport = transport
+        self.timeout = timeout
 
     def request(self, route, *, method="GET", data=None, missing=False, query=None):
         url = self.base + "/api/v4" + route
         if query:
             url += "?" + urlencode(query)
         headers = {"PRIVATE-TOKEN": self.token, "Content-Type": "application/json"}
-        status, body = self.transport(method, url, headers, json.dumps(data).encode() if data else b"", 10)
+        status, body = self.transport(method, url, headers, json.dumps(data).encode() if data else b"", self.timeout)
         if missing and status == 404:
             return None
         if status not in (200, 201, 204):
@@ -66,10 +68,10 @@ class GitLab:
     def hooks(self, project, callback):
         route = f"/projects/{project}/hooks"
         matches = []
-        for page in range(1, 101):
-            rows = self.request(route, query={"page": page, "per_page": 100})
+        for page in range(1, MAX_HOOK_PAGES + 1):
+            rows = self.request(route, query={"page": page, "per_page": HOOKS_PER_PAGE})
             matches.extend(hook for hook in rows if hook["url"] == callback)
-            if len(rows) < 100:
+            if len(rows) < HOOKS_PER_PAGE:
                 break
         else:
             raise ValueError(f"project {project} hook pagination did not finish")
@@ -81,8 +83,8 @@ class GitLab:
         return matches[0]["id"]
 
     def has_developer(self, project, bot):
-        return GitLabClient(self.base, self.token, transport=self.transport).project_member_has_role(
-            project, bot, minimum=DEVELOPER)
+        return GitLabClient(self.base, self.token, timeout=self.timeout, transport=self.transport).project_member_has_role(
+            project, bot, minimum=DEVELOPER_ACCESS)
 
 
 @dataclass(frozen=True)
@@ -113,7 +115,7 @@ def plan_projects(links, settings, operator, bot, callback, allowed_projects):
             continue
         key = str(project_id)
         if allowed_projects and key not in allowed_projects and path not in allowed_projects:
-            raise ValueError(f"add {path} ({key}) to the existing RA_ALLOWED_PROJECTS before enrollment")
+            raise ValueError(f"add {path} ({key}) to control.allowed_projects before enrollment")
         remote = operator.base + "/" + path + ".git"
         if project["http_url_to_repo"] != remote:
             raise ValueError(f"unexpected clone URL for {path}")
@@ -140,9 +142,9 @@ def prepare_project(plan, operator, reader, bot, callback, secret, prepare):
         route = f"/projects/{project}/members"
         direct = operator.request(f"{route}/{bot}", missing=True)
         if direct is None:
-            operator.request(route, method="POST", data={"user_id": bot, "access_level": DEVELOPER})
-        elif direct["access_level"] < DEVELOPER:
-            operator.request(f"{route}/{bot}", method="PUT", data={"access_level": DEVELOPER})
+            operator.request(route, method="POST", data={"user_id": bot, "access_level": DEVELOPER_ACCESS})
+        elif direct["access_level"] < DEVELOPER_ACCESS:
+            operator.request(f"{route}/{bot}", method="PUT", data={"access_level": DEVELOPER_ACCESS})
     if not operator.has_developer(project, bot):
         raise ValueError(f"{plan.path}: bot does not have an active Developer or higher role")
     reader.request(f"/projects/{project}/repository/branches", query={"per_page": 1})
@@ -163,11 +165,13 @@ def service(*args):
     return subprocess.check_output(["systemctl", *args, CONTROL], text=True).strip()
 
 
-def control_environment():
+def control_environment(*, release=None):
     pid = int(service("show", "-p", "MainPID", "--value"))
     proc = Path(f"/proc/{pid}")
-    if pid <= 1 or proc.stat().st_uid != 997:
+    if pid <= 1 or proc.stat().st_uid != CONTROL_UID:
         raise ValueError("the expected REAL Agent Control process is not running")
+    if release is not None and (proc / "cwd").resolve(strict=True) != release:
+        raise ValueError("run the tool from the active Control release")
     return dict(field.decode().split("=", 1) for field in (proc / "environ").read_bytes().split(b"\0")
                 if b"=" in field)
 
@@ -182,13 +186,10 @@ def require_idle(database):
         raise ValueError("wait for active tasks and unconfirmed sends before reloading Control")
 
 
-def wait_for_control(host, port):
-    host = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
-    authority = f"[{host}]" if ":" in host else host
-    health = f"http://{authority}:{port}{HEALTH_PATH}"
+def wait_for_control(health_url):
     for _ in range(15):
         try:
-            status, body = urllib_transport("GET", health, {}, b"", 2)
+            status, body = urllib_transport("GET", health_url, {}, b"", 2)
             if status == 200 and json.loads(body).get("status") == "ok":
                 return
         except GitLabError:
@@ -206,7 +207,7 @@ def write_settings(target, data, info):
         os.fsync(stream.fileno())
 
 
-def activate(config, path, original, stage):
+def activate(config, path, original, stage, health_url):
     require_idle(config.db_path)
     if path.read_bytes() != original:
         raise ValueError("worker.json changed after planning; preview again")
@@ -222,7 +223,7 @@ def activate(config, path, original, stage):
         stage.replace(path)
         replaced = True
         service("start")
-        wait_for_control(config.listen_host, config.listen_port)
+        wait_for_control(health_url)
     except BaseException:
         if replaced:
             require_idle(config.db_path)
@@ -230,7 +231,7 @@ def activate(config, path, original, stage):
             write_settings(stage, original, backup.stat())
             stage.replace(path)
         service("start")
-        wait_for_control(config.listen_host, config.listen_port)
+        wait_for_control(health_url)
         raise
 
 
@@ -239,21 +240,29 @@ def run(args):
     config = Config.from_env(env)
     if config.executor_name != "worker" or config.dry_run or not config.gitlab_token:
         raise ValueError("a live Worker-based Control with a GitLab bot credential is required")
-    callback = read_site(SITE_PROFILE)["webhook_url"]
     path = Path(config.worker_config)
+    with ((path.parent / ".enrollment.lock").open("a") if args.apply else nullcontext()) as lock:
+        if lock is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        enroll(args, env, config, path)
+
+
+def enroll(args, env, config, path):
+    profile_path = Path(env.get("RA_SITE_PROFILE", SITE_PROFILE))
+    site = read_site(profile_path)
+    callback = site["webhook_url"]
     original = path.read_bytes()
-    previous_settings = json.loads(original)
+    previous_settings = parse_settings(original, site)
     token = getpass("GitLab project operator API token: ")
     if not token:
         raise ValueError("GitLab operator authentication is required")
-    operator = GitLab(config.gitlab_base_url, token)
-    reader = GitLab(config.gitlab_base_url, config.gitlab_token)
+    operator = GitLab(config.gitlab_base_url, token, timeout=config.http_timeout)
+    reader = GitLab(config.gitlab_base_url, config.gitlab_token, timeout=config.http_timeout)
     identity = reader.request("/user")
     bot = identity["id"]
     if identity["username"] != config.bot_username or config.bot_user_id not in (None, bot):
         raise ValueError("running Control's GitLab credential does not match the configured bot")
-    allowed = {value.strip() for value in env.get("RA_ALLOWED_PROJECTS", "").split(",") if value.strip()}
-    plans, settings = plan_projects(args.links, previous_settings, operator, bot, callback, allowed)
+    plans, settings = plan_projects(args.links, previous_settings, operator, bot, callback, config.enrollment_projects)
     for plan in plans:
         profile = settings["projects"][str(plan.project)].get("source_profile", "default")
         print(f"{plan.project} {plan.path} [{plan.category}] "
@@ -265,18 +274,22 @@ def run(args):
 
     require_idle(config.db_path)
     release = Path(service("show", "-p", "WorkingDirectory", "--value"))
+    snapshot = release / "deployment.toml"
+    if read_site(snapshot) != site:
+        raise ValueError("the running Control configuration differs from its release snapshot")
     prepare = release / "tools" / "prepare.sh"
     with tempfile.TemporaryDirectory(prefix=".enrollment-", dir=path.parent) as temporary:
         stage = Path(temporary) / path.name
         write_settings(stage, (json.dumps(settings, indent=2, ensure_ascii=False) + "\n").encode(), path.stat())
-        read_settings(str(stage))
+        read_settings(str(stage), site)
         for plan in plans:
             hook = prepare_project(plan, operator, reader, bot, callback, config.webhook_secret,
                                    lambda pid: subprocess.run(
-                                       [str(prepare), "project", str(pid), "--traversal-acl"], check=True))
+                                       [str(prepare), "project", str(pid), "--traversal-acl"], check=True,
+                                       env={**os.environ, "RA_SITE_PROFILE": str(snapshot)}))
             print(f"{plan.path}: repository readable, comment hook {hook}, directories ready", flush=True)
         if settings != previous_settings:
-            activate(config, path, original, stage)
+            activate(config, path, original, stage, site["health_url"])
     active = Config.from_env(control_environment())
     if any(not active.project_allowed(plan.path, plan.project) or not active.developer_members(plan.project)
            or "merge_requests" in active.worker_settings["projects"][str(plan.project)] for plan in plans):
@@ -294,10 +307,7 @@ def main():
     if os.geteuid() != 0 or not sys.stdin.isatty():
         parser.exit(1, "Run from a root-authorized terminal on the REAL Agent host.\n")
     try:
-        with (open("/run/lock/real-agent-onboarding.lock", "a") if args.apply else nullcontext()) as lock:
-            if lock is not None:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            run(args)
+        run(args)
     except (ConfigError, DeploymentError, GitLabError, OSError, ValueError, KeyError, TypeError, sqlite3.Error,
             subprocess.CalledProcessError) as exc:
         message = str(exc) if isinstance(exc, (ConfigError, DeploymentError, GitLabError, OSError, ValueError)) else type(exc).__name__

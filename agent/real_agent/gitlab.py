@@ -19,6 +19,7 @@ from typing import Any, Callable, Mapping, Protocol
 
 # (method, url, headers, body, timeout) -> (status, raw_body)
 Transport = Callable[[str, str, Mapping[str, str], bytes, float], tuple[int, bytes]]
+DEVELOPER_ACCESS = 30  # GitLab API access_level for a Developer.
 DISCUSSIONS_PER_PAGE = 10
 COMMENT_PART_CHARS = 2048
 COMMENT_PARTS_PER_PAGE = 4
@@ -103,7 +104,7 @@ class GitLabClient:
     timeout: float = 30.0
     transport: Transport = urllib_transport
 
-    def project_member_has_role(self, project_id, user_id, *, minimum=30, deadline=None):
+    def project_member_has_role(self, project_id, user_id, *, minimum=DEVELOPER_ACCESS, deadline=None):
         if not self.token:
             raise GitLabError("GitLab project membership credential is not configured")
         timeout = self.timeout if deadline is None else min(self.timeout, deadline - time.monotonic())

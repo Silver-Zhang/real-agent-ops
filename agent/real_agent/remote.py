@@ -1,20 +1,4 @@
-"""Contract for running a build on a remote execution node (Server 21 first).
-
-This module is **data and validation only**: it describes a remote run, checks
-that the description cannot point at the wrong directory or an unpinned image,
-and offers a mock runner. Nothing here opens a socket, spawns ssh, or calls
-Docker — that is a separate, deliberately unimplemented step.
-
-Facts this contract is built on (see
-``docs/REAL-Agent-Remote-Workspace-Debug-Audit.md``):
-
-* the standard image is ``registry.reallab.org.cn/thu-real/rmc`` and its digest
-  is not yet verified, so **a tag alone is never enough** for a recorded run;
-* the audit found CI job tokens inside ``/tmp/builds/**/.git/config``, so the
-  runner build directories are forbidden paths for the Agent;
-* Server 21's ``/`` has ~79 GB free while ``/home/workspace`` has ~1.6 TB, so
-  build output must never land on the root filesystem.
-"""
+"""Pinned-image and path contracts for compute task descriptions."""
 
 from __future__ import annotations
 
@@ -161,6 +145,7 @@ class NodePolicy:
     address: str
     workspace_root: str
     forbidden_prefixes: tuple[str, ...] = ()
+    # Legacy serialized node policies may omit these fields. Keep their wire defaults.
     max_concurrent: int = 1
     max_cpus: float = 16.0
     max_memory_mb: int = 32768
@@ -195,25 +180,6 @@ class NodePolicy:
             "max_memory_mb": self.max_memory_mb,
             "max_timeout_seconds": self.max_timeout_seconds,
         }
-
-
-#: Server 21 as audited on 2026-11-15. ``/`` had ~79 GB free, so everything the
-#: Agent writes lives under ``/home/workspace`` (~1.6 TB free).
-SERVER_21 = NodePolicy(
-    name="server21",
-    address="192.168.9.21",
-    workspace_root="/home/workspace/real-agent",
-    forbidden_prefixes=(
-        "/tmp/builds",                 # Docker Runner build dirs (contain glcbt- tokens)
-        "/home/gitlab-runner",         # Runner home: builds, RMC_DATA, keys
-        "/home/workspace/databackup",  # GitLab backups
-        "/home/workspace_bak",
-    ),
-    max_concurrent=1,
-    max_cpus=16.0,
-    max_memory_mb=32768,
-    max_timeout_seconds=3600.0,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +330,8 @@ class BuildSpec:
 
 @dataclass(frozen=True)
 class ResourceLimits:
+    """Legacy request defaults used when reconstructing stored task fingerprints."""
+
     cpus: float = 8.0
     memory_mb: int = 16384
     pids: int = 512

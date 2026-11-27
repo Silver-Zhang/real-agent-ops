@@ -12,6 +12,8 @@ from .agent_backend import backend_for
 
 
 WORKER_TIMEOUT_EXIT = 124
+# Requests written before Control supplied a monotonic deadline used a five-minute timeout.
+LEGACY_REQUEST_TIMEOUT_SECONDS = 5 * 60
 
 
 class WorkerTerminated(Exception):
@@ -172,7 +174,7 @@ def main():
     try:
         control = Path(os.environ.get("RA_CONTROL", "/control"))
         spec = json.loads((control / "request.json").read_text())
-        deadline = spec.get("deadline_monotonic", time.monotonic() + 300)
+        deadline = spec.get("deadline_monotonic", time.monotonic() + LEGACY_REQUEST_TIMEOUT_SECONDS)
         os.environ["RA_JOB_DEADLINE"] = str(deadline) if deadline is not None else "unlimited"
         report("REQUEST_LOADED")
         stage = "git"

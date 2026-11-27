@@ -12,6 +12,10 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from real_agent.deployment import SETTINGS, SITE
 
 if __package__:
     from .import_task_history import import_history
@@ -20,9 +24,9 @@ else:
 
 UNITS = ("real-agent.service", "real-agent-pilot.service", "real-agent-compute-r3.service",
          "real-agent-control.service", "real-agent-runtime.service", "real-agent-worker-launch.socket")
-CONTROL = Path("/data/real-agent-control")
-RUNTIME = Path("/data/real-agent-runtime")
-MOCK_DB = Path("/srv/real-agent/db/agent.sqlite3")
+CONTROL = Path(SETTINGS["CONTROL_HOME"])
+RUNTIME = Path(SETTINGS["RUNTIME_HOME"])
+MOCK_DB = Path(SETTINGS["LEGACY_MOCK_DB"])
 STAMP = ".single-workspace-cutover.json"
 
 
@@ -112,11 +116,12 @@ def database(path):
     return closing(sqlite3.connect(path.resolve(strict=True).as_uri() + "?mode=ro", uri=True))
 
 
-def quiet_control(root):
+def quiet_control(root, allowed_notes=()):
     with database(root / "database/agent.sqlite3") as db:
         require(db.execute("PRAGMA quick_check").fetchone() == ("ok",), "Control database integrity")
         unsettled = db.execute("""SELECT note_id,state FROM tasks WHERE state NOT IN ('replied','simulated','failed')""")
-        require(all(row == (51339, "needs_review") for row in unsettled), "unfinished delivery or task")
+        require(all(state == "needs_review" and note_id in allowed_notes for note_id, state in unsettled),
+                "unfinished delivery or task")
         if "send_target" in {r[1] for r in db.execute("PRAGMA table_info(tasks)")}:
             require(not db.execute("SELECT 1 FROM tasks WHERE send_target IS NOT NULL LIMIT 1").fetchone(),
                     "unconfirmed delivery")
@@ -167,7 +172,7 @@ def archive_mock(root, source):
     return archive
 
 
-def move_state(action, role, old, new, mock_db=None):
+def move_state(action, role, old, new, mock_db=None, *, allowed_notes=()):
     require(old.exists() != new.exists() and not old.is_symlink() and not new.is_symlink(),
             "expected exactly one original or migrated state directory")
     current = old if old.exists() else new
@@ -179,7 +184,7 @@ def move_state(action, role, old, new, mock_db=None):
         require(prior.get("inode") == token and prior.get("role") == role, "cutover marker mismatch")
     if current == new:
         require(prior is not None, "existing destination has no matching cutover marker")
-    check = quiet_control if role == "control" else quiet_runtime
+    check = (lambda root: quiet_control(root, allowed_notes)) if role == "control" else quiet_runtime
     check(current)
     if role == "control" and action != "rollback":
         import_history(mock_db, current / "database/agent.sqlite3")
@@ -221,17 +226,20 @@ def main():
     p.add_argument("action", choices=("check","apply","rollback"))
     p.add_argument("role", choices=("control","runtime"))
     p.add_argument("--host", required=True, help="expected short name of the approved host")
+    p.add_argument("--allow-unsettled-note", type=int, action="append", default=[],
+                   help="explicitly approved needs_review note ID (repeatable)")
     args = p.parse_args()
     try:
-        require(socket.gethostname().split(".")[0] == args.host, "requested hostname does not match this host")
+        require(socket.gethostname().split(".")[0] == args.host == SITE["hostname"], "requested hostname does not match this host")
         role = args.role
-        uid, gid = (997,983) if role == "control" else (994,981)
-        require((os.getuid(), os.getgid()) == (uid, gid), f"run as real-agent-{role}")
+        uid, gid = (int(SETTINGS[f"{role.upper()}_{key}"]) for key in ("UID", "GID"))
+        require((os.getuid(), os.getgid()) == (uid, gid), f"run as {SETTINGS[role.upper() + '_USER']}")
         os.umask(0o077)
         if args.action != "check":
             stopped()
         if role == "control":
-            move_state(args.action, role, CONTROL / "r3", CONTROL / "state", MOCK_DB)
+            move_state(args.action, role, CONTROL / "r3", CONTROL / "state", MOCK_DB,
+                       allowed_notes=args.allow_unsettled_note)
         else:
             move_state(args.action, role, RUNTIME / "compute-r3-home", RUNTIME / "runtime-state")
         print(f"{role} {args.action}: verified")

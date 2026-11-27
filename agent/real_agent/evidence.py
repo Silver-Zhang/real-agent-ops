@@ -9,7 +9,6 @@ from __future__ import annotations
 import base64
 from contextlib import nullcontext
 import hashlib
-import io
 import json
 import os
 import re
@@ -25,11 +24,11 @@ from .handoff import SourceTarInfo, export_source, source_members, source_name, 
 from .source_limits import WORKER_INLINE_PATCH_BYTES, check_source_profile
 from .workspace import SnapshotRef
 from .local_runtime import _write_json
-from .storage import available_storage, tree_bytes
+from .storage import StoragePolicy, available_storage, tree_bytes
 
 MAX_PATCH_BYTES = 1024**2
 MAX_MANIFEST_BYTES = 1024**2
-MAX_JOB_BYTES = 128 * 1024**2
+
 archive_lock = threading.Lock()
 # Serialize the disk-heavy part of evidence preparation across Worker tasks.
 capture_lock = threading.RLock()
@@ -332,8 +331,12 @@ def _freeze_files(cache, repo, identity, directory, snapshot, raw, patch, baseli
     encoded = json.dumps(manifest, sort_keys=True, allow_nan=False).encode()
     if not isolated_objects and len(encoded) > MAX_MANIFEST_BYTES:
         raise ValueError("manifest exceeds evidence limit")
-    if not isolated_objects and tree_bytes(directory, 100000) + _size(raw) + patch_size + len(encoded) > MAX_JOB_BYTES:
-        raise ValueError("job evidence budget exceeded")
+    if not isolated_objects:
+        policy = StoragePolicy()
+        needed = _size(raw) + patch_size + len(encoded)
+        if needed > available_storage(directory) or (policy.task_bytes is not None and
+                tree_bytes(directory, policy.max_entries) + needed > policy.task_bytes):
+            raise ValueError("job evidence budget exceeded")
     if isolated_objects:
         with archive_lock:
             os.link(_archive_object(directory.parent, raw), directory / "source.tar", follow_symlinks=False)
