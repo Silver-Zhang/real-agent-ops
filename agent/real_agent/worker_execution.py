@@ -406,7 +406,7 @@ class WorkerExecutor:
         if self.query_only:
             return {"base": self.baseline.mr.head_sha, "goal": "\n".join(lines[1:]),
                     "adapter": self.default_adapter, "initialize": False, "query_only": True,
-                    "previous_notes": context_data.get("previous_notes", [])}, "temporary", None
+                    "previous_notes": context_data.get("previous_notes", [])}, "temporary"
         header_lines = []
         prefixes = ("continue-note: ", "compute-mode: ", "agent-adapter: ")
         while lines and lines[0].startswith(prefixes):
@@ -420,12 +420,12 @@ class WorkerExecutor:
         base = self.baseline.mr.head_sha
         previous_base = None
         workspace_update = {}
+        adopted = False
         if existing is not None:
             note = existing["note"]
             if type(note) is not int or note <= 0:
                 raise WorkerAdmissionError("slot_or_policy_invalid")
-            if ("workspace_predecessor" in context_data and context_data["workspace_predecessor"] != note
-                    or "continue-note" in headers and str(note) != headers["continue-note"]):
+            if "continue-note" in headers and str(note) != headers["continue-note"]:
                 reason = "baseline_changed" if existing["base"] != base else "workspace_predecessor_mismatch"
                 raise WorkerAdmissionError(reason)
             previous = self.jobs / f"note-{note}" / "state.json"
@@ -438,33 +438,46 @@ class WorkerExecutor:
                 except (OSError, ValueError):
                     old = {}
                 binding = existing.get("baseline")
-                if binding is None and old:
-                    if (old["status"] != "completed" or old.get("result", {}).get("metadata", {}).get("workspace_verified") is not True
-                            or old.get("evidence_source") not in (None, "worker")):
-                        raise ValueError("prior note does not identify a Worker tree")
+                if (binding is None and old.get("status") == "completed"
+                        and ((old.get("result") or {}).get("metadata") or {}).get("workspace_verified") is True
+                        and old.get("evidence_source") in (None, "worker")):
                     binding = old["request"]["baseline"]
                 prior = MergeRequestBaseline(**binding) if binding is not None else current
                 if (prior.project_id, prior.iid, prior.head_sha) != (current.project_id, current.iid, existing["base"]):
                     raise ValueError("workspace baseline cannot be established")
                 if (prior.source_project_id, prior.source_branch) != (current.source_project_id, current.source_branch):
                     raise WorkerAdmissionError("baseline_changed")
-                prior_profile = existing.get("source_profile", old.get("source_profile", self.source_profile))
-                pins = None if prior_profile == "default" else evidence.gitlinks_at(
-                    self.baseline.cache, self.baseline.repo, prior.head_sha, source_profile=prior_profile)
-                with evidence.capture_lock, tempfile.TemporaryFile(dir=self.jobs) as archive:
-                    source_digest = evidence.sha(self._capture(profile=prior_profile, gitlinks=pins,
-                                                             base=prior.head_sha, output=archive))
+                if binding is None:
+                    if "continue-note" in headers:
+                        raise ValueError("explicit continuation requires verified prior evidence")
+                    self.verify_current_checkout()
+                    adopted = True
+                else:
+                    prior_profile = existing.get("source_profile", old.get("source_profile", self.source_profile))
+                    pins = None if prior_profile == "default" else evidence.gitlinks_at(
+                        self.baseline.cache, self.baseline.repo, prior.head_sha, source_profile=prior_profile)
+                    with evidence.capture_lock, tempfile.TemporaryFile(dir=self.jobs) as archive:
+                        source_digest = evidence.sha(self._capture(profile=prior_profile, gitlinks=pins,
+                                                                 base=prior.head_sha, output=archive))
+                    digest = existing.get("source_sha256") or (old.get("evidence") or {}).get("source_sha256")
+                    if not digest or source_digest != digest:
+                        workspace_update["preexisting_source_changes"] = (
+                            "Treat the existing files as the starting state. Distinguish earlier changes from your own edits."
+                            if digest else "The last source snapshot is unavailable. Inspect existing changes before editing.")
             except WorkerAdmissionError:
                 raise
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
                 raise WorkerAdmissionError("prior_evidence_unverified") from None
-            digest = existing.get("source_sha256") or (old.get("evidence") or {}).get("source_sha256")
-            if not digest or source_digest != digest:
-                workspace_update["preexisting_source_changes"] = (
-                    "Treat the existing files as the starting state. Distinguish earlier changes from your own edits."
-                    if digest else "The last source snapshot is unavailable. Inspect existing changes before editing.")
             previous_base = prior.head_sha if prior.head_sha != base else None
-        elif context_data.get("workspace_predecessor") or "continue-note" in headers or (self.src is not None and any(self.src.iterdir())):
+        elif "continue-note" in headers:
+            raise WorkerAdmissionError("unknown_workspace_ancestry")
+        elif self.src is not None and any(self.src.iterdir()):
+            try:
+                self.verify_current_checkout()
+                adopted = True
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                raise WorkerAdmissionError("unknown_workspace_ancestry") from None
+        elif context_data.get("workspace_predecessor"):
             raise WorkerAdmissionError("unknown_workspace_ancestry")
         mode = headers.get("compute-mode", "temporary")
         if mode not in MODES or self.temporary_only and mode != "temporary":
@@ -473,9 +486,9 @@ class WorkerExecutor:
         if adapter not in self.adapters:
             raise WorkerAdmissionError("backend_not_authorized")
         session = context_data.get("discussion_session")
-        if not session or session.get("previous_adapter") != adapter or not session.get("session"):
+        if adopted or not session or session.get("previous_adapter") != adapter or not session.get("session"):
             session = None
-        spec = {"base": base, "goal": goal, "adapter": adapter, "initialize": existing is None,
+        spec = {"base": base, "goal": goal, "adapter": adapter, "initialize": existing is None and not adopted,
                 "previous_notes": context_data.get("previous_notes", []), "continuation": session}
         if context_data.get("discussion_history_incomplete"):
             spec["discussion_history_incomplete"] = True
@@ -493,13 +506,22 @@ class WorkerExecutor:
             spec["merge_request"] = {"source_project_id": mr.source_project_id, "source_branch": mr.source_branch,
                                      "head_sha": base, "base_sha": mr.base_sha, "start_sha": mr.start_sha,
                                      "target_branch": mr.target_branch}
-        return spec, mode, existing
+        return spec, mode
 
-    def _capture(self, *, profile=None, gitlinks=None, base=None, advance=None, output=None):
+    def verify_current_checkout(self):
+        """Validate a quiet checkout against GitLab when older local evidence is incomplete."""
+        base = self.baseline.mr.head_sha
+        entries, gitlinks = evidence.baseline_tree(self.baseline.cache, self.baseline.repo, base, self.source_profile)
+        with evidence.capture_lock, tempfile.TemporaryFile(dir=self.jobs) as archive:
+            self._capture(clean=True, gitlinks=gitlinks, output=archive)
+            if not evidence.matches_baseline(archive, entries, gitlinks, self.source_profile, base):
+                raise ValueError("workspace differs from confirmed GitLab source")
+
+    def _capture(self, *, profile=None, gitlinks=None, base=None, advance=None, clean=False, output=None):
         profile = profile or self.source_profile
         return stable_capture(self.src, expected=self.source_identity, source_profile=profile,
                               gitlinks=(self.gitlinks if gitlinks is None else gitlinks) if profile != "default" else None,
-                              git_dir=self.baseline.repo, base_sha=base or self.baseline.mr.head_sha, advance=advance,
+                              git_dir=self.baseline.repo, base_sha=base or self.baseline.mr.head_sha, advance=advance, clean=clean,
                               output=output)
 
     def capture_source(self):
@@ -569,7 +591,7 @@ class WorkerExecutor:
                                        metadata={"cleanup_blocked": True, "cleanup_failures": ["worker-setup"]})
             info = source.stat()
             self.source_identity = (info.st_dev, info.st_ino)
-            spec, mode, existing = self.policy(context, control)
+            spec, mode = self.policy(context, control)
             if self.model_limits:
                 spec["model_limits"] = self.model_limits
             if self.repair_build:
@@ -600,10 +622,10 @@ class WorkerExecutor:
         try:
             if stdout_path.exists() or stderr_path.exists():
                 raise ValueError("pending Worker logs require review")
-            if not self.query_only and (existing is None or "advance" in spec):
+            if not self.query_only and (self.initializing or "advance" in spec):
                 release_root = Path(__file__).resolve().parents[1] / "worker-root"
                 shared = source / ".git/objects/shared"
-                if ((existing is None or shared.is_dir()) and isinstance(self.launcher, SystemWorker)
+                if ((self.initializing or shared.is_dir()) and isinstance(self.launcher, SystemWorker)
                         and (release_root / "usr/bin/setfacl").is_file()
                         and source.stat().st_dev == self.baseline.repo.stat().st_dev):
                     spec["object_owner"] = os.getuid()

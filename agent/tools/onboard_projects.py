@@ -179,11 +179,9 @@ def control_environment(*, release=None):
 def require_idle(database):
     uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
-        active = conn.execute("""SELECT 1 FROM tasks WHERE state IN ('queued','running','sending')
-                               OR (state='needs_review' AND send_target IS NOT NULL
-                                   AND reply_note_id IS NULL) LIMIT 1""").fetchone()
+        active = conn.execute("SELECT 1 FROM tasks WHERE state IN ('queued','running','sending') LIMIT 1").fetchone()
     if active:
-        raise ValueError("wait for active tasks and unconfirmed sends before reloading Control")
+        raise ValueError("wait for queued, running or sending tasks before reloading Control")
 
 
 def wait_for_control(health_url):

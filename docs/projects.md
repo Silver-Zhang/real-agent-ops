@@ -14,7 +14,7 @@
    sudo python3 -B "$release/tools/onboard_projects.py" --dry-run "$project_url"
    ```
 
-3. 核对预览中的项目 ID、机器人角色、评论 Hook 和源码配置。确认开放全部 MR 后，等待现有任务和待发送回复结束，再将 `--dry-run` 改为 `--apply`。工具可能修改机器人权限、Webhook、项目目录和 `worker.json`。配置变化时会短暂重启 Control。
+3. 核对预览中的项目 ID、机器人角色、评论 Hook 和源码配置。确认开放全部 MR 后，等待队列、正在执行的任务和正在发送的回复处理完毕，再将 `--dry-run` 改为 `--apply`。工具可能修改机器人权限、Webhook、项目目录和 `worker.json`。配置变化时会短暂重启 Control，旧回复的核对记录继续保留。
 4. 在获准的 MR 用符合条件的账号发一条评论，确认原讨论只收到一次回复。对限制接入的项目，再核对未获准的 MR 或用户未入队。操作失败时，检查已经生效的机器人权限和 Webhook，再重新预览。工具可以复用已创建的角色和 Webhook。
 
 仅开放指定 MR、需要单独指定跨 fork 权限或已有组级 Note Hook 时，先检查当前配置，按项目授权范围处理。批量工具会移除传入项目原有的 `merge_requests` 限制。已配置 `control.allowed_projects` 的站点须同时核对该列表。项目权限由目标项目判定，跨 fork 读取还需该项目显式授权。 [接入工具](../agent/tools/onboard_projects.py)

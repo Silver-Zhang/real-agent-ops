@@ -1043,6 +1043,10 @@ for event in events:
         old_payload = self.retained_note(1, "thread")
         old_receipt = self.store.get_task(1).reply_note_id
         old_archive = self.backend.artifact(1)["evidence"]["source_sha256"]
+        old_review = note_payload(note_id=99, project_id=98, project_path="lab/synthetic", iid=1,
+                                  discussion_id="thread", body="@real-agent old task")
+        self.assertEqual(self.ingress.handle_payload(old_review)[1]["status"], "queued")
+        self.store.mark_needs_review(99, "historic Worker stop unconfirmed")
 
         slot_files(self.source.parent, apply=True)
         self.retained_note(2, "thread", fail=True)
@@ -1062,11 +1066,68 @@ for event in events:
         self.assertEqual((self.source / "main.c").read_text(), "new GitLab version\n")
         self.assertTrue(self.build.exists())
         self.assertEqual(self.store.get_task(1).reply_note_id, old_receipt)
+        self.assertEqual(self.store.get_task(99).state, "needs_review")
+        self.assertEqual(self.store.get_task(99).last_error, "historic Worker stop unconfirmed")
         self.assertEqual(self.backend.artifact(1)["evidence"]["source_sha256"], old_archive)
         self.assertEqual(self.ingress.handle_payload(old_payload)[1]["status"], "duplicate")
         self.backend.recover()
         self.retained_note(4, "thread")
         self.assertEqual(self.backend.status(4)["context_note_ids"], [3])
+
+    def test_legacy_checkout_is_reused_only_if_it_matches_gitlab(self):
+        self.retention_fixture()
+        self.retained_note(1, "thread")
+        pointer = self.control / "workspace.json"
+        old_pointer = json.loads(pointer.read_text())
+        del old_pointer["baseline"]
+        pointer.write_text(json.dumps(old_pointer))
+        journal = self.backend.directory(1) / "state.json"
+        old_job = json.loads(journal.read_text())
+        del old_job["result"]["metadata"]["workspace_verified"]
+        journal.write_text(json.dumps(old_job))
+
+        changed = self.source / "private-untracked"
+        changed.write_text("preserve my edits")
+        self.retained_note(2, "thread", fail=True)
+        self.assertEqual(self.backend.status(2)["result"]["metadata"]["admission_reason"], "prior_evidence_unverified")
+        self.assertEqual(changed.read_text(), "preserve my edits")
+        self.unit.start.assert_called_once_with(self.key)
+        changed.unlink()
+
+        original_checkout = self.source.stat().st_ino
+        self.retained_note(3, "thread")
+        self.assertEqual(self.source.stat().st_ino, original_checkout)
+        self.assertEqual(json.loads(pointer.read_text())["note"], 3)
+        self.assertEqual(json.loads(pointer.read_text())["baseline"]["head_sha"], self.origin.head)
+        self.assertEqual(self.backend.status(3)["result"]["executor_session_id"], "ses_3")
+        self.assertEqual(json.loads(journal.read_text()), old_job)
+
+    def test_lost_reply_receipt_does_not_block_the_next_task_or_rewind_its_workspace(self):
+        self.retention_fixture()
+        send = self.consumer._post_reply
+        self.consumer._post_reply = mock.Mock(side_effect=[TimeoutError("lost receipt"), 1002])
+        pending = note_payload(note_id=1, project_id=98, project_path="lab/synthetic", iid=1,
+                               discussion_id="thread", body="@real-agent await receipt")
+        self.assertEqual(self.ingress.handle_payload(pending)[1]["status"], "queued")
+        self.child = """print('{"type":"text","sessionID":"ses_1","part":{"text":"first"}}')
+print('{"type":"step_finish","part":{"reason":"stop"}}')
+"""
+        self.assertTrue(self.consumer.process_one())
+        self.assertEqual(self.store.get_task(1).state, "needs_review")
+        self.assertTrue(self.store.get_task(1).send_target)
+        self.retained_note(2, "thread")
+        self.assertEqual(json.loads((self.control / "workspace.json").read_text())["note"], 2)
+
+        with mock.patch.object(self.consumer.gitlab, "confirmed_reply", return_value=1001):
+            self.consumer.reconcile_deliveries()
+        self.assertEqual(self.store.get_task(1).reply_note_id, 1001)
+        session = self.store.get_session(self.store.get_task(2).session_key)
+        self.assertEqual((session.executor_session_id, session.turns), ("ses_2", 2))
+        self.assertEqual(self.consumer._post_reply.call_count, 2)
+        self.consumer._post_reply = send
+        self.retained_note(3, "thread")
+        self.assertEqual(self.backend.status(3)["context_note_ids"], [1, 2])
+        self.assertEqual(self.backend.status(3)["result"]["executor_session_id"], "ses_2")
 
     def test_missing_repo_rebuild_keeps_build_and_prior_receipt(self):
         self.retention_fixture()
@@ -1786,3 +1847,14 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.assertFalse((directory / "EXECUTION-REVIEW.json").exists())
         self.assertTrue(self.diagnostics())
         self.assertTrue((self.source / ".git").is_dir())
+        self.assertFalse(self.backend.blocked_workspaces)
+        self.backend.recover()
+        self.assertFalse(self.backend.blocked_workspaces)
+        self.unit.activation.call.side_effect = lambda *_args, **_kwargs: self.observed.update(
+            ActiveState="inactive", SubState="dead")
+        self.child = """print('{"type":"text","part":{"text":"next task"}}')
+print('{"type":"step_finish","part":{"reason":"stop"}}')
+"""
+        next_result = self.backend.execute(self.request(2))
+        self.assertEqual(next_result["status"], "succeeded", next_result)
+        self.assertTrue((directory / "EVIDENCE-REVIEW.json").is_file())

@@ -27,6 +27,8 @@ from .worker_baseline import WorkerBaseline
 from .workspace import (GitRepositoryCache, MergeRequestBaseline, WorkspaceBaselineError,
                         WorkspaceGitError, WorkspaceIdentity, WorkspaceManager)
 
+EVIDENCE_FREEZE_FAILED = "evidence freeze unavailable or unconfirmed"
+
 
 def query_logs(directory):
     digests = {}
@@ -145,7 +147,8 @@ class TaskManager:
                             evidence.sync_directory(path.parent)
                 except (OSError, ValueError, RuntimeError, KeyError):
                     pass  # Unconfirmed effects remain fenced for review.
-            if state["status"] == "cleanup_blocked" or self.requires_review(path.parent):
+            if state["status"] == "cleanup_blocked" or self.requires_review(
+                    path.parent, completed=state["status"] == "completed"):
                 if self.repo_cache is not None and task:
                     self.blocked_workspaces.add(identity.key)
                     continue
@@ -168,12 +171,13 @@ class TaskManager:
                 metadata={"publication": state["publication_receipt"]} if state.get("publication_receipt") else {})))
             _write_json(path, state)
 
-    def requires_review(self, directory):
+    def requires_review(self, directory, *, completed=False):
         for marker in directory.glob("*-REVIEW.json"):
             if self.repo_cache is not None and marker.name == "EVIDENCE-REVIEW.json":
                 try:
-                    if json.loads(marker.read_text()).get("reason") == "frozen evidence verification failed":
-                        continue  # Historic artifact read failure from earlier releases.
+                    reason = json.loads(marker.read_text()).get("reason")
+                    if reason == "frozen evidence verification failed" or (completed and reason == EVIDENCE_FREEZE_FAILED):
+                        continue  # A missing historical artifact does not occupy the Worker.
                 except (OSError, ValueError, AttributeError):
                     pass
             return True
@@ -559,6 +563,7 @@ class TaskManager:
                 self.poisoned = True
             blocked = bool(result.metadata.get("cleanup_blocked")) or any((directory / name).exists() for name in
                          ("EXECUTION-REVIEW.json", "BROKER-REVIEW.json", "CLEANUP-REVIEW.json"))
+            had_review = result.metadata.get("review_required")
             try:
                 if blocked: raise ValueError("executor not quiescent")
                 if query_only:
@@ -591,7 +596,7 @@ class TaskManager:
                                                    "evidence_verified": bool(state.get("query_logs")) or state.get("evidence") is not None,
                                                    "workspace_verified": state.get("evidence_source") == "worker"})
             except Exception:
-                state["artifact_error"] = "evidence freeze unavailable or unconfirmed"
+                state["artifact_error"] = EVIDENCE_FREEZE_FAILED
                 result = replace(result, body="", status=ExecutionStatus.FAILED,
                                  error="evidence/cleanup unconfirmed; source and logs retained for review",
                                  metadata={**result.metadata, "evidence_verified": False, "review_required": True,
@@ -623,7 +628,8 @@ class TaskManager:
                 if workspace_confirmed and (directory / "WORKSPACE-REVIEW.json").exists():
                     (directory / "WORKSPACE-REVIEW.json").unlink()
                     evidence.sync_directory(directory)
-                if poisoned or any(directory.glob("*-REVIEW.json")):
+                if blocked or had_review or self.requires_review(directory, completed=True) or (
+                        self.repo_cache is None and poisoned):
                     self.restrict_workspace(identity.key)
                 elif self.repo_cache is None:
                     self.poisoned = any(self.jobs.glob("*/*-REVIEW.json"))

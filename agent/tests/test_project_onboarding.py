@@ -186,17 +186,19 @@ class ProjectOnboardingTests(unittest.TestCase):
             enroll.wait_for_control(HEALTH_URL)
         request.assert_called_once_with("GET", HEALTH_URL, {}, b"", 2)
 
-    def test_unconfirmed_send_blocks_reload_but_confirmed_failure_does_not(self):
+    def test_only_active_work_blocks_reload(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "tasks.sqlite3"
             with sqlite3.connect(database) as connection:
                 connection.execute("CREATE TABLE tasks (state TEXT, send_target TEXT, reply_note_id INTEGER)")
-                connection.execute("INSERT INTO tasks VALUES ('needs_review', 'failed', 51494)")
+                connection.execute("INSERT INTO tasks VALUES ('needs_review', 'failed', NULL)")
             enroll.require_idle(database)
-            with sqlite3.connect(database) as connection:
-                connection.execute("UPDATE tasks SET reply_note_id = NULL")
-            with self.assertRaisesRegex(ValueError, "unconfirmed sends"):
-                enroll.require_idle(database)
+            for state in ("queued", "running", "sending"):
+                with self.subTest(state=state):
+                    with sqlite3.connect(database) as connection:
+                        connection.execute("UPDATE tasks SET state = ?", (state,))
+                    with self.assertRaisesRegex(ValueError, "queued, running or sending"):
+                        enroll.require_idle(database)
 
     def test_batch_apply_activates_once_and_repeated_apply_keeps_control_running(self):
         gitlab = GitLabFixture()

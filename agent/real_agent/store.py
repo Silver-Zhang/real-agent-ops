@@ -315,12 +315,11 @@ class Store:
                                  (note_id, key)).fetchone()
                     or conn.execute("SELECT 1 FROM workspace_cleanup WHERE workspace_key=?", (key,)).fetchone()
                     or conn.execute("""SELECT 1 FROM tasks WHERE workspace_key=? AND note_id<>?
-                                      AND (state IN ('running','sending','needs_review')
-                                           OR (send_target IS NOT NULL AND reply_note_id IS NULL))""",
+                                      AND state IN ('running','sending')""",
                                     (key, note_id)).fetchone()):
                 return False
             conn.execute("""UPDATE tasks SET workspace_retired=1 WHERE workspace_key=? AND note_id<>?
-                            AND state IN ('replied','simulated','failed')""", (key, note_id))
+                            AND state IN ('replied','simulated','failed','needs_review')""", (key, note_id))
             conn.execute("DELETE FROM sessions WHERE session_key=? OR session_key IN "
                          "(SELECT session_key FROM tasks WHERE workspace_key=?)", (key, key))
             conn.commit()
@@ -402,8 +401,7 @@ class Store:
                 row = conn.execute(
                     "SELECT * FROM tasks t WHERE state = ? AND (? IS NULL OR t.project_id=?) AND NOT EXISTS (SELECT 1 FROM workspace_cleanup c "
                     "WHERE c.workspace_key=t.workspace_key AND c.retiring<>?) AND NOT EXISTS (SELECT 1 FROM tasks busy "
-                    "WHERE busy.workspace_key = t.workspace_key AND (busy.state IN ('running','sending') OR "
-                    "(busy.state='needs_review' AND busy.send_target IS NOT NULL AND busy.reply_note_id IS NULL))) "
+                    "WHERE busy.workspace_key = t.workspace_key AND busy.state IN ('running','sending')) "
                     "ORDER BY note_id LIMIT 1",
                     (STATE_QUEUED, project_id, project_id, MR_CLEANUP_COMPLETE),
                 ).fetchone()
@@ -544,7 +542,7 @@ class Store:
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT session_key, project_id, noteable_type, noteable_iid, send_target "
+                "SELECT session_key, project_id, noteable_type, noteable_iid, send_target, started_at, workspace_retired "
                 "FROM tasks WHERE note_id = ?",
                 (note_id,),
             ).fetchone()
@@ -564,10 +562,14 @@ class Store:
                 conn.execute("ROLLBACK")
                 return False
 
-            if target != STATE_REPLIED:
+            if target != STATE_REPLIED or row["workspace_retired"]:
                 conn.execute("COMMIT")
                 return True
 
+            if reconciled and conn.execute("""SELECT 1 FROM tasks WHERE session_key=? AND state='replied'
+                                              AND workspace_retired=0 AND (started_at,note_id)>(?,?) LIMIT 1""",
+                                           (row["session_key"], row["started_at"], note_id)).fetchone():
+                executor_session_id = None  # A late receipt must not replace a newer conversation.
             conn.execute(
                 "INSERT OR IGNORE INTO sessions "
                 "(session_key, project_id, noteable_type, noteable_iid, turns, "
@@ -660,7 +662,7 @@ class Store:
     # -- context ----------------------------------------------------------
 
     def prior_notes(self, task: Task) -> tuple[tuple[int, ...], int | None]:
-        """Confirmed discussion turns and the independent last successful MR workspace."""
+        """Confirmed discussion turns and the latest verified MR workspace."""
         conn = self._connect()
         scope = (task.project_id, task.noteable_type, task.noteable_iid)
         try:
@@ -670,8 +672,8 @@ class Store:
                    AND json_extract(result_json, '$.history_source') IS NULL
                    AND workspace_retired=0 AND materials_expired_at IS NULL
                    AND (state IN ('replied','simulated') OR
-                       (state='failed' AND json_extract(result_json, '$.workspace_verified')=1))
-                   ORDER BY finished_at DESC, note_id DESC LIMIT 1""",
+                       (state IN ('failed','sending','needs_review') AND json_extract(result_json, '$.workspace_verified')=1))
+                   ORDER BY COALESCE(started_at,finished_at,created_at) DESC, note_id DESC LIMIT 1""",
                 scope).fetchone()
             turns = conn.execute(
                 """SELECT note_id FROM tasks WHERE project_id=? AND noteable_type=? AND noteable_iid=?
@@ -679,7 +681,7 @@ class Store:
                    AND workspace_retired=0 AND context_expired_at IS NULL AND materials_expired_at IS NULL
                    AND discussion_id=? AND (state='replied' OR (state='simulated' AND ?='dry_run')
                        OR (state='failed' AND json_extract(result_json, '$.workspace_verified')=1))
-                   ORDER BY finished_at DESC, note_id DESC LIMIT 2""",
+                   ORDER BY COALESCE(started_at,finished_at,created_at) DESC, note_id DESC LIMIT 2""",
                 (*scope, task.discussion_id, task.mode)).fetchall()
             return tuple(row["note_id"] for row in reversed(turns)), workspace["note_id"] if workspace else None
         finally:
