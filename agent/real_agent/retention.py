@@ -13,14 +13,14 @@ from .deployment import SITE, SETTINGS, CONTROL_STATE, ENV_KEY, control_uid, mr_
 from .local_runtime import _write_json
 from .retention_files import rotate_service_log, slot_files
 from .runtime_socket import RuntimeClient, RuntimeServer
-from .store import utc_now
+from .store import ACTIVE_STATES, MR_CLEANUP_COMPLETE as CLEANED, utc_now
 from .workspace import MergeRequestBaseline
 
 SOCKET = Path(SETTINGS["RETENTION_SOCKET"])
 SERVICE_LOG_DAYS = SITE["control"]["service_log_days"]
 # The existing SQLite guard also blocks claim_next(). Phase 1 is the durable
-# point of no return. A reopen after that point waits for a clean rebuild.
-REQUESTED, DRAINING, RETIRING, CLEANED = -1, 0, 1, 2
+# point of no return. New tasks wait for a clean rebuild during retirement.
+REQUESTED, DRAINING, RETIRING = -1, 0, 1
 FAILURES = (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError)
 LOGGER = logging.getLogger(__name__)
 
@@ -71,9 +71,7 @@ class Retention:
 
     def watch(self):
         with closing(self.store._connect()) as db:
-            resume = db.execute("""SELECT c.workspace_key FROM workspace_cleanup c WHERE retiring<>?
-                                   OR EXISTS (SELECT 1 FROM tasks t WHERE t.workspace_key=c.workspace_key
-                                              AND t.state='queued')""", (CLEANED,)).fetchall()
+            resume = db.execute("SELECT workspace_key FROM workspace_cleanup WHERE retiring<>?", (CLEANED,)).fetchall()
         for row in resume:
             pid, _, iid = row["workspace_key"].split(":")
             self.notify(int(pid), int(iid))
@@ -129,9 +127,20 @@ class Retention:
                        "(SELECT session_key FROM tasks WHERE workspace_key=?)", (workspace, workspace))
             db.execute("DELETE FROM workspaces WHERE workspace_key=?", (workspace,))
             db.execute("UPDATE workspace_cleanup SET retiring=? WHERE workspace_key=?", (CLEANED, workspace))
-            waiting = db.execute("SELECT 1 FROM tasks WHERE workspace_key=? AND state='queued'", (workspace,)).fetchone()
             db.commit()
-        return bool(waiting)
+
+    def begin_idle_retirement(self, workspace):
+        # Serialize the last idle check with claim_next() and note enqueue.
+        with closing(self.store._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM tasks WHERE workspace_key=? AND state IN (?,?,?) LIMIT 1",
+                          (workspace, *ACTIVE_STATES)).fetchone():
+                db.rollback()
+                return False
+            db.execute("""INSERT INTO workspace_cleanup (workspace_key,retiring) VALUES (?,?)
+                          ON CONFLICT(workspace_key) DO UPDATE SET retiring=excluded.retiring""", (workspace, RETIRING))
+            db.commit()
+        return True
 
     def journals(self, rows):
         states = {}
@@ -225,6 +234,7 @@ class Retention:
         item = {"project": pid, "mr": iid}
         try:
             phase = self.phase(workspace)
+            requested_close = phase in (REQUESTED, DRAINING)
             observed = utc_now()
             if phase != RETIRING:
                 reason = self.confirmed_state(pid, iid, workspace, apply)
@@ -232,10 +242,12 @@ class Retention:
                     return {**item, "skip": reason}
                 if phase == CLEANED and not self.rows(workspace):
                     return {**item, "skip": "MR already cleaned"}
-                if apply:
+                if apply and requested_close:
                     self.drain(workspace, observed, DRAINING)
 
             rows = self.rows(workspace)
+            if phase != RETIRING and not requested_close and any(row["state"] in ACTIVE_STATES for row in rows):
+                return {**item, "skip": "MR still has queued, running or sending tasks"}
             running = [row for row in rows if row["state"] == "running"]
             sending = [row for row in rows if row["state"] == "sending"]
             if running and apply:
@@ -261,9 +273,10 @@ class Retention:
                 reason = self.confirmed_state(pid, iid, workspace, apply)
                 if reason:
                     return {**item, "skip": reason}
-                # Keep notes that arrived during the checks queued. On reopen
-                # they can resume only after the whole old slot is gone.
-                self.drain(workspace, observed, RETIRING)
+                if requested_close:
+                    self.drain(workspace, observed, RETIRING)
+                elif not self.begin_idle_retirement(workspace):
+                    return {**item, "skip": "MR acquired new work during the cleanup checks"}
             removed = self.runtime("workspace", key=key, apply=True)
             if removed.get("skip"):
                 return {**item, "skip": removed["skip"]}
@@ -277,8 +290,7 @@ class Retention:
                     self.store.record_kept_results(workspace, note, kept)
                 self.compact(row, states.get(note), observed, kept)
             self.manager.blocked_workspaces.discard(workspace)
-            if self.finish(workspace, observed):
-                self.notify(pid, iid)
+            self.finish(workspace, observed)
             return {**preview, "applied": True}
         except FAILURES as exc:
             return {**item, "skip": "cleanup requires retry or operator review", "error": type(exc).__name__}

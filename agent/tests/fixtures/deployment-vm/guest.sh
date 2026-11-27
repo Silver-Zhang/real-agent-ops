@@ -390,6 +390,14 @@ MERGE
     test "$(cat "$result")" = 29
     test "$(cat "$retry_result")" = 29
     echo RA_KEEP_MERGE_WEBHOOK=ok
+    note 113 3 query
+    test -d "$WORKER_WORKSPACES/496/mr-3"
+    test ! -e "$clean/.git"
+    systemctl start real-agent-retention.service
+    test ! -e "$WORKER_WORKSPACES/496/mr-3"
+    test "$(cat "$result")" = 29
+    test "$(cat "$retry_result")" = 29
+    echo RA_REHEARSAL_POST_MERGE_QUERY_AND_SWEEP=ok
     echo RA_REHEARSAL_RETENTION=ok
 fi
 real-agent-deploy dispatch all
@@ -416,7 +424,7 @@ with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3
     rows = db.execute("SELECT note_id, reply_note_id FROM tasks ORDER BY reply_note_id").fetchall()
     notes = [101, 102, 104, 105, 106, 110]
     if __import__("pathlib").Path("/fixture/compute").is_dir():
-        notes += [107, 108, 111, 112, 109]
+        notes += [107, 108, 111, 112, 109, 113]
         for n in (111, 112):
             receipt = json.loads(db.execute("SELECT result_json FROM tasks WHERE note_id=?", (n,)).fetchone()[0])
             assert receipt["kept_results"] == [f"results/496/mr-3/note-{n}/tally.csv"], receipt

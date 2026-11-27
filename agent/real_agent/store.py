@@ -30,6 +30,7 @@ STATE_FAILED = "failed"
 STATE_NEEDS_REVIEW = "needs_review"
 
 ACTIVE_STATES = (STATE_QUEUED, STATE_RUNNING, STATE_SENDING)
+MR_CLEANUP_COMPLETE = 2
 
 
 def utc_now() -> str:
@@ -300,7 +301,8 @@ class Store:
     def mr_cleanup_pending(self, key: str) -> bool:
         conn = self._connect()
         try:
-            return conn.execute("SELECT 1 FROM workspace_cleanup WHERE workspace_key=?", (key,)).fetchone() is not None
+            return conn.execute("SELECT 1 FROM workspace_cleanup WHERE workspace_key=? AND retiring<>?",
+                                (key, MR_CLEANUP_COMPLETE)).fetchone() is not None
         finally:
             conn.close()
 
@@ -399,11 +401,11 @@ class Store:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     "SELECT * FROM tasks t WHERE state = ? AND (? IS NULL OR t.project_id=?) AND NOT EXISTS (SELECT 1 FROM workspace_cleanup c "
-                    "WHERE c.workspace_key=t.workspace_key) AND NOT EXISTS (SELECT 1 FROM tasks busy "
+                    "WHERE c.workspace_key=t.workspace_key AND c.retiring<>?) AND NOT EXISTS (SELECT 1 FROM tasks busy "
                     "WHERE busy.workspace_key = t.workspace_key AND (busy.state IN ('running','sending') OR "
                     "(busy.state='needs_review' AND busy.send_target IS NOT NULL AND busy.reply_note_id IS NULL))) "
                     "ORDER BY note_id LIMIT 1",
-                    (STATE_QUEUED, project_id, project_id),
+                    (STATE_QUEUED, project_id, project_id, MR_CLEANUP_COMPLETE),
                 ).fetchone()
                 if row is None:
                     conn.execute("COMMIT")
@@ -507,8 +509,8 @@ class Store:
                                    WHERE note_id=? AND state='needs_review' AND send_rejected=1
                                    AND send_target IS NOT NULL AND reply_note_id IS NULL
                                    AND NOT EXISTS (SELECT 1 FROM workspace_cleanup c
-                                                   WHERE c.workspace_key=tasks.workspace_key)""",
-                                (utc_now(), note_id)).rowcount == 1
+                                                   WHERE c.workspace_key=tasks.workspace_key AND c.retiring<>?)""",
+                                (utc_now(), note_id, MR_CLEANUP_COMPLETE)).rowcount == 1
         finally:
             conn.close()
 

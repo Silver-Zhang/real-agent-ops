@@ -1340,7 +1340,7 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.assertEqual(self.store.get_task(1).reply_note_id, receipt)
         self.assertEqual(self.store.get_task(1).body, "")
         self.assertEqual(self.ingress.handle_payload(payload)[1]["status"], "duplicate")
-        self.assertIsNone(self.store.claim_next(3))  # closed guard until the reopen is verified
+        self.assertFalse(self.store.mr_cleanup_pending(self.identity().key))
         self.retention.run(project=98, mr=1, apply=True)
         self.origin.commit({"main.c": "new baseline after reopening\n"})
         self.origin.push()
@@ -1351,6 +1351,31 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.assertEqual(self.mr_hook("close")[1]["status"], "queued")
         self.assertIn("MR is open", self.retention.run(project=98, mr=1, apply=True)["items"][0]["skip"])
         self.assertTrue(self.backend.artifact(2))
+
+    def test_periodic_cleanup_preserves_post_merge_tasks_and_can_run_again(self):
+        self.retention_fixture()
+        self.retained_note(1, "thread")
+        receipt = self.store.get_task(1).reply_note_id
+        self.metadata.merge_request_state.return_value = "merged"
+        first = self.retention.run(project=98, mr=1, apply=True)["items"][0]
+        self.assertTrue(first["applied"], first)
+        self.assertFalse(self.source.exists())
+
+        payload = note_payload(note_id=2, project_id=98, project_path="lab/synthetic", iid=1,
+                               discussion_id="thread", body="@real-agent summarize the merged MR")
+        self.assertEqual(self.ingress.handle_payload(payload)[1]["status"], "queued")
+        during = self.retention.run(project=98, mr=1, apply=True)["items"][0]
+        self.assertIn("queued", during["skip"])
+        self.assertEqual(self.store.get_task(2).state, "queued")
+        self.assertTrue(self.consumer.process_one())
+        self.assertEqual(self.store.get_task(2).state, "replied")
+        self.assertTrue(self.source.exists())
+
+        second = self.retention.run(project=98, mr=1, apply=True)["items"][0]
+        self.assertTrue(second["applied"], second)
+        self.assertFalse(self.source.exists())
+        self.assertEqual(self.store.get_task(1).reply_note_id, receipt)
+        self.assertIsNotNone(self.store.get_task(2).reply_note_id)
 
     def test_close_clears_pending_review_and_uncommitted_files_and_keeps_receipts(self):
         self.retention_fixture()
