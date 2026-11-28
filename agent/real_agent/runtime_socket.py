@@ -40,24 +40,16 @@ def _read_exact(connection, count):
     return bytes(output)
 
 
-def receive(connection, max_frame=MAX_FRAME, *, allow_model_frame=False):
+def receive(connection, max_frame=MAX_FRAME):
     count = struct.unpack("!I", _read_exact(connection, 4))[0]
-    # A zero prefix cannot represent a JSON message. Use it to indicate
-    # model traffic on an authenticated task socket.
-    model_frame = allow_model_frame and count == 0
-    if model_frame:
-        count = struct.unpack("!I", _read_exact(connection, 4))[0]
-    elif count > max_frame:
+    if count > max_frame:
         raise RuntimeRejected("frame too large")
-    value = json.loads(_read_exact(connection, count))
-    if model_frame and (not isinstance(value, dict) or value.get("kind") != "provider"):
-        raise RuntimeRejected("invalid model frame")
-    return value
+    return json.loads(_read_exact(connection, count))
 
 
 def send(connection, value, max_frame=MAX_FRAME):
     raw = json.dumps(value, allow_nan=False).encode()
-    if max_frame is not None and len(raw) > max_frame:
+    if len(raw) > max_frame:
         raise RuntimeRejected("frame too large")
     connection.settimeout(15)
     connection.sendall(struct.pack("!I", len(raw)) + raw)

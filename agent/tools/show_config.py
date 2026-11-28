@@ -19,7 +19,7 @@ try:
         from . import onboard_projects as control
     else:
         import onboard_projects as control
-    from real_agent.control_worker import compute_overrides, configured_provider
+    from real_agent.control_worker import compute_overrides, verify_backend
     from real_agent.opencode import OPENCODE_SHA256, OPENCODE_VERSION
     from real_agent.site_settings import values
 except (OSError, ValueError, TypeError, KeyError, RuntimeError):
@@ -80,7 +80,7 @@ def report(profile, site, config):
         if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
             raise ValueError("invalid backend name")
         try:
-            configured_provider(name, entry)  # Same immutable binary and digest checks as Control.
+            verify_backend(name, entry)  # Same immutable binary and digest checks as Control.
             installed = {"verified": True, "binary": entry["binary"]}
             if name == "opencode":
                 installed.update(version=OPENCODE_VERSION, sha256=OPENCODE_SHA256)
@@ -90,9 +90,10 @@ def report(profile, site, config):
             installed = {"verified": False}
         backends[name] = installed
 
+    gitlab = urlsplit(config.gitlab_base_url)
     return {
         "deployment": site, "profile": str(profile),
-        "effective": {"gitlab_url": origin(config.gitlab_base_url), "gitlab_upstream": layout["GITLAB_UPSTREAM"],
+        "effective": {"gitlab_url": origin(config.gitlab_base_url), "gitlab_upstream": f"{gitlab.hostname}:{gitlab.port or 443}",
                       "docker_socket": layout["DOCKER_SOCKET"], "bot_user_id": config.bot_user_id,
                       "worker_config": config.worker_config, "task_root": config.task_root,
                       "allowed_author_ids": sorted(config.allowed_author_ids),

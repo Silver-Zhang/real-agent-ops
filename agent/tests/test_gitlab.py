@@ -1,14 +1,19 @@
-"""Tests for the GitLab REST adapter."""
+"""Tests for the GitLab API adapter."""
 
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from real_agent.gitlab import GitLabClient, GitLabError, GitLabPreflightTransient, GitLabSourceAccessError, RecordingTransport
+from real_agent.gitlab import (
+    GitLabClient, GitLabError, GitLabMCP, GitLabPreflightTransient, GitLabReplyNotSent, GitLabSourceAccessError,
+    RecordingTransport,
+)
 from real_agent.workspace import WorkspaceBaselineError, WorkspaceIdentity
 
 
@@ -16,6 +21,29 @@ class GitLabClientTests(unittest.TestCase):
     def client(self, transport, token="tok"):
         return GitLabClient(base_url="https://gitlab.example.invalid/", token=token,
                             transport=transport)
+
+    def test_mcp_reply_rejects_a_credential_for_another_user_before_sending(self):
+        with TemporaryDirectory() as directory:
+            token = Path(directory) / "gitlab-mcp-token"
+            token.write_text("fixture-token\n")
+            requests = []
+
+            def transport(method, url, headers, body, timeout):
+                self.assertEqual(method, "POST")
+                self.assertTrue(url.endswith("/api/v4/mcp"))
+                request = json.loads(body)
+                requests.append(request)
+                if request["method"] == "notifications/initialized":
+                    return 202, b""
+                result = ({"protocolVersion": "2025-06-18"} if request["method"] == "initialize"
+                          else {"isError": False, "structuredContent": {"id": 99}})
+                return 200, json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+
+            client = GitLabMCP("https://fixture.invalid", token, expected_user_id=111, timeout=1, transport=transport)
+            with self.assertRaisesRegex(GitLabReplyNotSent, "different owners"):
+                client.reply(project_id=1, iid=2, discussion_id="fixture-discussion", body="Reply")
+            calls = [request["params"]["name"] for request in requests if request["method"] == "tools/call"]
+            self.assertEqual(calls, ["get_user"])
 
     def test_effective_project_membership_requires_active_developer_or_higher(self):
         member = {"id": 7, "state": "active", "access_level": 30, "expires_at": None}

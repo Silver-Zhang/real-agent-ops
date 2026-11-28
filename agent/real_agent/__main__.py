@@ -158,12 +158,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     retention = executor.retention(store) if hasattr(executor, "retention") and not args.once else None
 
     dispatch_file = None
+    reply_worker = None
     if config.executor_name == "worker":
-        from .deployment import SETTINGS
+        from .deployment import SETTINGS, SITE
         dispatch_file = Path(SETTINGS["CONFIG_DIR"]) / "dispatch-project"
+        if SITE["gitlab"].get("mcp_enabled"):
+            from .worker_reply import WorkerReply
+            reply_worker = WorkerReply(SETTINGS["GITLAB_MCP_REPLY_SOCKET"], gitlab_api)
 
     def consumer(assigned_executor, *, reconcile):
-        return Worker(store=store, executor=assigned_executor, gitlab=gitlab, reconcile=reconcile, dispatch_file=dispatch_file,
+        return Worker(store=store, executor=assigned_executor, gitlab=gitlab, reconcile=reconcile,
+                      dispatch_file=dispatch_file, reply_worker=reply_worker,
                       poll_interval=config.poll_interval, max_attempts=config.max_attempts, dry_run=config.dry_run,
                       timeout_seconds=config.executor_timeout_seconds, workspace_manager=workspace_manager,
                       on_task_settled=retention.settled if retention else None)

@@ -25,7 +25,7 @@ from .executor import (
     ExecutorNeedsReview,
     SupportsCancel,
 )
-from .gitlab import GitLabClient, GitLabError
+from .gitlab import GitLabClient, GitLabError, reply_rejected
 from .store import Store, Task
 from .workspace import (
     WorkspaceBaselineError,
@@ -53,6 +53,7 @@ class Worker(threading.Thread):
         stop_event: threading.Event | None = None,
         dispatch_file=None,
         reconcile=True,
+        reply_worker=None,
         on_task_done: Callable[[Task, ExecutionResult | None], None] | None = None,
         on_task_settled: Callable[[Task], None] | None = None,
     ):
@@ -60,6 +61,7 @@ class Worker(threading.Thread):
         self.store = store
         self.executor = executor
         self.gitlab = gitlab
+        self.reply_worker = reply_worker
         self.poll_interval = poll_interval
         self.max_attempts = max_attempts
         self.dry_run = dry_run
@@ -245,7 +247,7 @@ class Worker(threading.Thread):
         except Exception as exc:
             # A gateway failure or disconnect can occur *after* GitLab wrote the
             # note. Only explicit refusal before acceptance permits a new POST.
-            rejected = isinstance(exc, GitLabError) and exc.status in (400, 401, 403, 404, 422, 429)
+            rejected = reply_rejected(exc)
             self.store.park_delivery(task.note_id, rejected=rejected)
             LOGGER.warning("note %s has no delivery receipt (rejected=%s)", task.note_id, rejected)
             return
@@ -295,6 +297,8 @@ class Worker(threading.Thread):
     def _post_reply(self, task: Task, body: str) -> int | None:
         if self.gitlab is None:
             raise GitLabError("no GitLab client configured")
+        if self.reply_worker is not None and task.api_noteable == "merge_requests":
+            return self.reply_worker.send(task, body)
         return self.gitlab.reply_to_discussion(
             project_id=task.project_id,
             noteable=task.api_noteable,

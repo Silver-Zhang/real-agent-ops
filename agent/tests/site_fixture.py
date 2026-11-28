@@ -46,4 +46,9 @@ def fixture_site():
 
 
 if __name__ == "__main__":
-    write_profile(Path(sys.argv[1]), fixture_site())
+    profile = fixture_site()
+    profile["resources"]["worker_policy"]["max_workers"] = 2
+    # The first release in the upgrade rehearsal uses the old strict schema.
+    profile["agent"]["opencode"].pop("credential", None)
+    profile["resources"]["worker_policy"]["provider_max_calls"] = 0
+    write_profile(Path(sys.argv[1]), profile)

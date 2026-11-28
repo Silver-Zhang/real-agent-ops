@@ -3,6 +3,7 @@ Description=REAL Agent GitLab Control
 Requires=real-agent-runtime.service real-agent-worker-launch.socket
 After=network-online.target real-agent-runtime.service real-agent-worker-launch.socket
 RequiresMountsFor=@CONTROL_STATE@
+@GITLAB_MCP_REPLY_DEPENDENCY@
 
 [Service]
 Type=simple
@@ -12,6 +13,7 @@ SupplementaryGroups=@RPC_GROUP@
 WorkingDirectory=@RELEASE@
 Environment=PYTHONPATH=@RELEASE@
 EnvironmentFile=@CONFIG_DIR@/control.env
+UnsetEnvironment=RA_MODEL_API_KEY
 ExecStart=/usr/bin/env RA_EXECUTOR=worker GIT_TERMINAL_PROMPT=0 RA_SITE_PROFILE=@ACTIVE_PROFILE@ HOME=@CONTROL_STATE@ GIT_CONFIG_GLOBAL=@CONFIG_DIR@/gitconfig RA_SERVICE_LOG=@CONTROL_STATE@/logs/service.log /usr/bin/python3 -B -s -P -m real_agent
 UMask=0077
 Restart=on-failure

@@ -1,4 +1,4 @@
-"""GitLab REST adapter.
+"""GitLab API adapter for task context and discussion delivery.
 
 The transport is injectable so tests can check metadata and discussion
 requests without a network or a real token.
@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from itertools import islice
 import json
+from pathlib import Path
 import re
 import time
 import urllib.error
@@ -16,6 +17,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol
+from uuid import uuid4
 
 # (method, url, headers, body, timeout) -> (status, raw_body)
 Transport = Callable[[str, str, Mapping[str, str], bytes, float], tuple[int, bytes]]
@@ -23,6 +25,7 @@ DEVELOPER_ACCESS = 30  # GitLab API access_level for a Developer.
 DISCUSSIONS_PER_PAGE = 10
 COMMENT_PART_CHARS = 2048
 COMMENT_PARTS_PER_PAGE = 4
+MCP_PROTOCOL_VERSION = "2025-06-18"
 
 
 def _discussion_comments(notes):
@@ -76,6 +79,15 @@ class GitLabSourceAccessError(GitLabError):
 
 class GitLabPreflightTransient(GitLabError):
     """A read-only preflight may succeed on retry."""
+
+
+class GitLabReplyNotSent(GitLabError):
+    """MCP initialization failed before a reply request was sent."""
+
+
+def reply_rejected(error):
+    return isinstance(error, GitLabReplyNotSent) or (
+        isinstance(error, GitLabError) and error.status in (400, 401, 403, 404, 422, 429))
 
 
 class GitLabAssignmentDenied(GitLabError):
@@ -296,8 +308,7 @@ class GitLabClient:
         return {"discussion_id": selected, "comments": items[:COMMENT_PARTS_PER_PAGE],
                 "next_page": page + 1 if len(items) > COMMENT_PARTS_PER_PAGE else None}
 
-    def confirmed_reply(self, task, outgoing: str) -> int | None:
-        """Find this token owner's exact note in the original discussion."""
+    def token_user_id(self) -> int:
         if not self.token:
             raise GitLabError("no GitLab token configured")
         headers = {"PRIVATE-TOKEN": self.token, "User-Agent": "real-agent/1.0"}
@@ -305,9 +316,17 @@ class GitLabClient:
         status, raw = self.transport("GET", url, headers, b"", self.timeout)
         if status != 200:
             raise GitLabError("delivery confirmation unavailable", status=status)
-        uid = json.loads(raw)["id"]
+        try:
+            uid = json.loads(raw)["id"]
+        except (ValueError, TypeError, KeyError):
+            raise GitLabError("bot identity unconfirmed") from None
         if type(uid) is not int or uid <= 0:
             raise GitLabError("bot identity unconfirmed")
+        return uid
+
+    def confirmed_reply(self, task, outgoing: str) -> int | None:
+        """Find this token owner's exact note in the original discussion."""
+        uid = self.token_user_id()
         found = [note["id"] for note in self.discussion(task)
                  if note.get("author", {}).get("id") == uid and note.get("body") == outgoing]
         if len(found) > 1 or any(type(note) is not int or note <= task.note_id for note in found):
@@ -343,6 +362,86 @@ class GitLabClient:
             raise GitLabError("response did not contain a note id", status=status,
                               body=text[:500])
         return note_id
+
+
+@dataclass
+class GitLabMCP:
+    """The official GitLab MCP endpoint used by the reply Worker."""
+
+    base_url: str
+    token_file: Path
+    expected_user_id: int
+    timeout: float
+    transport: Transport = urllib_transport
+    def _mcp_request(self, headers, method, params):
+        message = {"jsonrpc": "2.0", "method": method, "params": params}
+        if method != "notifications/initialized":
+            message["id"] = uuid4().hex
+        status, raw = self.transport("POST", self.base_url.rstrip("/") + "/api/v4/mcp", headers,
+                                     json.dumps(message).encode(), self.timeout)
+        if not 200 <= status < 300:
+            raise GitLabError("GitLab MCP request failed", status=status)
+        if "id" not in message and status == 202:
+            return {}
+        try:
+            response = json.loads(raw)
+            if (response["jsonrpc"] == "2.0" and response["id"] == message["id"]
+                    and isinstance(response["result"], dict)):
+                return response["result"]
+        except (ValueError, TypeError, KeyError):
+            pass
+        raise GitLabError("GitLab MCP response did not confirm the request")
+
+    def _mcp_tool(self, headers, name, arguments):
+        result = self._mcp_request(headers, "tools/call", {"name": name, "arguments": arguments})
+        data = result.get("structuredContent")
+        if result.get("isError") is not False or not isinstance(data, dict):
+            raise GitLabError("GitLab MCP tool did not confirm success")
+        return data
+
+    def _mcp_headers(self):
+        if not self.base_url.startswith("https://"):
+            raise GitLabError("GitLab MCP requires HTTPS")
+        try:
+            token = self.token_file.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            raise GitLabError("GitLab MCP credential is unreadable") from None
+        if not token or any(ch.isspace() for ch in token):
+            raise GitLabError("GitLab MCP credential is invalid")
+        headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json",
+                   "Accept": "application/json, text/event-stream", "User-Agent": "real-agent/1.0",
+                   "MCP-Protocol-Version": MCP_PROTOCOL_VERSION}
+        init = self._mcp_request(headers, "initialize", {
+            "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {},
+            "clientInfo": {"name": "REAL Agent", "version": "1.0"},
+        })
+        if init.get("protocolVersion") != MCP_PROTOCOL_VERSION:
+            raise GitLabError("GitLab MCP protocol version mismatch")
+        self._mcp_request(headers, "notifications/initialized", {})
+        user = self._mcp_tool(headers, "get_user", {"me": True})
+        if type(user.get("id")) is not int or user["id"] != self.expected_user_id:
+            raise GitLabError("GitLab MCP and REST credentials have different owners")
+        return headers
+
+    def reply(self, project_id, iid, discussion_id, body):
+        try:
+            headers = self._mcp_headers()
+        except GitLabError as exc:
+            raise GitLabReplyNotSent(str(exc), status=exc.status) from exc
+        discussion_gid = "gid://gitlab/Discussion/" + discussion_id
+        data = self._mcp_tool(headers, "save_note", {
+            "project_id": str(project_id), "merge_request_iid": iid,
+            "discussion_id": discussion_gid, "body": body,
+        })
+        try:
+            note = data["note"]
+            note_id = re.fullmatch(r"gid://gitlab/(?:Note|DiscussionNote|DiffNote|LegacyDiffNote)/([1-9][0-9]*)",
+                                   note["id"])
+            if not data["errors"] and note_id and note["discussion"]["id"] == discussion_gid:
+                return int(note_id[1])
+        except (TypeError, KeyError):
+            pass
+        raise GitLabError("GitLab MCP reply did not contain a receipt for the original discussion")
 
 
 class RecordingTransport:

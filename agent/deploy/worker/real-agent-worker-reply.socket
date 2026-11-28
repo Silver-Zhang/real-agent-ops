@@ -1,0 +1,12 @@
+[Unit]
+Description=REAL Agent reply Worker socket
+PartOf=real-agent-control.service
+
+[Socket]
+ListenStream=@GITLAB_MCP_REPLY_SOCKET@
+Accept=yes
+SocketUser=root
+SocketGroup=@CONTROL_GROUP@
+SocketMode=0660
+RemoveOnStop=yes
+MaxConnections=@RESOURCE_LAUNCHER_MAX_CONNECTIONS@

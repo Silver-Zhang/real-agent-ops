@@ -134,7 +134,7 @@ check() {
     cmp <(tar -xOf "$incoming/$1.tar" agent/deploy/worker/skills/gitlab-job-diagnosis/SKILL.md) \
         "$root/worker-root/opt/real-agent/share/skills/gitlab-job-diagnosis/SKILL.md"
     grep -Fq "$root/tools/git-credential-agent" "$CONFIG_DIR/gitconfig"
-    cmp "$root/deployment.toml" "$RA_SITE_PROFILE"
+    if [[ $1 == one ]]; then cmp "$root/deployment.toml" /fixture/deployment.toml; else cmp "$root/deployment.toml" /fixture/candidate.toml; fi
     test "$(systemctl show real-agent-runtime -p TasksMax --value)" = "$RESOURCE_RUNTIME_TASKS"
     test "$(systemctl show real-agent-runtime -p MemoryMax --value)" = "$((RESOURCE_RUNTIME_MEMORY_MIB * 1024 * 1024))"
     test "$(cat "$root/RELEASE_COMMIT")" = "$expected"
@@ -153,16 +153,37 @@ assert data["backends"]["opencode"]["verified"]
 public = raw.replace(gitlab_socket, "")
 assert all(secret not in public for secret in ("fixture-webhook", "fixture-gitlab", "fixture-model"))
 ' "$root" "$DOCKER_SOCKET" "$GITLAB_SOCKET"
-    systemctl is-active real-agent-control real-agent-runtime real-agent-worker-launch.socket real-agent-gitlab-https.socket
+    systemctl is-active real-agent-control real-agent-runtime real-agent-worker-launch.socket
+    if [[ -e "$root/units/real-agent-gitlab-https.socket" ]]; then
+        systemctl is-active real-agent-gitlab-https.socket
+        touch /var/lib/ra-fixture/legacy-transport
+    else
+        test ! -e /etc/systemd/system/real-agent-gitlab-https.socket
+        test ! -S "$GITLAB_SOCKET"
+        rm -f /var/lib/ra-fixture/legacy-transport
+    fi
     ! systemctl is-active --quiet real-agent-retention.timer
 }
 note() {
-    python3 -B - "$1" "$WEBHOOK_URL" "${2:-1}" "${3:-normal}" "${4:-$1}" <<'PY'
-import json, os, sqlite3, sys, time
+    python3 -B - "$1" "$WEBHOOK_URL" "${2:-1}" "${3:-normal}" "${4:-$1}" "${mcp_token:+mcp}" <<'PY'
+import json, os, sqlite3, subprocess, sys, time
 from urllib import request
 note, iid = int(sys.argv[1]), int(sys.argv[3])
 prompt = ("workspace: none\n" if sys.argv[4]=="query" else "") + "@real-agent diagnose the CI trace"
 expected = "fixture compiler failed at step 42"
+if note in (114, 115, 116):
+    prompt = prompt.replace("diagnose the CI trace", "ACCEPT_MCP_PARALLEL" if note in (115, 116) else "ACCEPT_MCP")
+    expected = "fixture project 496 pipeline 10248 success"
+if note == 119:
+    prompt = prompt.replace("diagnose the CI trace", "ACCEPT_MCP_JOB")
+if note == 120:
+    prompt = "workspace: none\n@real-agent Create an issue titled MCP fixture issue in project 496."
+    expected = "fixture work item 913 created"
+if note == 117:
+    prompt += " ACCEPT_REVOKED_MCP"
+if note in (104, 105):
+    prompt += f" NETWORK_PARALLEL_{note}"
+    expected += f" ({note})"
 if sys.argv[4] in ("keep", "keep-fault"):
     expected = f"results/496/mr-{iid}/note-{note}/tally.csv"
     prompt = "@real-agent ACCEPT_KEEP"
@@ -189,13 +210,19 @@ def send():
     return json.load(request.urlopen(request.Request(url, json.dumps(body).encode(), headers),timeout=10))
 response = send()
 assert response["status"]=="queued", response
+recovered = False
 for _ in range(90):
     with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3?mode=ro",uri=True) as db:
-        state,reply=db.execute("SELECT state,reply_note_id FROM tasks WHERE note_id=?",(note,)).fetchone()
+        state,reply,rejected=db.execute("SELECT state,reply_note_id,send_rejected FROM tasks WHERE note_id=?",(note,)).fetchone()
     if state=="replied" or (sys.argv[4]=="keep-fault" and state=="failed" and reply):
         break
-    if state in ("failed","needs_review"):
+    if state == "failed" or (state == "needs_review" and note not in (114, 118)):
         raise AssertionError(state)
+    if state == "needs_review" and not recovered:
+        assert rejected == int(note == 114)
+        # Exercise the existing startup reconciliation without waiting five minutes.
+        subprocess.run(["systemctl", "restart", "real-agent-control.service"], check=True)
+        recovered = True
     time.sleep(1)
 else:
     raise RuntimeError("Worker reply did not settle")
@@ -203,6 +230,13 @@ req=request.Request(os.environ["GITLAB_URL"] + f"/api/v4/projects/496/merge_requ
                     headers={"PRIVATE-TOKEN":"fixture-gitlab"})
 notes=json.load(request.urlopen(req,timeout=5))["notes"]
 assert [(n["id"], expected in n["body"]) for n in notes if n["id"] == reply] == [(reply, True)], notes
+mcp_reply = sys.argv[6] == "mcp" and note != 103
+if mcp_reply:
+    marker = f"<!-- real-agent:note-{note} -->"
+    current = [n for n in notes if n["body"].endswith(marker)]
+    assert len(current) == 1 and current[0]["id"] == reply and current[0]["transport"] == "mcp", notes
+    if note in (114, 118):
+        assert recovered
 assert send()["status"]=="duplicate"
 assert json.load(request.urlopen(req,timeout=5))["notes"] == notes
 print(f"RA_REHEARSAL_NOTE={note} reply={reply}", flush=True)
@@ -220,9 +254,29 @@ note 101
 legacy="$WORKER_WORKSPACES/496/mr-1/repo"
 runuser -u "$WORKER_USER" -- sh -c 'cd "$1"; printf legacy > local.txt; git add local.txt; printf dirty >> local.txt' sh "$legacy"
 printf 29 > "$RUNTIME_ENVIRONMENTS/496/mr-1/build/saved-output"
+# Only the legacy release uses the key in control.env. The candidate has a separate credential.
+install -d -m 0700 "$CONFIG_DIR/credentials"
+(umask 077; printf '%s\n' fixture-direct-key > "$CONFIG_DIR/credentials/test-model")
+if grep -q '"mcp_enabled" = true' /fixture/candidate.toml; then
+    mcp_token=$CONFIG_DIR/credentials/gitlab-mcp-token
+    (umask 077; printf '%s\n' fixture-mcp-credential > "$mcp_token")
+fi
+install -m 0640 -g "$CONTROL_GID" /fixture/candidate.toml "$RA_SITE_PROFILE"
 # Install the candidate's administrative entry point before attempting the switch.
 tar -xOf "$incoming/two.tar" agent/tools/deploy_agent.py > /usr/local/sbin/real-agent-deploy
 tar -xOf "$incoming/two.tar" agent/real_agent/site_settings.py > /usr/local/sbin/site_settings.py
+if [[ -n ${mcp_token:-} ]]; then
+    chmod 0644 "$mcp_token"
+    read -r candidate < "$incoming/two.sha"
+    digest=$(sha256sum "$incoming/two.tar" | cut -d ' ' -f 1)
+    if real-agent-deploy plan "$incoming/two.tar" "$digest" "$candidate" /opt/ra-base /opt/opencode > /tmp/mcp-plan.log 2>&1; then
+        echo 'MCP credential with mode 0644 unexpectedly passed'
+        exit 1
+    fi
+    grep -q 'GitLab MCP credential must be' /tmp/mcp-plan.log
+    chmod 0600 "$mcp_token"
+    echo RA_REHEARSAL_MCP_CREDENTIAL_CHECK=ok
+fi
 if apply unhealthy; then
     echo 'unhealthy deployment unexpectedly passed'
     exit 1
@@ -241,6 +295,37 @@ check two
 active=$(systemctl show real-agent-control -p WorkingDirectory --value)
 bash "$active/tools/prepare.sh" project 496 --traversal-acl
 echo RA_REHEARSAL_UPGRADE=ok
+if [[ -n ${mcp_token:-} ]]; then
+    systemctl is-active real-agent-worker-reply.socket
+    [[ $(systemctl show real-agent-control.service -p LoadCredential --value) != *gitlab-mcp-token* ]]
+    note 114 2
+    test -f /var/lib/ra-fixture/mcp-control-init-rejected
+    echo RA_REHEARSAL_MCP_RETRY_BEFORE_WRITE=ok
+    note 118 2
+    echo RA_REHEARSAL_MCP_REPLY_RECEIPT_RECOVERY=ok
+    touch /var/lib/ra-fixture/mcp-read-unavailable
+    note 117 2
+    test -f /var/lib/ra-fixture/mcp-read-rejected
+    rm /var/lib/ra-fixture/mcp-read-unavailable
+    echo RA_REHEARSAL_MCP_AUTH_FAILURE_FALLBACK=ok
+    (umask 077; printf '%s\n' fixture-mcp-credential-new > "$mcp_token.next")
+    mv -fT "$mcp_token.next" "$mcp_token"
+    touch /var/lib/ra-fixture/mcp-token-rotated
+    note 115 2 &
+    first_worker=$!
+    note 116 3 query
+    wait "$first_worker"
+    test -z "$(ls -A "$WORKER_WORKSPACES/496/mr-3/repo")"
+    echo RA_REHEARSAL_MCP_PARALLEL_NORMAL_AND_QUERY=ok
+    note 119 2
+    echo RA_REHEARSAL_MCP_JOB_LOG=ok
+    note 120 2
+    echo RA_REHEARSAL_MCP_NATIVE_WRITE=ok
+    journalctl --no-pager -u 'real-agent-worker-reply@*.service' > /tmp/reply-worker.journal
+    grep -Fq 'GitLab MCP save_note returned reply' /tmp/reply-worker.journal
+    echo RA_REHEARSAL_MCP_WORKER_DELIVERY=ok
+    echo RA_REHEARSAL_MCP_TOKEN_ROTATION=ok
+fi
 real-agent-deploy dispatch pause
 note 102 &
 waiting=$!
@@ -254,8 +339,14 @@ real-agent-deploy dispatch 496
 wait "$waiting"
 echo RA_REHEARSAL_CANARY=ok
 test ! -e "$CONTROL_STATE/tasks/repos"
-note 104 2
+printf '%s\n' fixture-rotated-key > "$CONFIG_DIR/credentials/test-model"
+touch /var/lib/ra-fixture/key-rotated
+note 104 2 &
+first_worker=$!
 note 105 3
+wait "$first_worker"
+echo RA_REHEARSAL_PARALLEL_HTTPS=ok
+echo RA_REHEARSAL_MODEL_KEY_ROTATION=ok
 for mr in 2 3; do
     repo="$WORKER_WORKSPACES/496/mr-$mr/repo"
     test "$(cat "$repo/.git/objects/info/alternates")" = shared
@@ -403,12 +494,18 @@ fi
 real-agent-deploy dispatch all
 real-agent-deploy rollback
 check one
+test ! -e /etc/systemd/system/real-agent-worker-reply.socket
+! systemctl is-active --quiet real-agent-worker-reply.socket
 if [[ -d /fixture/compute ]]; then
     test "$(cat "$result")" = 29
     test "$(cat "$retry_result")" = 29
 fi
-test ! -e "$WORKER_HOME/cache/repos"
-test -d "$CONTROL_STATE/tasks/repos/496.git"
+if grep -Fxq "ReadWritePaths=$WORKER_HOME" "$RELEASES/$first/units/real-agent-control.service"; then
+    test -d "$WORKER_HOME/cache/repos/496.git"
+else
+    test ! -e "$WORKER_HOME/cache/repos"
+    test -d "$CONTROL_STATE/tasks/repos/496.git"
+fi
 test "$(cat "$legacy/local.txt")" = legacydirty
 test "$(runuser -u "$WORKER_USER" -- git -C "$legacy" show :local.txt)" = legacy
 test "$(cat "$RUNTIME_ENVIRONMENTS/496/mr-1/build/saved-output")" = 29
@@ -419,15 +516,29 @@ else
 fi
 python3 -B - <<'PY'
 import json, os, sqlite3
+from pathlib import Path
 
 with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3?mode=ro", uri=True) as db:
     rows = db.execute("SELECT note_id, reply_note_id FROM tasks ORDER BY reply_note_id").fetchall()
-    notes = [101, 102, 104, 105, 106, 110]
-    if __import__("pathlib").Path("/fixture/compute").is_dir():
+    notes = [101]
+    def add_parallel(first, second):
+        pair = [note for note, _ in rows[len(notes):len(notes) + 2]]
+        assert set(pair) == {first, second}, pair
+        notes.extend(pair)
+
+    if Path("/var/lib/ra-fixture/mcp-token-rotated").exists():
+        notes.extend([114, 118, 117])
+        add_parallel(115, 116)
+        notes.extend([119, 120])
+    notes.append(102)
+    add_parallel(104, 105)
+    notes.extend([106, 110])
+    if Path("/fixture/compute").is_dir():
         notes += [107, 108, 111, 112, 109, 113]
         for n in (111, 112):
             receipt = json.loads(db.execute("SELECT result_json FROM tasks WHERE note_id=?", (n,)).fetchone()[0])
             assert receipt["kept_results"] == [f"results/496/mr-3/note-{n}/tally.csv"], receipt
-    assert rows == [(note, 100 + i) for i, note in enumerate(notes + [103])], rows
+    assert rows == [(note, 1000 + i) for i, note in enumerate(notes + [103])], rows
 PY
+if [[ -n ${mcp_token:-} ]]; then echo RA_REHEARSAL_MCP_ROLLBACK=ok; fi
 echo RA_REHEARSAL_ROLLBACK=ok

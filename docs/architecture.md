@@ -1,6 +1,6 @@
 # 服务与文件
 
-Control 接收 GitLab 事件，检查项目和发起人，按评论 ID 登记任务。它负责排队、取消和向原讨论发出最终回复。受信任的 Worker 管理进程负责 Git、模型和计算请求。它与 Control 共用 systemd 单元和服务预算。实际运行 Agent 的进程使用独立账号、RootFS 和任务专用 socket。
+Control 接收 GitLab 事件，检查项目和发起人，按评论 ID 登记任务。它负责排队、取消和向原讨论发出最终回复。受信任的 Worker 管理进程负责 Git、计算请求，并把公开的模型参数写入只读任务文件。它与 Control 共用 systemd 单元和服务预算。实际运行 Agent 的进程使用独立账号、RootFS 和任务专用 socket。systemd 在 Worker 启动时交付凭据。OpenCode 使用宿主机网络直连模型，Worker 按站点 URL 和 CA 通过 HTTPS 读取 GitLab。Runtime 计算容器继续使用独立的网络策略。
 
 下图的目录名由站点 `deployment.toml` 推导。
 

@@ -1,0 +1,28 @@
+[Unit]
+Description=REAL Agent Worker for a prepared MR reply
+BindsTo=real-agent-control.service
+After=real-agent-control.service
+
+[Service]
+User=@WORKER_USER@
+Group=@WORKER_GROUP@
+Slice=real-agent-workers.slice
+RootDirectory=@RELEASE@/worker-root
+BindReadOnlyPaths=/etc/hosts /etc/resolv.conf /etc/ssl/certs/ca-certificates.crt
+@GITLAB_MCP_UNIT@
+Environment=PYTHONPATH=/opt/real-agent/lib
+Environment=RA_CONTROL_UID=@CONTROL_UID@
+Environment=RA_GITLAB_BASE_URL=@GITLAB_URL@
+Environment=RA_GITLAB_HTTP_TIMEOUT=@GITLAB_HTTP_TIMEOUT@
+ExecStart=/usr/bin/python3 -B -s -P -m real_agent.worker_reply
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RuntimeMaxSec=@GITLAB_MCP_REPLY_TIMEOUT@
+LimitCORE=0

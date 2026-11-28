@@ -343,7 +343,7 @@ class TemplateTests(WorkspaceTestCase):
         deploy = Path(__file__).parents[1] / "deploy/worker"
         worker = render_unit(deploy / "real-agent-worker@.service")
         self.assertIn(f"User={SETTINGS['WORKER_USER']}", worker)
-        self.assertIn("PrivateNetwork=yes", worker)
+        self.assertNotIn("PrivateNetwork=yes", worker)
         self.assertIn(f"RootDirectory={RELEASE}/worker-root", worker)
         self.assertIn("KillMode=control-group", worker)
         self.assertIn("\nLimitFSIZE=infinity\n", worker)
@@ -362,6 +362,7 @@ class WorkerLifecycleTests(PipelineFixture):
         super().setUp()
         self.control, self.source = self.tmp / "channel", self.tmp / "source"
         self.control.mkdir(mode=0o700)
+        (self.tmp / "model-api-key").write_text("fixture-model-key")
         self.source.mkdir(mode=0o700)
         self.cgroups = self.tmp / "cgroups"
         self.cgroups.mkdir()
@@ -372,6 +373,7 @@ class WorkerLifecycleTests(PipelineFixture):
         self.events = (self.cgroups / "real.slice/real-agent.slice/real-agent-workers.slice"
                        / worker_launch.unit_name(self.key) / "cgroup.events")
         self.unit = SystemWorker(self.tmp, os.getuid() + 1000)
+        self.unit.uid = os.getuid()  # The synthetic Worker runs as the test user.
         self.unit.activation = mock.Mock()
         self.unit.paths = mock.Mock(return_value=(self.control, self.source))
         self.unit.start = mock.Mock(side_effect=self.start_worker)
@@ -386,9 +388,10 @@ class WorkerLifecycleTests(PipelineFixture):
         self.compute = FakeEnvironment()
         self.runtime.environments = Environments(self.runtime, self.compute, watch=False, max_lease_seconds=300)
         self.addCleanup(self.runtime.environments.close)
-        self.provider = mock.Mock()
+        model = {"endpoint": "https://model.invalid", "model": "fixture", "context_tokens": 8192,
+                 "output_tokens": 1024, "timeout": 0}
         self.backend = self.broker(lambda manager, jobs: WorkerExecutor(
-            manager, self.client, jobs, self.unit, lambda: self.provider), worker_workspace=True)
+            manager, self.client, jobs, self.unit, model), worker_workspace=True)
 
     def start_worker(self, key):
         self.assertEqual(key, self.key)
@@ -411,6 +414,7 @@ class WorkerLifecycleTests(PipelineFixture):
                 data["deadline_monotonic"] = time.monotonic() + 1.5
                 request.write_text(json.dumps(data))
             env = dict(os.environ, RA_CONTROL=str(self.control), RA_OPENCODE=str(program),
+                       RA_JOB_SOCKET=str(self.control / "job.sock"), CREDENTIALS_DIRECTORY=str(self.tmp),
                        PYTHONPATH=str(Path(__file__).resolve().parents[1]))
             runner = "from real_agent import worker_runner\n"
             if self.file_limit is not None:
@@ -1009,6 +1013,32 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         query_reply = json.loads(self.transport.requests[1]["body"])["body"]
         self.assertEqual(query_reply, "done\n\n<!-- real-agent:note-2 -->")
 
+    def test_native_mcp_write_tools_are_available_for_live_tasks_only(self):
+        self.retention_fixture()
+        self.enterContext(mock.patch.dict(os.environ, RA_GITLAB_BASE_URL="https://git.invalid"))
+        (self.tmp / "gitlab-mcp-token").write_text("fixture-mcp")
+        self.child = """import json, os
+config = json.loads(os.environ['OPENCODE_CONFIG_CONTENT'])
+action = config['permission'].get('gitlab_save_work_item', 'deny')
+print(json.dumps(dict(type='text', part=dict(text='fixture ' + action))))
+print(json.dumps(dict(type='step_finish', part=dict(reason='stop'))))
+"""
+        cases = (
+            ("@real-agent Read the work items", False, "allow"),
+            ("workspace: none\n@real-agent Create the fixture issue", False, "allow"),
+            ("@real-agent Create the fixture issue", True, "deny"),
+        )
+        for note_id, (body, dry_run, expected) in enumerate(cases, 1):
+            with self.subTest(note_id=note_id):
+                self.consumer.dry_run = dry_run
+                payload = note_payload(note_id=note_id, project_id=98, project_path="lab/synthetic",
+                                       iid=1, discussion_id=f"write-thread-{note_id}", body=body)
+                self.assertEqual(self.ingress.handle_payload(payload)[1]["status"], "queued")
+                self.assertTrue(self.consumer.process_one())
+                task = self.store.get_task(note_id)
+                self.assertEqual(task.state, "simulated" if dry_run else "replied")
+                self.assertTrue(task.reply_body.startswith(f"fixture {expected}"), task.reply_body)
+
     def test_opencode_incomplete_reply_posts_verified_excerpt_as_failure(self):
         self.retention_fixture()
         self.child = """import json
@@ -1586,13 +1616,11 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.assertNotIn("SYNTHETIC_PROMPT", stderr)
         events = {event["stage"]: event for event in self.diagnostics()}
         self.assertEqual(list(events), ["REQUEST_LOADED", "GIT_INITIALIZED", "BASELINE_VERIFIED",
-                                       "PROVIDER_STARTED", "AGENT_STARTED", "AGENT_EXITED",
-                                       "PROVIDER_STOPPED", "WORKER_EXITED"])
+                                       "AGENT_STARTED", "AGENT_EXITED", "WORKER_EXITED"])
         self.assertTrue(all(event["time"].endswith("+00:00") for event in events.values()))
         self.assertEqual(events["AGENT_EXITED"]["returncode"], 231)
         self.assertEqual(events["WORKER_EXITED"]["exit_code"], 1)
         self.assertFalse(events["WORKER_EXITED"]["timed_out"])
-        self.assertEqual(events["PROVIDER_STOPPED"]["requests"], 0)
         self.unit.activation.call.assert_not_called()
         self.unit.require_quiescent(self.key)  # the failed unit remains eligible for quiescence checks
         self.assertFalse(self.compute.containers)
@@ -1667,11 +1695,6 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.assertIn("fixture stdout", (self.control / "worker.stdout").read_text())
         self.assertTrue((self.source / ".git").is_dir())
         self.assertFalse(self.compute.containers)
-
-    def test_provider_close_failure_preserves_worker_logs(self):
-        self.provider.close.side_effect = OSError("synthetic provider failure")
-        self.assert_cleanup_requires_review("provider-close")
-        self.assertTrue(self.diagnostics())
 
     def test_channel_close_failure_preserves_worker_logs(self):
         close = WorkerChannel.server_close

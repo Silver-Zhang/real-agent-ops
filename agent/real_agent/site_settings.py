@@ -10,6 +10,7 @@ import tomllib
 from urllib.parse import urlsplit
 
 DEFAULT_PROFILE = Path("/etc/real-agent-platform/deployment.toml")
+GITLAB_MCP_CREDENTIAL = Path("credentials/gitlab-mcp-token")
 
 
 def default_profile():
@@ -150,7 +151,7 @@ def values(site, path=PROFILE, commit=None):
     }.items():
         result[key] = str(value)
     check_keys("gitlab", gitlab, ("url", "proxy_ip", "allowed_sources", "bot_username",
-                              "git_author_name", "git_author_email"), ("bot_user_id",))
+                              "git_author_name", "git_author_email"), ("bot_user_id", "mcp_enabled"))
     url = gitlab["url"].rstrip("/")
     parsed = urlsplit(url)
     if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
@@ -172,6 +173,18 @@ def values(site, path=PROFILE, commit=None):
         raise ValueError("gitlab.bot_user_id must be a positive integer")
     result["GITLAB_BOT_USERNAME"] = username
     result["GITLAB_URL"] = url
+    mcp_enabled = gitlab.get("mcp_enabled", False)
+    if type(mcp_enabled) is not bool:
+        raise ValueError("gitlab.mcp_enabled must be a boolean")
+    result["GITLAB_MCP_UNIT"] = ""
+    result["GITLAB_MCP_REPLY_SOCKET"] = result["LAUNCHER_SOCKET"] + ".reply"
+    result["GITLAB_MCP_REPLY_DEPENDENCY"] = ""
+    if mcp_enabled:
+        token = Path(result["CONFIG_DIR"]) / GITLAB_MCP_CREDENTIAL
+        result["GITLAB_MCP_UNIT"] = f"LoadCredential=gitlab-mcp-token:{token}"
+        result["GITLAB_MCP_REPLY_DEPENDENCY"] = (
+            "Requires=real-agent-worker-reply.socket\nAfter=real-agent-worker-reply.socket"
+        )
     result["GITLAB_UPSTREAM"] = f"{ip}:{parsed.port or 443}"
     result["GITLAB_NETWORK"] = f"{ip}/32"
     result["ALLOWED_SOURCES"] = ",".join(str(ipaddress.ip_network(net)) for net in sources)
@@ -186,7 +199,10 @@ def values(site, path=PROFILE, commit=None):
             raise ValueError("compute image must be pinned by digest")
     validate_control(site["control"])
     result["GITLAB_HTTP_TIMEOUT"] = str(site["control"]["http_timeout_seconds"])
+    result["GITLAB_MCP_REPLY_TIMEOUT"] = str(4 * site["control"]["http_timeout_seconds"] + 15)
     validate_agent(site["agent"])
+    name = site["agent"]["opencode"].get("credential", "model-api-key")
+    result["MODEL_CREDENTIAL"] = str(Path(result["CONFIG_DIR"]) / "credentials" / name)
     result["RETENTION_CALENDAR"] = site["control"]["retention_calendar"]
     budgets = resource_values(site["resources"])
     if result.keys() & budgets.keys():
@@ -233,7 +249,10 @@ def validate_agent(agent):
     if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", agent["backend"]):
         raise ValueError("invalid default backend name")
     provider = agent["opencode"]
-    check_keys("agent.opencode", provider, ("endpoint", "model", "context_tokens", "output_tokens"))
+    check_keys("agent.opencode", provider, ("endpoint", "model", "context_tokens", "output_tokens"),
+               ("credential",))
+    if "credential" in provider and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", provider["credential"]):
+        raise ValueError("invalid agent.opencode.credential")
     endpoint = urlsplit(provider["endpoint"])
     if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
             or endpoint.query or endpoint.fragment or not provider["model"].strip()):
@@ -251,7 +270,7 @@ RESOURCE_FIELDS = {
                 "default_threads", "log_mib", "idle_seconds"),
     "git": ("cache_command_seconds", "workspace_command_seconds"),
     "storage": ("task_start_reserve_mib", "min_free_mib", "task_mib", "cache_mib", "total_mib", "max_entries"),
-    "worker_policy": ("max_workers", "executor_timeout_seconds", "provider_max_calls", "provider_timeout_seconds"),
+    "worker_policy": ("max_workers", "executor_timeout_seconds", "provider_timeout_seconds"),
     "control": ("cpu_percent", "memory_mib", "tasks"),
     "runtime": ("cpu_percent", "memory_mib", "tasks", "rpc_timeout_seconds", "max_connections"),
     "worker": ("cpu_percent", "memory_mib", "tasks", "tmp_mib", "swap_mib", "file_mib", "run_seconds",
@@ -267,7 +286,7 @@ def resource_values(resources):
     allow_zero = {
         ("compute", "max_lease_seconds"), ("worker", "run_seconds"), ("worker", "file_mib"),
         ("worker", "swap_mib"), ("workers_slice", "swap_mib"),
-        ("worker_policy", "executor_timeout_seconds"), ("worker_policy", "provider_max_calls"),
+        ("worker_policy", "executor_timeout_seconds"),
         ("worker_policy", "provider_timeout_seconds"), ("storage", "task_mib"),
         ("storage", "cache_mib"), ("storage", "total_mib"), ("storage", "max_entries"),
         ("storage", "task_start_reserve_mib"),
@@ -275,6 +294,11 @@ def resource_values(resources):
     result = {}
     for section, fields in RESOURCE_FIELDS.items():
         row = resources[section]
+        if section == "worker_policy" and "provider_max_calls" in row:
+            row = dict(row)
+            old_limit = row.pop("provider_max_calls")
+            if type(old_limit) is not int or old_limit != 0:
+                raise ValueError("provider_max_calls was removed; remove the previous call cap before upgrading")
         check_keys(f"resources.{section}", row, fields)
         for field in fields:
             value = row[field]

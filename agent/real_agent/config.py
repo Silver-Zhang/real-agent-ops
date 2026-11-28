@@ -195,15 +195,10 @@ class Config:
         backends = settings.get("backends", {})
         if "opencode" in backends:
             backend = backends["opencode"]
-            old = backend.get("provider", {})
-            model = site["agent"]["opencode"]
-            key = _get(env, "RA_MODEL_API_KEY")
-            if not key and old.get("api_key") and old.get("endpoint") != model["endpoint"]:
-                raise ConfigError("configure RA_MODEL_API_KEY for the selected model endpoint")
-            provider = {"endpoint": model["endpoint"], "model": model["model"], "api_key": key or old.get("api_key", ""),
-                        "limits": {"context": model["context_tokens"], "output": model["output_tokens"]},
-                        "max_calls": policy["provider_max_calls"], "timeout": policy["provider_timeout_seconds"]}
-            settings["backends"] = {**backends, "opencode": {**backend, "provider": provider}}
+            model = dict(site["agent"]["opencode"])
+            model.pop("credential", None)
+            model["timeout"] = policy["provider_timeout_seconds"]
+            settings["backends"] = {**backends, "opencode": {**backend, "model": model}}
 
         return cls(
             webhook_secret=secret, gitlab_token=_get(env, "RA_GITLAB_TOKEN"),

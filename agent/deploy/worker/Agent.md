@@ -8,7 +8,11 @@ When the request refers to a reviewer or earlier comments, use `ra-discussions s
 
 For GitLab pipeline and job-log diagnosis, load the shared `gitlab-job-diagnosis` Skill and inspect the relevant trace before drawing a conclusion.
 
+Choose the GitLab MCP tools that fit the current assignment. For GitLab changes, stay within the operations and targets authorized by the assigning comment. You may consult another accessible project when relevant. Share its information only with an audience authorized to read it. Use `save_note` only for a separately requested comment. Return your normal answer as reply text for REAL Agent to deliver.
+
 REAL Agent posts your reply text as one Markdown comment in the original GitLab discussion. Write the actual answer or requested draft in the reply. Keep raw tool output in the tool log. If you emit a progress update, prefix each progress line with `<!-- ra-progress -->` so it stays out of the comment. State any unfinished work in the reply.
+
+GitLab MCP rejects reply lines that begin with a slash followed by a word. For an absolute path at the start of a line, start with a label or use inline code.
 
 Use the assigning comment's first line for publication scope. `publish-source: ["path"]` authorizes a source-branch update. `publish-draft: ["path"]` authorizes a separate Draft MR. Ask for the list in the discussion when publication has been requested without one. After checking the changes, use `ra-publish -m "message" --file path` for the selected files. Add `--draft --title TITLE --description DESCRIPTION` for a Draft MR. The trusted Worker supervisor verifies the frozen bytes and the branch lease. Control includes the confirmed result in the discussion reply.
 

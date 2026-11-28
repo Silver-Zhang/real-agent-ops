@@ -1,241 +1,86 @@
-"""The Worker loopback HTTP -> task socket -> Control gateway path."""
-from concurrent.futures import ThreadPoolExecutor
-import http.client
-import http.server
-import itertools
+"""Exercise native OpenCode configuration and transport with synthetic credentials."""
 import json
 import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from queue import Queue
-import socketserver
+import socket
+import subprocess
 import tempfile
 import threading
 import unittest
 from unittest import mock
 
-from real_agent.opencode import ModelGateway
-from real_agent.runtime_socket import receive
-from real_agent.sandbox_client import Provider
-from real_agent.worker_execution import WorkerChannel, WorkerExecutor
+from real_agent.agent_backend import OpenCodeBackend
 from tests.test_opencode import LocalProvider, event_stream
 
 
-class WorkerProviderTests(unittest.TestCase):
+class DirectModelTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="worker-provider-")
-        self.addCleanup(temporary.cleanup)
-        self.path = Path(temporary.name) / "job.sock"
-        environment = mock.patch.dict(os.environ, {"RA_JOB_SOCKET": str(self.path)})
-        environment.start()
-        self.addCleanup(environment.stop)
-        self.events = Queue()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        credentials = self.root / r"real-agent-worker@496-mr\x2d1.service"
+        credentials.mkdir()
+        (credentials / "model-api-key").write_text("fixture-secret\n")
+        environment = {"CREDENTIALS_DIRECTORY": str(credentials), "HOME": temp.name,
+                       "RA_OPENCODE": os.getenv("RA_TEST_OPENCODE_BIN", "opencode")}
+        for key in ("CONFIG", "CACHE", "DATA", "STATE"):
+            environment[f"XDG_{key}_HOME"] = str(self.root / key.lower())
+        self.enterContext(mock.patch.dict(os.environ, environment))
+        self.settings = {"model": "test-model", "endpoint": "https://model.invalid/v1",
+                         "context_tokens": 65536, "output_tokens": 2048, "timeout": 2}
 
-    def serve(self, server):
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01})
-        thread.start()
+    def test_credential_reference_and_request_timeout(self):
+        _, env = OpenCodeBackend(self.settings).launch(None)
+        raw = env["OPENCODE_CONFIG_CONTENT"]
+        self.assertNotIn("fixture-secret", raw)
+        provider = json.loads(raw)["provider"]["broker"]
+        self.assertEqual(provider["options"]["timeout"], 2000)
+        self.assertEqual(provider["options"]["apiKey"], "{file:{env:CREDENTIALS_DIRECTORY}/model-api-key}")
 
-        def stop():
-            server.shutdown()
-            server.server_close()
-            thread.join(3)
-            self.assertFalse(thread.is_alive())
-
-        self.addCleanup(stop)
-        return server
-
-    def setup_mock_upstream(self, callback, **limits):
-        upstream = LocalProvider(callback)
+    @unittest.skipUnless(os.getenv("RA_TEST_OPENCODE_BIN"), "verified OpenCode binary required")
+    def test_native_request_uses_site_model_and_credential(self):
+        upstream = LocalProvider(lambda _: event_stream(text="fixture complete"))
         self.addCleanup(upstream.close)
-        self.setup_gateway(upstream.endpoint, **limits)
-        return upstream
+        self.settings["endpoint"] = upstream.endpoint
+        argv, env = OpenCodeBackend(self.settings).launch(None)
+        result = subprocess.run(argv, env=env, cwd=self.root, input="Answer briefly.", text=True,
+                                capture_output=True, timeout=20, check=True)
+        self.assertIn("fixture complete", result.stdout)
+        calls = [(body, auth) for body, auth in upstream.requests if body.get("tools")]
+        self.assertTrue(calls)
+        for body, auth in calls:
+            self.assertEqual((body["model"], auth), ("test-model", "Bearer fixture-secret"))
 
-    def setup_gateway(self, endpoint, **limits):
-        self.gateway = ModelGateway(endpoint, "synthetic-flash", "SYNTHETIC_UPSTREAM_KEY",
-                                    allow_loopback_http=True, **limits)
-        self.addCleanup(self.gateway.close)
-        worker = WorkerExecutor(None, None, self.path.parent, None, None)
-        worker.provider = self.gateway
-        self.serve(WorkerChannel(self.path, worker.channel_request, os.getuid()))
-        self.setup_loopback()
-
-    def setup_loopback(self):
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
-        server.provider_diagnostics = (lambda stage, **fields: self.events.put((stage, fields)), itertools.count(1))
-        self.port = self.serve(server).server_port
-
-    def request(self, body):
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
-        try:
-            connection.request("POST", "/v1/chat/completions", json.dumps(body),
-                               {"Authorization": "Bearer SYNTHETIC_WORKER_HEADER"})
-            with connection.getresponse() as response:
-                return response.status, response.getheader("Content-Type"), response.read().decode()
-        finally:
-            connection.close()
-
-    def response_event(self, index):
-        self.assertEqual(self.events.get(timeout=2), ("PROVIDER_REQUEST", {"request": index}))
-        stage, fields = self.events.get(timeout=2)
-        self.assertEqual((stage, fields["request"]), ("PROVIDER_RESPONSE", index))
-        self.assertNotIn("SYNTHETIC", json.dumps(fields))
-        return fields
-
-    def test_sse_json_and_multiturn_forwarding(self):
-        stream = event_stream(tool=("synthetic", {}))
-        ordinary = '{"choices":[{"message":{"content":"fixture answer"}}]}'
-        upstream = self.setup_mock_upstream(lambda body: stream if body["stream"] else
-                                             {"status": 200, "content_type": "application/json", "body": ordinary})
-        first = {"model": "untrusted", "messages": [{"role": "user", "content": "SYNTHETIC_PROMPT"}],
-                 "stream": True, "max_tokens": 99999}
-        second = {**first, "stream": False, "messages": [*first["messages"],
-                  {"role": "tool", "tool_call_id": "test", "content": "fixture tool result"}]}
-        self.assertEqual(self.request(first), (200, "text/event-stream", stream["body"]))
-        self.assertEqual(self.request(second), (200, "application/json", ordinary))
-        for index, sent in enumerate((first, second), 1):
-            body, auth = upstream.requests[index - 1]
-            self.assertEqual(body["messages"], sent["messages"])
-            self.assertEqual((body["model"], body["max_tokens"], auth), ("synthetic-flash", 99999, "Bearer SYNTHETIC_UPSTREAM_KEY"))
-            event = self.response_event(index)
-            self.assertEqual(event["upstream_status"], 200)
-            self.assertTrue(event["response_written"])
-
-    def test_upstream_401_429_500_are_classified_and_bodies_are_redacted(self):
-        responses = iter((401, 429, 500))
-        self.setup_mock_upstream(lambda _: {"status": next(responses), "content_type": "text/plain",
-                                            "body": "SYNTHETIC_UPSTREAM_KEY SYNTHETIC_PROMPT"})
-        for index, upstream_status in enumerate((401, 429, 500), 1):
-            with self.subTest(upstream_status=upstream_status):
-                status, content_type, body = self.request({})
-                self.assertEqual((status, content_type), (502, "application/json"))
-                self.assertNotIn("SYNTHETIC", body)
-                event = self.response_event(index)
-                self.assertEqual((event["status"], event["upstream_status"], event["error_category"]),
-                                 (502, upstream_status, "upstream_http"))
-
-    def test_request_budget_is_reported_without_a_second_upstream_call(self):
-        upstream = self.setup_mock_upstream(lambda _: event_stream(text="fixture"), max_calls=1)
-        self.assertEqual(self.request({})[0], 200)
-        self.assertEqual(self.request({})[0], 502)
-        self.assertEqual(self.response_event(1)["status"], 200)
-        self.assertEqual(self.response_event(2)["error_category"], "request_budget")
-        self.assertEqual(len(upstream.requests), 1)
-
-    def test_job_socket_disconnect_is_classified(self):
-        class Disconnect(socketserver.BaseRequestHandler):
-            def handle(self):
-                receive(self.request, allow_model_frame=True)
-
-        self.serve(socketserver.UnixStreamServer(str(self.path), Disconnect))
-        self.setup_loopback()
-        self.assertEqual(self.request({})[0], 502)
-        self.assertEqual(self.response_event(1)["socket_error"], "disconnected")
-
-    def test_model_frames_exceed_old_message_limits(self):
-        size = 8 * 1024**2 + 1
-        payload = "x" * size
-        upstream = self.setup_mock_upstream(lambda body: {"status": 200, "content_type": "application/json",
-                                                         "body": json.dumps(body["messages"])})
-        self.gateway.calls = 128
-        status, _, returned = self.request({"messages": [payload]})
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(returned), [payload])
-        self.assertNotIn("max_tokens", upstream.requests[0][0])
-
-    def setup_blocked_upstream(self, timeout):
+    @unittest.skipUnless(os.getenv("RA_TEST_OPENCODE_BIN"), "verified OpenCode binary required")
+    def test_native_timeout_disconnects_stalled_model(self):
         started, disconnected = threading.Event(), threading.Event()
 
-        class HoldStream(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *_):
-                pass
-
+        class SlowModel(BaseHTTPRequestHandler):
             def do_POST(self):
                 self.rfile.read(int(self.headers["Content-Length"]))
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                self.wfile.write(b"data: partial fixture")
-                self.wfile.flush()
                 started.set()
-                self.connection.settimeout(3)
+                self.connection.settimeout(5)
                 try:
-                    eof = self.connection.recv(1) == b""
-                except ConnectionResetError:
-                    # Killing a client with unread data can produce a TCP reset.
-                    disconnected.set()
-                else:
-                    if eof:
+                    if self.connection.recv(1) == b"":
                         disconnected.set()
-
-        upstream = self.serve(http.server.ThreadingHTTPServer(("127.0.0.1", 0), HoldStream))
-        self.setup_gateway(f"http://127.0.0.1:{upstream.server_port}/v1", timeout=timeout)
-        return started, disconnected
-
-    def test_upstream_timeout_discards_partial_sse_and_closes_socket(self):
-        started, disconnected = self.setup_blocked_upstream(.25)
-        status, _, body = self.request({"stream": True})
-        self.assertTrue(started.is_set())
-        self.assertEqual(status, 502)
-        self.assertNotIn("partial", body)
-        event = self.response_event(1)
-        self.assertEqual(event["error_category"], "upstream_timeout")
-        self.assertTrue(event["timed_out"])
-        self.assertTrue(disconnected.wait(2))
-
-    def test_close_ends_active_request_and_refuses_new_connections(self):
-        started, disconnected = self.setup_blocked_upstream(0)
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            outcome = pool.submit(self.request, {"stream": True})
-            self.assertTrue(started.wait(2))
-            self.gateway.close()
-            self.assertEqual(outcome.result(timeout=2)[0], 502)
-        self.assertTrue(disconnected.wait(2))
-        self.assertEqual(self.response_event(1)["error_category"], "gateway_closed")
-        self.assertEqual(self.request({})[0], 502)
-        self.assertEqual(self.response_event(2)["error_category"], "gateway_closed")
-
-    def test_close_ends_tls_handshake_and_reaps_request_child(self):
-        started, disconnected = threading.Event(), threading.Event()
-
-        class StalledTLS(socketserver.BaseRequestHandler):
-            def handle(self):
-                self.request.settimeout(4)
-                if self.request.recv(4096):
-                    started.set()
-                    try:
-                        while self.request.recv(4096):
-                            pass
-                    except ConnectionResetError:
-                        pass
+                except ConnectionResetError:
                     disconnected.set()
+                except socket.timeout:
+                    pass
 
-        upstream = self.serve(socketserver.TCPServer(("127.0.0.1", 0), StalledTLS))
-        self.setup_gateway(f"https://127.0.0.1:{upstream.server_address[1]}/v1", timeout=10)
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            outcome = pool.submit(self.request, {})
-            self.assertTrue(started.wait(2))
-            self.gateway.close()
-            self.assertFalse(self.gateway.children)
-            self.assertEqual(outcome.result(timeout=2)[0], 502)
-        self.assertTrue(disconnected.wait(2))
-        self.assertEqual(self.response_event(1)["error_category"], "gateway_closed")
-
-    def test_truncated_content_length_is_rejected(self):
-        class Truncated(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *_):
-                pass
-
-            def do_POST(self):
-                self.rfile.read(int(self.headers["Content-Length"]))
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", "1024")
-                self.end_headers()
-                self.wfile.write(b'{"content":"SYNTHETIC_PARTIAL"}')
-
-        upstream = self.serve(http.server.HTTPServer(("127.0.0.1", 0), Truncated))
-        self.setup_gateway(f"http://127.0.0.1:{upstream.server_port}/v1")
-        status, _, body = self.request({})
-        self.assertEqual(status, 502)
-        self.assertNotIn("SYNTHETIC_PARTIAL", body)
-        event = self.response_event(1)
-        self.assertEqual((event["upstream_status"], event["error_category"]), (200, "upstream_truncated"))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowModel)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        self.settings.update(endpoint=f"http://127.0.0.1:{server.server_port}/v1", timeout=1)
+        argv, env = OpenCodeBackend(self.settings).launch(None)
+        with subprocess.Popen([*argv, "Read this."], cwd=self.root, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+            try:
+                self.assertTrue(started.wait(15))
+                self.assertTrue(disconnected.wait(4))
+            finally:
+                child.kill()

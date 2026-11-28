@@ -1,4 +1,5 @@
 """HTTPS fixtures for GitLab and the OpenAI-compatible provider in the VM."""
+from urllib.parse import urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
@@ -14,7 +15,10 @@ import threading
 sha = Path("/var/lib/ra-fixture/head").read_text().strip()
 replies = {}
 lock = threading.Lock()
+parallel_workers = threading.Barrier(2, timeout=35)
 error = "fixture compiler failed at step 42"
+mcp_token = "fixture-mcp-credential"
+mcp_token_next = "fixture-mcp-credential-new"
 
 
 class Site(BaseHTTPRequestHandler):
@@ -31,8 +35,12 @@ class Site(BaseHTTPRequestHandler):
 
     def do_GET(self):
         route = self.path.split("?", 1)[0]
+        if route == "/api/v4/mcp":
+            return self.reply({}, 405)
         if self.headers.get("PRIVATE-TOKEN") != "fixture-gitlab":
             return self.reply({}, 401)
+        if route == "/api/v4/user":
+            return self.reply({"id": 111, "username": "real-agent"})
         if route.endswith("/members/all/99"):
             return self.reply({"id": 99, "state": "active", "access_level": 30})
         if "/merge_requests/" in route and route.rsplit("/", 1)[1].isdigit():
@@ -49,44 +57,152 @@ class Site(BaseHTTPRequestHandler):
         if route.endswith("/jobs/90729/trace"):
             return self.reply(error, content="text/plain")
         if "/discussions/" in route:
-            thread = route.rsplit("/", 1)[1]
+            mr_path, thread = route.rsplit("/discussions/", 1)
+            iid = int(mr_path.rsplit("/", 1)[1])
             with lock:
-                return self.reply({"id": thread, "notes": replies.get(thread, [])})
+                return self.reply({"id": thread, "notes": replies.get((iid, thread), [])})
         if route.endswith("/roles"):
             return self.reply({})
         self.reply({}, 404)
 
     def do_POST(self):
-        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        payload = json.loads(raw)
+        if self.path == "/api/v4/mcp":
+            authorization = self.headers.get("Authorization")
+            if authorization not in ("Bearer " + mcp_token, "Bearer " + mcp_token_next):
+                return self.reply({}, 401)
+            if "id" not in payload:
+                self.send_response(202)
+                self.end_headers()
+                return
+            method = payload["method"]
+            if method == "initialize":
+                if payload["params"]["clientInfo"]["name"] == "REAL Agent":
+                    try:
+                        Path("/var/lib/ra-fixture/mcp-control-init-rejected").touch(exist_ok=False)
+                    except FileExistsError:
+                        pass
+                    else:
+                        return self.reply({}, 503)
+                elif Path("/var/lib/ra-fixture/mcp-read-unavailable").exists():
+                    Path("/var/lib/ra-fixture/mcp-read-rejected").touch()
+                    return self.reply({}, 401)
+                result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                          "serverInfo": {"name": "fixture", "version": "1"}}
+            elif method == "tools/list":
+                fields = {"get_pipeline": {"pipeline_id": {"type": "integer"}},
+                          "get_job": {"job_id": {"type": "integer"}, "include": {"type": "array", "items": {"type": "string"}}},
+                          "save_work_item": {key: {"type": "string"} for key in ("project_id", "type_name", "title")},
+                          "save_note": {"body": {"type": "string"}}}
+                result = {"tools": [{"name": name, "inputSchema": {
+                    "type": "object", "properties": {"id": {"type": "string"}, **properties},
+                }} for name, properties in fields.items()]}
+            elif method == "tools/call":
+                name, args = (payload["params"][key] for key in ("name", "arguments"))
+                if name == "get_pipeline":
+                    if Path("/var/lib/ra-fixture/mcp-token-rotated").exists() and authorization != "Bearer " + mcp_token_next:
+                        return self.reply({}, 401)
+                    if args != {"id": "lab/fixture", "pipeline_id": 10248}:
+                        return self.reply({}, 400)
+                    result = {"content": [{"type": "text", "text": "fixture project 496 pipeline 10248 success"}]}
+                elif name == "get_job":
+                    if args != {"id": "lab/fixture", "job_id": 90729, "include": ["log"]}:
+                        return self.reply({}, 400)
+                    result = {"content": [{"type": "text", "text": error}]}
+                elif name == "get_user" and args == {"me": True}:
+                    result = {"isError": False, "structuredContent": {"id": 111, "username": "real-agent"}}
+                elif name == "save_work_item":
+                    if args != {"project_id": "496", "type_name": "issue", "title": "MCP fixture issue"}:
+                        return self.reply({}, 400)
+                    result = {"content": [{"type": "text", "text": "fixture work item 913 created"}], "isError": False}
+                elif name == "save_note":
+                    if Path("/var/lib/ra-fixture/mcp-token-rotated").exists() and authorization != "Bearer " + mcp_token_next:
+                        return self.reply({}, 401)
+                    gid = args["discussion_id"]
+                    if args.get("project_id") != "496" or not gid.startswith("gid://gitlab/Discussion/"):
+                        return self.reply({}, 400)
+                    thread = gid.removeprefix("gid://gitlab/Discussion/")
+                    body = args["body"]
+                    with lock:
+                        notes = replies.setdefault((args["merge_request_iid"], thread), [])
+                        note_id = 1000 + sum(map(len, replies.values()))
+                        notes.append({"id": note_id, "body": body, "transport": "mcp",
+                                      "author": {"id": 111, "username": "real-agent"}})
+                    if "<!-- real-agent:note-118 -->" in body:
+                        return self.reply({}, 503)
+                    result = {"isError": False, "structuredContent": {"errors": [], "note": {
+                        "id": f"gid://gitlab/DiscussionNote/{note_id}", "discussion": {"id": gid},
+                    }}}
+                else:
+                    return self.reply({}, 405)
+            else:
+                return self.reply({}, 405)
+            return self.reply({"jsonrpc": "2.0", "id": payload["id"], "result": result})
         if "/discussions/" in self.path and self.path.endswith("/notes"):
-            thread = self.path.split("/")[-2]
+            mr_path, discussion_path = self.path.split("/discussions/", 1)
+            thread = discussion_path.removesuffix("/notes")
+            iid = int(mr_path.rsplit("/", 1)[1])
             with lock:
-                notes = replies.setdefault(thread, [])
-                note = {"id": 100 + sum(map(len, replies.values())), "body": payload["body"],
+                notes = replies.setdefault((iid, thread), [])
+                note = {"id": 1000 + sum(map(len, replies.values())), "body": payload["body"],
                         "author": {"id": 111, "username": "real-agent"}}
                 notes.append(note)
             return self.reply(note, 201)
         if not self.path.endswith("/chat/completions"):
             return self.reply({}, 404)
+        if mcp_token.encode() in raw:
+            return self.reply({"error": "MCP credential in provider request"}, 400)
+        legacy = Path("/var/lib/ra-fixture/legacy-transport").exists()
+        candidate_key = "fixture-rotated-key" if Path("/var/lib/ra-fixture/key-rotated").exists() else "fixture-direct-key"
+        key = "fixture-model" if legacy else candidate_key
+        if self.headers.get("Authorization") != "Bearer " + key or payload.get("model") != "fixture":
+            return self.reply({}, 403)
         messages = payload.get("messages", [])
         # A resumed OpenCode session also contains tool calls from earlier comments.
         # Only an observation made after the current assignment may satisfy the fixture.
         last_user = max((i for i, row in enumerate(messages) if row.get("role") == "user"), default=0)
         messages = messages[last_user:]
         evidence = any(row.get("role") == "tool" and error in row.get("content", "") for row in messages)
-        build = any("ACCEPT_COMPILE" in str(row.get("content")) for row in messages if row.get("role") == "user")
-        expected = "29" if any("ACCEPT_COMPILE_29" in str(row.get("content")) for row in messages
-                               if row.get("role") == "user") else "17"
+        goal = messages[0].get("content", "") if messages and messages[0].get("role") == "user" else ""
+        if isinstance(goal, str) and goal.startswith("{"):
+            goal = json.loads(goal)["current_goal"]
+        goal = str(goal)
+        build = "ACCEPT_COMPILE" in goal
+        expected = "29" if "ACCEPT_COMPILE_29" in goal else "17"
         built = any("REAL_RESULT=" + expected in str(row.get("content")) and "100% tests passed" in str(row.get("content"))
                     for row in messages if row.get("role") == "tool")
         has_tool = any(item["function"]["name"] == "bash" for item in payload.get("tools", []))
+        parallel = re.search(r"NETWORK_PARALLEL_(104|105)", goal)
+        if (parallel or "ACCEPT_MCP_PARALLEL" in goal) and has_tool and not any(row.get("role") == "tool" for row in messages):
+            parallel_workers.wait()
         delta = {"role": "assistant"}
         reason = "stop"
-        publish = any("ACCEPT_PUBLICATION" in str(row.get("content")) for row in messages if row.get("role") == "user")
+        publish = "ACCEPT_PUBLICATION" in goal
         proposed = any("pending_verified_workspace" in str(row.get("content")) for row in messages
                        if row.get("role") == "tool")
-        keep = any("ACCEPT_KEEP" in str(row.get("content")) for row in messages if row.get("role") == "user")
-        if keep and any(row.get("role") == "tool" for row in messages):
+        keep = "ACCEPT_KEEP" in goal
+        write = "Create an issue titled MCP fixture issue in project 496." in goal
+        if ("ACCEPT_MCP" in goal or write) and has_tool:
+            names = {tool["function"]["name"] for tool in payload["tools"]}
+            if write:
+                name, args = "save_work_item", {"project_id": "496", "type_name": "issue", "title": "MCP fixture issue"}
+            elif "ACCEPT_MCP_JOB" in goal:
+                name, args = "get_job", {"id": "lab/fixture", "job_id": 90729, "include": ["log"]}
+            else:
+                name, args = "get_pipeline", {"id": "lab/fixture", "pipeline_id": 10248}
+            if not {f"gitlab_{name}", "gitlab_save_note", "gitlab_save_work_item"} <= names:
+                delta["content"] = "Unexpected MCP tool set"
+            elif any(row.get("role") == "tool" for row in messages):
+                delta["content"] = next(row["content"] for row in reversed(messages) if row.get("role") == "tool")
+            else:
+                reason = "tool_calls"
+                delta["tool_calls"] = [{"index": 0, "id": "fixture-mcp", "type": "function", "function": {
+                    "name": f"gitlab_{name}", "arguments": json.dumps(args)}}]
+        elif "ACCEPT_REVOKED_MCP" in goal and any(
+                tool["function"]["name"].startswith("gitlab_") for tool in payload.get("tools", [])):
+            delta["content"] = "MCP tools were exposed after the credential was rejected"
+        elif keep and any(row.get("role") == "tool" for row in messages):
             delta["content"] = "Result request finished."
         elif publish and proposed:
             delta["content"] = "Verified requested file."
@@ -97,13 +213,18 @@ class Site(BaseHTTPRequestHandler):
             print("COMPUTE_TOOL_RESULT", str(last.get("content"))[-1400:], flush=True)
             delta["content"] = "Fixture build did not pass"
         elif evidence and not build:
-            delta["content"] = "Verified CI trace: " + error
+            delta["content"] = "Verified CI trace: " + error + (f" ({parallel[1]})" if parallel else "")
         elif has_tool:
             reason = "tool_calls"
-            command = ('curl -qfsS --unix-socket /tmp/gitlab-https.sock '
+            # Exercise the transport belonging to the installed revision, including rollback.
+            transport = "--unix-socket /tmp/gitlab-https.sock " if legacy else ""
+            command = ("curl -qfsS " + transport +
                        '--cacert "$CREDENTIALS_DIRECTORY/gitlab-ca-bundle" '
                        '--header "@$CREDENTIALS_DIRECTORY/gitlab-api-header" '
                        '"${RA_GITLAB_BASE_URL:?}/api/v4/projects/496/jobs/90729/trace"')
+            if parallel:
+                host = urlsplit(os.environ["GITLAB_URL"]).hostname
+                command = f"getent -s dns ahostsv4 {host} >/dev/null && " + command
             if keep:
                 command = ("ra-compute run /bin/sh -ec 'mkdir -p /build/run; echo 29 > /build/run/tally.csv; "
                            "echo cache > /build/CMakeCache.txt' && ra-compute keep run/tally.csv")

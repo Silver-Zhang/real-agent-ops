@@ -6,8 +6,9 @@ control_url = "http://192.168.9.29:18081" # GitLab 能访问的 Control 地址�
 listen_host = "0.0.0.0"                    # Control 绑定的本机接口；监听端口取自 control_url
 
 [gitlab]
+# mcp_enabled = true                       # 安装细粒度令牌后启用 Worker MCP
 url = "https://gitlab.reallab.org.cn"      # 实例对外的 HTTPS 地址，Control、Git 和 Job 日志 Skill 共用
-proxy_ip = "192.168.9.74"                 # Worker TLS 代理实际连接的 IPv4 地址
+proxy_ip = "192.168.9.74"                 # 旧版 TLS 代理配置，保留供回退
 allowed_sources = ["192.168.9.74/32", "127.0.0.1/32"] # 现役 GitLab 和本机；填写实际 Webhook 来源 IP 或 CIDR
 bot_username = "real-agent"               # GitLab 上用于 @ 提及的 Bot 用户名
 git_author_name = "REAL Agent"            # Agent 创建 Git 提交时写入的公开作者名
@@ -30,8 +31,9 @@ retention_calendar = "daily"              # systemd OnCalendar，触发已结束
 backend = "opencode"                      # 默认 Worker 后端；已登记的项目可单独选择已安装的后端
 # 二进制版本、下载地址与校验值由 agent/real_agent/opencode.lock.json 固定，随代码发布。
 [agent.opencode]
-endpoint = "https://api.deepseek.com"     # 模型提供方的 HTTPS 服务地址，API key 用 RA_MODEL_API_KEY 注入
+endpoint = "https://api.deepseek.com"     # 兼容 Chat Completions 的 HTTPS 服务地址
 model = "deepseek-flash"                  # 提供方公布的模型标识
+credential = "model-api-key"              # 配置目录下 credentials/ 中的密钥文件名
 context_tokens = 1048576                  # 模型支持的上下文长度（token）
 output_tokens = 393216                    # 单次回复的输出上限（token）
 
@@ -58,7 +60,7 @@ worker_home = "/data/real-agent-worker"         # 按项目和 MR 分配源码�
 runtime_home = "/data/real-agent-runtime"       # 运行状态和持久化构建目录
 runtime_run = "/run/real-agent-runtime"         # systemd 管理的 Runtime socket 目录
 launcher_socket = "/run/real-agent-worker-launch.sock" # 本机 Worker 启动器监听地址
-gitlab_socket = "/run/real-agent-gitlab-https/socket"   # Worker 访问 GitLab 的宿主机代理 socket
+gitlab_socket = "/run/real-agent-gitlab-https/socket"   # 旧版 GitLab 代理 socket，保留供回退
 gitlab_ca = "/etc/ssl/certs/ca-certificates.crt"       # 用于校验 GitLab 证书的 CA bundle
 gitlab_header = "/etc/real-agent-ci/gitlab-api-header" # Job 日志只读凭据所在文件
 # Rootless Docker 按 Linux 用户会话约定使用 /run/user/<accounts.runtime.uid>/docker.sock。
@@ -76,9 +78,8 @@ max_environments = 1         # 同时运行的计算环境数
 max_lease_seconds = 0        # 省略 seconds 时使用此值；临时共享环境设 0 表示持续到任务释放
 
 [resources.worker_policy]
-max_workers = 1              # Control 同时处理的任务数
+max_workers = 2              # 不同 MR 最多同时处理两项任务；同一 MR 依次处理
 executor_timeout_seconds = 0 # 单个任务的总时限；0 表示不设总时限
-provider_max_calls = 0       # 每个任务允许的模型调用次数；0 表示不限次数
 provider_timeout_seconds = 0 # 每个模型请求的时限；0 表示不设请求时限
 
 # 下列 systemd 预算由主机管理员分配。cpu_percent 的 100 表示一个逻辑 CPU，

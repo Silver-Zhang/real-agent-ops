@@ -5,7 +5,7 @@
 | 目录 | 用途 |
 | --- | --- |
 | [control](control/) | 接收 Webhook、任务调度、日志保留、Git 凭据配置 |
-| [worker](worker/) | Worker 启动器、隔离单元、GitLab TLS 代理、公共指令和 Skills |
+| [worker](worker/) | Worker 启动器、systemd 服务单元、公共指令和 Skills |
 | [runtime](runtime/) | Rootless Docker 计算服务单元 |
 | [migrations](migrations/) | 以旧发布提交号命名的文件校验清单，供首次迁移现场配置时核对 |
 

@@ -9,7 +9,9 @@
 3. 构建并校验 Ubuntu 24.04 Worker 底座和固定 OpenCode 二进制。从同一提交将 `agent/tools/deploy_agent.py` 安装为 `/usr/local/sbin/real-agent-deploy`，将 `agent/real_agent/site_settings.py` 安装为同目录的 `site_settings.py`，两个文件均由 root 管理。已有主机同样需要准备部署配置，再用预览确认脚本能识别现役发布。 [构建 Worker 底座](build-worker-rootfs.md) · [部署工具](../agent/tools/deploy_agent.py)
 4. 按下节准备归档，执行预览和切换。服务通过验收后，再接入获准项目。 [项目接入](projects.md)
 
-原先使用 JSON 或环境变量的主机，先将实际授权范围、模拟模式、模型端点和限额逐项核对到 TOML。历史授权列表与新配置同时存在且不一致时，Control 会拒绝启动。轮换模型端点时，按新目标配置专属模型凭据。
+原先使用 JSON 或环境变量的主机，先将实际授权范围、模拟模式、模型端点和限额逐项核对到 TOML。历史授权列表与新配置同时存在且不一致时，Control 会拒绝启动。升级前按 `agent.opencode.credential` 在 `<paths.config_dir>/credentials/` 备好模型密钥。保留原版本所需的认证材料供回退。旧 `provider_max_calls = 0` 可直接升级，使用过非零次数上限的站点需先确认取消该上限并移除该项。[模型与密钥](agent-configuration.md#管理模型与密钥)
+
+启用 GitLab MCP 时，先安装站点专用的细粒度令牌。部署预览会核对凭据文件的所有者和权限。验收选用已知项目中的一条流水线，确认 Agent 通过官方 MCP 读到 GitLab 返回的状态。[GitLab MCP 配置](agent-configuration.md#mcp)
 
 ## 准备发布包
 
@@ -82,6 +84,8 @@ test -n "$control" && test "$control" = "$runtime" &&
 
 - 核对基础服务和健康接口。运行任务时，确认该 Worker 的 `RootDirectory` 指向同一发布下的 `worker-root`。 [服务检查](operations.md#检查服务状态)
 - 在获准的 MR 发一条新评论，确认入队、执行、回复 ID 与原讨论一致。按变更范围验证 Job 日志读取、同一讨论追问和构建。需要检查去重时，重送同一事件，核对回执未增加。
+- 验收 MCP 时，让 Agent 查询已知流水线，从任务的 `agent.stdout.log` 核对 `gitlab_get_pipeline` 和返回状态。在 `real-agent-worker-reply@*.service` 的日志核对 `save_note` 返回的回复 ID，确认它与任务回执和原讨论一致。发布站点需允许不同 MR 并行时，核对 `resources.worker_policy.max_workers` 至少为 2。
+- 验收 MCP 写入时，在获准的测试项目用自然语言 [指定操作和目标](agent-configuration.md#mcp)。核对 Worker 的工具结果、GitLab 目标对象和讨论中的任务回执。重送同一个 Webhook 事件后，检查对象和回帖均只有一份。
 - 记录切换前后版本、验证用的 MR 和回复 ID。确认历史回执可查后恢复日常接单。
 
 ## 回退

@@ -8,10 +8,18 @@
 | 项目指令 | 对应业务仓库根目录的 `AGENTS.md` | Worker 读取当前 MR 的 `/workspace/AGENTS.md` |
 | 公共 Skills | [agent/deploy/worker/skills/](../agent/deploy/worker/skills/) 中各目录的 `SKILL.md` | 安装到 `/opt/real-agent/share/skills/` |
 | 项目 Skills | 对应业务仓库的 `.opencode/skills/<名称>/SKILL.md` | Worker 从当前 MR 的 `/workspace/.opencode/skills/` 加载 |
-| 后端与模型 | `deployment.toml` 的 `agent` 段 | Control 结合项目登记的后端覆盖，再为任务生成 OpenCode 配置 |
+| 后端与模型 | `deployment.toml` 的 `agent` 段 | Control 按项目选择后端，Worker 用站点参数启动 OpenCode |
 | 资源、站点与凭据 | 根目录的 `deployment.toml` | 发布时渲染服务单元；凭据取自受限文件 |
 
 本仓库根目录的 [AGENTS.md](../AGENTS.md) 用于开发和维护本仓库。更新线上 Worker 的公共指令或 Skills 时，修改对应源码后，随 Worker RootFS 重新构建并发布。项目指令和 Skills 跟随 GitLab 核实的 MR 工作区加载。OpenCode 的启动配置由 Worker 生成，项目的可执行 OpenCode 配置和插件加载处于禁用状态。 [RootFS 构建脚本](../agent/tools/prepare.sh) · [OpenCode 后端](../agent/real_agent/agent_backend.py)
+
+## 管理模型与密钥
+
+Worker 从只读任务文件取得站点 `[agent.opencode]` 配置的端点、模型名和 token 限额，OpenCode 直接通过 HTTPS 访问该端点。
+
+管理员将模型密钥保存在 `<paths.config_dir>/credentials/` 下。目录权限为 `0700`，文件为 `root:root 0600`。`credential` 填文件名，默认 `model-api-key`。systemd 在每次启动 Worker 时载入该文件，OpenCode 从本次 Worker 的凭据目录读取。轮换同名文件后，下一个启动的 Worker 自动使用新密钥。
+
+模型请求时限与整项任务时限分别由 `resources.worker_policy.provider_timeout_seconds` 和 `executor_timeout_seconds` 配置，均可用 `0` 表示不限时。
 
 ## Agent 可用的工具
 
@@ -21,11 +29,27 @@
 | [ra-compute](../agent/tools/ra-compute) | 在项目计算容器内执行编译和测试，复用该 MR 的 `/build` |
 | [ra-discussions](../agent/tools/ra-discussions) | 读取当前 MR 的讨论 |
 | [ra-publish](../agent/tools/ra-publish) | 将已授权的文件更新交给 Control 核验和发布 |
-| [gitlab-job-diagnosis](../agent/deploy/worker/skills/gitlab-job-diagnosis/SKILL.md) | 指导 Agent 通过站点 HTTPS 通道和 `curl` 查询 GitLab 流水线及 Job 日志 |
+| [gitlab-job-diagnosis](../agent/deploy/worker/skills/gitlab-job-diagnosis/SKILL.md) | 用可用的 MCP 工具查询流水线和 Job，通过站点 HTTPS 补读原始 trace |
 
 ## MCP
 
-正式部署的 systemd Worker 使用 `RA_EXECUTOR=worker`。systemd Worker 的 OpenCode 配置由 `agent_backend.py` 生成，其中没有 MCP server 注册项。GitLab 讨论、代码发布和编译分别使用上表中的命令。
+在站点 `deployment.toml` 中设置 `gitlab.mcp_enabled = true` 后，OpenCode 直接连接 `<gitlab.url>/api/v4/mcp`。该配置默认关闭。Control 负责接单和回执，Worker 执行 GitLab MCP 调用，Runtime 负责计算。
+
+使用站点的 GitLab Agent 账号创建细粒度个人访问令牌，添加用户级 `MCP tool → Execute`。管理员将令牌保存为 `<paths.config_dir>/credentials/gitlab-mcp-token`，文件由 root 所有，权限为 `0600`。systemd 启动分析 Worker 和回帖 Worker 时加载凭据。轮换时在同目录原子替换文件，下一次启动的 Worker 使用新令牌。核对读工具和回帖都可用后，再撤销旧令牌。 [GitLab MCP 认证](https://docs.gitlab.com/user/model_context_protocol/mcp_server/#authentication)
+
+GitLab 拒绝 MCP 访问时，Job 日志仍可通过原有 HTTPS 查询。如果回帖也被拒绝，未确认的 MR 回复会保留在现有投递记录中。更换有效令牌后，新 Worker 可以恢复 MCP。
+
+正式任务提供 27 项读取工具和 10 项写入工具。Agent 根据发起评论的自然语言请求选择工具，写入遵循该评论授权的操作和目标。演练任务提供 27 项读取工具。GitLab 按令牌及其账号的实际权限校验调用。项目资料可跨项目查阅。同一 MR 的任务依次运行，不同 MR 受站点并发上限调度。
+
+发起 GitLab 任务的评论示例。
+
+```text
+@real-agent 请在当前测试项目创建一个标题为「流水线日志验收」的 Issue。
+```
+
+写入所需的细粒度令牌权限随动作变化。创建分支和提交分别使用 `Branch → Create` 和 `Commit → Create`，Fork 使用 `Project → Fork`，创建和重试流水线分别使用 `Pipeline → Create` 和 `Pipeline → Update`，创建工作项和原讨论评论使用 `Work Item → Create`。MR 的创建、更新、批准和合并分别使用 `Merge Request` 对应的动作。 [GitLab REST 权限](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_rest/) · [GitLab GraphQL 权限](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_graphql/)
+
+Control 登记最终回复后，通过本机 socket 启动一个回帖 Worker。这个 Worker 使用与分析 Worker 相同的账号和 RootFS，校验令牌身份后直接调用官方 `save_note`，再把回复 ID 交回 Control。Control 保存回执和去重标记，回执丢失时通过 REST 核对原讨论。Issue 回帖和代码发布沿用已有流程。GitLab 按 `@real-agent` 在目标项目中的权限校验 MCP 调用。 [19.5.8 MCP 工具定义](https://gitlab.com/gitlab-org/gitlab/-/blob/v19.5.8-ee/app/services/mcp/tools/notes/save_note_service.rb)
 
 ## 升级 OpenCode 和增加后端
 

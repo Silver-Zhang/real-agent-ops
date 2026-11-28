@@ -25,9 +25,8 @@ from .deployment import SITE, SETTINGS, CONTROL_STATE, checked_worker_directory,
 from .executor import ExecutionArtifacts, ExecutionResult, ExecutionStatus
 from .local_docker import STANDARD_IMAGE
 from .local_runtime import _write_json
-from .opencode import ModelGatewayRefused, model_gateway_failure
 from .publication import Publication, PublicationRefused, check_scope
-from .runtime_socket import MAX_FRAME, RuntimeClient, RuntimeServer, receive, send
+from .runtime_socket import RuntimeClient, RuntimeServer, receive, send
 from .source_limits import check_source_profile
 from .storage import available_storage
 from .worker_source import stable_capture
@@ -181,9 +180,8 @@ class _WorkerHandler(socketserver.BaseRequestHandler):
             _, uid, _ = struct.unpack("3i", self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
             if uid not in self.server.allowed_uids:
                 raise ValueError("Worker peer refused")
-            message = receive(self.request, max_frame=4 * 1024**2, allow_model_frame=True)
-            response_limit = None if message["kind"] == "provider" else MAX_FRAME
-            send(self.request, self.server.runtime(message), max_frame=response_limit)
+            message = receive(self.request, max_frame=4 * 1024**2)
+            send(self.request, self.server.runtime(message))
         except Exception:
             try:
                 send(self.request, {"error": "Worker task capability refused"})
@@ -204,15 +202,13 @@ class WorkerAdmissionError(ValueError):
 class WorkerExecutor:
     """A note owns a systemd Worker and acquires compute on its first command."""
 
-    def __init__(self, baseline, runtime, jobs, launcher, provider, *, adapters=("opencode",),
+    def __init__(self, baseline, runtime, jobs, launcher, model=None, *, adapters=("opencode",),
                  default_adapter="opencode", temporary_only=False, compute_image=STANDARD_IMAGE,
-                 compute_limits=None, source_profile="default", dependencies=None, repair_build=False, gitlab=None,
-                 model_limits=None):
+                 compute_limits=None, source_profile="default", dependencies=None, repair_build=False, gitlab=None):
         self.baseline, self.runtime, self.jobs = baseline, runtime, Path(jobs)
-        self.launcher, self.provider_factory = launcher, provider
+        self.launcher, self.model = launcher, model
         self.adapters = frozenset(adapters)
         self.default_adapter = default_adapter
-        self.model_limits = model_limits
         self.dependencies = dependencies
         self.repair_build = repair_build
         self.gitlab = gitlab
@@ -247,7 +243,7 @@ class WorkerExecutor:
         if self.cancelled.is_set():
             raise ValueError("Worker canceled")
         kind = message.pop("kind")
-        if self.query_only and kind not in ("provider", "discussions"):
+        if self.query_only and kind != "discussions":
             return {"error": "workspace: none permits GitLab queries only"}
         if kind == "install-objects":
             with self.lease_lock:
@@ -285,13 +281,6 @@ class WorkerExecutor:
                     return {"error": "A different publication is already registered for this task"}
                 self.publication = (mode, plan)
             return {"status": "pending_verified_workspace", "mode": mode}
-        if kind == "provider":
-            if self.provider is None:
-                raise ValueError("backend has no model gateway")
-            try:
-                return self.provider(message["body"])
-            except ModelGatewayRefused as exc:
-                return model_gateway_failure(exc.category)
         if kind == "discussions":
             timeout = min(5, self.compute_deadline - time.monotonic())
             if self.gitlab is not None and task is not None and timeout > 0:
@@ -592,8 +581,9 @@ class WorkerExecutor:
             info = source.stat()
             self.source_identity = (info.st_dev, info.st_ino)
             spec, mode = self.policy(context, control)
-            if self.model_limits:
-                spec["model_limits"] = self.model_limits
+            if spec["adapter"] == "opencode":
+                spec["model"] = self.model
+                spec["gitlab_write"] = task.mode == "live"
             if self.repair_build:
                 self.environment("ensure-build")
             self.initializing = spec["initialize"]
@@ -607,7 +597,6 @@ class WorkerExecutor:
         _write_json(marker, {"reason": "Worker and compute lease not finalized", "slot": self.key})
         cleanup = []
         server = thread = None
-        self.provider = None
         start_attempted = False
         seed_written = False
         start_confirmed = False
@@ -645,8 +634,6 @@ class WorkerExecutor:
             for path in (stdout_path, stderr_path):
                 evidence.durable_bytes(path, b"")
             backend = backend_for(spec["adapter"])
-            if backend.uses_provider:
-                self.provider = self.provider_factory()
             server = WorkerChannel(control / "job.sock", lambda message: self.channel_request(message, task),
                                    self.launcher.uid)
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .1})
@@ -701,8 +688,6 @@ class WorkerExecutor:
                 if unit_exit is None:
                     unit_exit = stopped_status
                 self.stopped = "worker-stop" not in cleanup
-            if self.provider is not None and hasattr(self.provider, "close"):
-                attempt("provider-close", self.provider.close)
             if thread is not None and thread.ident is not None:
                 attempt("channel-shutdown", server.shutdown)
             if server is not None:

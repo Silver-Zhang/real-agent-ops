@@ -31,6 +31,17 @@ site["resources"]["storage"]["task_mib"] = 128
 write_profile(profile, site)
 PYTHON
 fi
+PYTHONPATH="$agent/tests" python3 - "$inputs/deployment.toml" "$inputs/candidate.toml" <<'PYMODEL'
+import os, sys, tomllib
+from pathlib import Path
+from site_fixture import write_profile
+old, new = map(Path, sys.argv[1:])
+site = tomllib.loads(old.read_text())
+site["agent"]["opencode"]["credential"] = "test-model"
+if os.environ.get("RA_TEST_GITLAB_MCP") == "1":
+    site["gitlab"]["mcp_enabled"] = True
+write_profile(new, site)
+PYMODEL
 guest_hostname=$(python3 -c 'import sys,tomllib;print(tomllib.load(open(sys.argv[1],"rb"))["hostname"])' "$inputs/deployment.toml")
 cp "$RA_TEST_OPENCODE_BIN" "$inputs/opencode"
 repo=$(git -C "$agent" rev-parse --show-toplevel)

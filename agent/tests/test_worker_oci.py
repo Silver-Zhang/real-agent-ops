@@ -29,7 +29,7 @@ from tests.support import make_config, make_store, headers, encoded, note_payloa
 from real_agent.local_docker import STANDARD_IMAGE, require_limits
 from real_agent.worker_execution import WorkerExecutor
 from tests.gitsupport import git
-from tests.test_opencode import PipelineFixture, ScriptedModel, event_stream
+from tests.test_opencode import LocalProvider, PipelineFixture, ScriptedModel, event_stream
 from tests.test_compute_environments import FakeEnvironment
 
 PLATFORM_RULES = Path(__file__).resolve().parents[1] / "deploy/worker/Agent.md"
@@ -43,8 +43,8 @@ class PodmanFixture(FakeEnvironment):
     def call(self, *args):
         return subprocess.run([*self.prefix, *args], capture_output=True, check=True, timeout=20).stdout
 
-    def flags(self, name):
-        return ["--name", name, "--pull=never", "--network=none", "--volume", "/usr:/usr:ro",
+    def flags(self, name, network="none"):
+        return ["--name", name, "--pull=never", f"--network={network}", "--volume", "/usr:/usr:ro",
                 "--cap-drop=all", "--security-opt=no-new-privileges", "--cpus=2", "--memory=2048m",
                 "--pids-limit=128", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m"]
 
@@ -97,6 +97,7 @@ class OCIWorker:
         lib.mkdir(parents=True)
         wrapper = Path(__file__).parents[1] / "tools" / "ra-compute"
         shutil.copyfile(wrapper, root / "unprivileged" / "ra-compute")
+        (root / "unprivileged/model-api-key").write_text("oci-fixture")
         (root / "unprivileged" / "ra-compute").chmod(0o755)
         shutil.copy2(shutil.which("rg") or "/usr/bin/rg", root / "unprivileged/rg")
         share = root / "share"
@@ -156,12 +157,13 @@ echo 'Verified previous build cache'
         home = source.parent / "home"
         home.mkdir(exist_ok=True)
         self.name = "ra-worker-worker-" + str(os.getpid())
-        argv = [*self.podman.prefix, "run", *self.podman.flags(self.name), "--workdir=/workspace",
+        argv = [*self.podman.prefix, "run", *self.podman.flags(self.name, network="host"), "--workdir=/workspace",
                 "--volume", f"{control}:/control:ro", "--volume", f"{source}:/workspace",
                 "--volume", f"{self.root / 'unprivileged'}:/agent:ro",
                 "--volume", f"{self.adapters}:/opt/real-agent/adapters:ro",
                 "--volume", f"{self.root / 'share'}:/opt/real-agent/share:ro", "--volume", f"{home}:/home/agent",
                 "--volume", f"{self.binary}:/opencode:ro",
+                "--env", "CREDENTIALS_DIRECTORY=/agent",
                 "--env", "PYTHONPATH=/agent", "--env", "RA_OPENCODE=/opencode",
                 "--env", "PATH=/agent:/usr/bin:/bin",
                 "--env", "RA_JOB_SOCKET=/control/job.sock", "--env", "HOME=/home/agent",
@@ -189,6 +191,12 @@ def bash(command):
 @unittest.skipUnless(os.getenv("RA_TEST_OCI_ROOT") and os.getenv("RA_TEST_OPENCODE_BIN"),
                      "set verified OpenCode and isolated local OCI fixture store")
 class RealWorkerTests(PipelineFixture):
+    def provider_settings(self, callback):
+        upstream = LocalProvider(callback)
+        self.addCleanup(upstream.close)
+        return {"model": "model", "endpoint": upstream.endpoint, "context_tokens": 131072,
+                "output_tokens": 8192, "timeout": 0}
+
     def test_native_subagent_can_read_and_parent_replies_to_a_goal_only(self):
         root = Path(os.environ["RA_TEST_OCI_ROOT"])
         podman = PodmanFixture(["/usr/bin/podman", "--root", str(root / "store"), "--runroot", str(root / "run")])
@@ -212,7 +220,8 @@ class RealWorkerTests(PipelineFixture):
             return event_stream(tool=("task", {"description": "Check return value", "prompt": "CHILD_PROMPT_63",
                                                "subagent_type": "explore"}))
 
-        backend = self.broker(lambda m, r: WorkerExecutor(m, self.client, r, launcher, lambda: model),
+        settings = self.provider_settings(model)
+        backend = self.broker(lambda m, r: WorkerExecutor(m, self.client, r, launcher, settings),
                               worker_workspace=True)
         request = self.request()
         request["task"]["body"] = "What does this program return?"
@@ -335,7 +344,8 @@ class RealWorkerTests(PipelineFixture):
                  "cmake /workspace; cmake --build .; ctest --output-on-failure; touch /build/passed' "
                  "&& test -r /build/passed"),
         ])
-        backend = self.broker(lambda m, r: WorkerExecutor(m, self.client, r, launcher, lambda: model),
+        settings = self.provider_settings(model)
+        backend = self.broker(lambda m, r: WorkerExecutor(m, self.client, r, launcher, settings),
                               worker_workspace=True)
         transport = RecordingTransport([
             (200, json.dumps({"target_project_id": 98, "iid": 1, "source_project_id": 98, "source_branch": "main", "sha": self.origin.head}).encode()),
@@ -362,7 +372,7 @@ class RealWorkerTests(PipelineFixture):
                        if line.startswith("RA_WORKER ")]
         self.assertEqual(diagnostics[-1]["stage"], "WORKER_EXITED")
         self.assertEqual(diagnostics[-1]["exit_code"], 0)
-        self.assertGreaterEqual(sum(event["stage"] == "PROVIDER_RESPONSE" for event in diagnostics), 2)
+        self.assertGreaterEqual(model.calls, 2)
         reply = transport.requests[-1]
         self.assertEqual(reply["method"], "POST")
         self.assertIn(payload["object_attributes"]["discussion_id"], reply["url"])
@@ -451,7 +461,8 @@ printf 'plain response from workspace %s' "$(pwd)"
             ("grep", {"path": "/workspace", "pattern": "int main", "include": "*.c"}),
             ("read", {"filePath": "/workspace/main.c"}),
         ])
-        backend = self.broker(lambda m, r: WorkerExecutor(m, self.client, r, launcher, lambda: model),
+        settings = self.provider_settings(model)
+        backend = self.broker(lambda m, r: WorkerExecutor(m, self.client, r, launcher, settings),
                               worker_workspace=True)
         store = make_store(str(self.tmp / "conversation"))
         config = make_config(allowed_projects=("lab/synthetic",), dry_run=True)
@@ -541,7 +552,8 @@ printf 'plain response from workspace %s' "$(pwd)"
                  "/usr/bin/mpirun.openmpi --allow-run-as-root --mca btl self,vader -np 2 /build/mpi && "
                  "gcc -fopenmp /workspace/omp.c -o /build/omp && OMP_NUM_THREADS=2 /build/omp && touch /build/passed'"),
         ])
-        backend = self.broker(lambda m, r: WorkerExecutor(m, self.client, r, launcher, lambda: first,
+        settings = self.provider_settings(first)
+        backend = self.broker(lambda m, r: WorkerExecutor(m, self.client, r, launcher, settings,
                                                          adapters=("opencode", "fixture-cli")), worker_workspace=True)
         request = self.request()
         request["timeout"] = 90

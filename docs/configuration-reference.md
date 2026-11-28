@@ -6,9 +6,10 @@
 | --- | --- |
 | 修改主机、GitLab、Webhook 地址和来源 | 顶层地址与 `gitlab` |
 | 修改 Git 提交显示的作者名和邮箱 | `gitlab.git_author_name`、`gitlab.git_author_email` |
+| 启用 Worker 的 GitLab MCP | `gitlab.mcp_enabled = true`，凭据路径见 [MCP 配置](agent-configuration.md#mcp) |
 | 修改模型、任务接入、尝试次数或日志保留 | `agent`、`control` |
 | 修改计算镜像、CPU、内存、PID、租约和存储 | `compute`、`resources.compute`、`resources.storage` |
-| 修改 Worker 并发、任务时限、模型请求预算 | `resources.worker_policy` |
+| 修改 Worker 并发、任务时限、单次模型请求时限 | `resources.worker_policy` |
 | 修改主机上的 systemd 预算 | `resources.control`、`runtime`、`worker`、`workers_slice`、`launcher`、`services` |
 | 迁移服务账号或数据位置 | `accounts`、`paths`；在已有主机同步核对文件所有者 |
 | 修改 Git 命令时限 | `resources.git` |

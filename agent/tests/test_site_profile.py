@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from urllib.parse import urlsplit
 
@@ -20,7 +19,6 @@ from real_agent.site_settings import render, values
 
 AGENT = Path(__file__).resolve().parents[1]
 DEPLOY = AGENT / "deploy"
-PROXY = Path("/usr/lib/systemd/systemd-socket-proxyd")
 HOST = "gitlab.second-site.test"
 IMAGE = "images.second-site.test/build/base@sha256:" + "2" * 64
 EXTRA_IMAGE = "images.second-site.test/build/extra@sha256:" + "3" * 64
@@ -66,16 +64,35 @@ class SiteProfileTests(unittest.TestCase):
     def unit(self, template):
         return render((DEPLOY / template).read_text(), self.settings)
 
+    def test_mcp_loads_a_worker_credential_only_when_enabled(self):
+        self.save()
+        unit = "worker/real-agent-worker@.service"
+        control = "control/real-agent-control.service"
+        self.assertNotIn("gitlab-mcp", self.unit(unit))
+        self.assertNotIn("real-agent-worker-reply.socket", self.unit(control))
+        self.site["gitlab"]["mcp_enabled"] = True
+        self.site["resources"]["worker_policy"]["max_workers"] = 2
+        self.save()
+        rendered = self.unit(unit)
+        load = f"LoadCredential=gitlab-mcp-token:{self.settings['CONFIG_DIR']}/credentials/gitlab-mcp-token"
+        self.assertIn(load, rendered)
+        self.assertIn(load, self.unit("worker/real-agent-worker-reply@.service"))
+        self.assertNotIn(load, self.unit(control))
+        self.assertIn("Requires=real-agent-worker-reply.socket", self.unit(control))
+        relay = self.unit("worker/real-agent-worker-reply.socket")
+        self.assertIn(f"ListenStream={self.settings['LAUNCHER_SOCKET']}.reply", relay)
+        self.assertIn("SocketGroup=alternate_control_group\nSocketMode=0660", relay)
+        self.site["gitlab"]["mcp_enabled"] = "true"
+        with self.assertRaisesRegex(ValueError, "mcp_enabled"):
+            self.save()
+
     def test_site_config_reaches_units_control_runtime_and_credentials(self):
         self.save()
         active = self.settings["ACTIVE_PROFILE"]
         control = self.unit("control/real-agent-control.service")
         worker = self.unit("worker/real-agent-worker@.service")
         runtime = self.unit("runtime/real-agent-runtime.service")
-        proxy = self.unit("worker/systemd/real-agent-gitlab-https.service")
         launcher = self.unit("worker/real-agent-worker-launch.socket")
-        worker_dropin = self.unit("worker/systemd/real-agent-worker@.service.d/60-gitlab-https.conf")
-        socket_unit = self.unit("worker/systemd/real-agent-gitlab-https.socket")
 
         self.assertIn(f"RA_SITE_PROFILE={active}", control)
         self.assertIn(f"TasksMax={self.site['resources']['control']['tasks']}", control)
@@ -87,16 +104,13 @@ class SiteProfileTests(unittest.TestCase):
         self.assertIn(f"RA_GITLAB_BASE_URL=https://{HOST}:18443", worker)
         self.assertNotIn("RA_SITE_PROFILE", worker)
         self.assertIn(f"ListenStream={self.settings['LAUNCHER_SOCKET']}", launcher)
-        self.assertIn(f"ListenStream={self.settings['GITLAB_SOCKET']}", socket_unit)
-        self.assertIn(f"BindReadOnlyPaths={self.settings['GITLAB_SOCKET']}:/tmp/gitlab-https.sock", worker_dropin)
-        self.assertIn(f"LoadCredential=gitlab-ca-bundle:{self.settings['GITLAB_CA']}", worker_dropin)
+        self.assertIn(f"LoadCredential=model-api-key:{self.settings['CONFIG_DIR']}/credentials/model-api-key", worker)
+        self.assertIn(f"LoadCredential=gitlab-ca-bundle:{self.settings['GITLAB_CA']}", worker)
         self.assertIn(f"{self.settings['WORKER_WORKSPACES']}/%I/repo:/workspace", worker)
         self.assertIn(f"BindReadOnlyPaths=/run/user/{self.site['accounts']['runtime']['uid']}/docker.sock", runtime)
-        self.assertIn("IPAddressAllow=127.0.0.1/32", proxy)
-        self.assertIn("127.0.0.1:18443", proxy)
-        self.assertNotIn("agent-sandbox", control + runtime + worker + proxy + launcher)
-        self.assertNotIn("fixture.test", control + runtime + worker + proxy)
-        self.assertNotIn("/srv/ra-fixture/", control + runtime + worker + proxy)
+        self.assertNotIn("agent-sandbox", control + runtime + worker + launcher)
+        self.assertNotIn("fixture.test", control + runtime + worker)
+        self.assertNotIn("/srv/ra-fixture/", control + runtime + worker)
 
         check = """
 import json
@@ -137,9 +151,19 @@ print(json.dumps({
                 env={**self.env, "RA_GITLAB_TOKEN": "fixture"})
             self.assertEqual(response, "username=oauth2\npassword=fixture\n" if allowed else "")
 
-    @unittest.skipUnless(PROXY.is_file() and all(shutil.which(tool) for tool in
-                        ("curl", "openssl", "systemd-socket-activate")), "local TLS proxy tools unavailable")
-    def test_job_log_skill_reads_second_site_through_tls_proxy(self):
+    def test_model_credential_selection_and_legacy_call_limit(self):
+        self.site["agent"]["opencode"]["credential"] = "second-provider"
+        policy = self.site["resources"]["worker_policy"]
+        policy["provider_max_calls"] = 0
+        self.save()
+        self.assertEqual(self.settings["MODEL_CREDENTIAL"], self.settings["CONFIG_DIR"] + "/credentials/second-provider")
+        self.assertNotIn("RESOURCE_WORKER_POLICY_PROVIDER_MAX_CALLS", self.settings)
+        policy["provider_max_calls"] = 5
+        with self.assertRaisesRegex(ValueError, "provider_max_calls"):
+            self.save()
+
+    @unittest.skipUnless(shutil.which("curl") and shutil.which("openssl"), "local TLS tools unavailable")
+    def test_job_log_skill_reads_second_site_through_https(self):
         seen = []
 
         class GitLab(BaseHTTPRequestHandler):
@@ -168,25 +192,13 @@ print(json.dumps({
         self.site["gitlab"]["url"] = f"https://{HOST}:{server.server_port}"
         self.save()
 
-        address = self.settings["GITLAB_SOCKET"]
-        endpoint = self.settings["GITLAB_UPSTREAM"]
-        proxy = subprocess.Popen(["systemd-socket-activate", "-l", address, PROXY, endpoint],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(proxy.wait, 3)
-        self.addCleanup(proxy.terminate)
-        deadline = time.monotonic() + 3
-        while not Path(address).is_socket():
-            self.assertIsNone(proxy.poll())
-            self.assertLess(time.monotonic(), deadline)
-            time.sleep(0.02)
-
         credentials = self.root / "credentials"
         credentials.mkdir()
         (credentials / "gitlab-ca-bundle").symlink_to(ca)
         (credentials / "gitlab-api-header").write_text("PRIVATE-TOKEN: fixture-only\n")
         skill = (DEPLOY / "worker/skills/gitlab-job-diagnosis/SKILL.md").read_text()
         command = skill.split("```sh\n", 1)[1].split("```", 1)[0]
-        command = command.replace("/tmp/gitlab-https.sock", '"$FIXTURE_SOCKET"')
+        command = command.replace("curl -q", f"curl -q --resolve {HOST}:{server.server_port}:127.0.0.1")
         command = command.replace("PROJECT_ID", "17").replace("JOB_ID", "23")
         worker = self.unit("worker/real-agent-worker@.service")
         gitlab_env = dict(line.removeprefix("Environment=").split("=", 1) for line in worker.splitlines()
@@ -196,8 +208,7 @@ print(json.dumps({
         result = subprocess.check_output(
             ["/bin/sh", "-ec", command], text=True, timeout=5,
             env={**self.env, "no_proxy": "*", "NO_PROXY": "*",
-                 **gitlab_env, "CREDENTIALS_DIRECTORY": str(credentials),
-                 "FIXTURE_SOCKET": address})
+                 **gitlab_env, "CREDENTIALS_DIRECTORY": str(credentials)})
         self.assertEqual(result, "alternate-site job trace\n")
         self.assertEqual(seen, [("/api/v4/projects/17/jobs/23/trace",
                                  urlsplit(url).netloc, "fixture-only")])

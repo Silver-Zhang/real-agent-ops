@@ -77,33 +77,33 @@ def remaining(deadline):
 
 def run_agent(spec, deadline):
     name = spec["adapter"]
-    backend = backend_for(name, spec.get("model_limits"))
+    backend = backend_for(name, spec.get("model"), gitlab_write=spec.get("gitlab_write") is True)
     continuation = spec.get("continuation") or {}
     session = continuation.get("session") if continuation.get("previous_adapter") == name else None
     history = spec.get("previous_notes") or []
     context = {key: spec[key] for key in ("merge_request", "workspace_update", "discussion_history_incomplete")
                if key in spec}
     remaining(deadline)
-    with backend.launch(session, report) as (argv, env):
-        if name == "opencode" and session and not backend.session_exists(argv[0], session, env, remaining(deadline)):
-            argv = argv[:-2]  # The adapter appends --session and its ID.
-            session = None
-            context["session_restarted"] = "The native session is missing. Use the available discussion history."
-        prompt = json.dumps({**context, "previous_notes": history, "current_goal": spec["goal"]},
-                            ensure_ascii=False) if history or context else spec["goal"]
-        report("AGENT_STARTED", backend=name, resumed=session is not None)
-        with subprocess.Popen(argv, stdin=subprocess.PIPE, env=env) as child:
-            timed_out = False
-            try:
-                child.communicate(input=prompt.encode(), timeout=remaining(deadline))
-            except subprocess.TimeoutExpired:
-                timed_out = True
-            finally:
-                if child.poll() is None:
-                    child.kill()
-                    child.wait()
-                report("AGENT_EXITED", backend=name, returncode=child.returncode, timed_out=timed_out)
-            return child.returncode, timed_out
+    argv, env = backend.launch(session)
+    if name == "opencode" and session and not backend.session_exists(argv[0], session, env, remaining(deadline)):
+        argv = argv[:-2]  # The adapter appends --session and its ID.
+        session = None
+        context["session_restarted"] = "The native session is missing. Use the available discussion history."
+    prompt = json.dumps({**context, "previous_notes": history, "current_goal": spec["goal"]},
+                        ensure_ascii=False) if history or context else spec["goal"]
+    report("AGENT_STARTED", backend=name, resumed=session is not None)
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, env=env) as child:
+        timed_out = False
+        try:
+            child.communicate(input=prompt.encode(), timeout=remaining(deadline))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            report("AGENT_EXITED", backend=name, returncode=child.returncode, timed_out=timed_out)
+        return child.returncode, timed_out
 
 
 def sync_baseline(control, spec, deadline):

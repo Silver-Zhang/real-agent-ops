@@ -128,11 +128,14 @@ class DeploymentTests(unittest.TestCase):
         self.assertNotIn("EnvironmentFile", worker)
         self.assertEqual(worker["RootDirectory"], [RELEASE + "/worker-root"])
         self.assertEqual(worker["BindPaths"], [f"{SLOT}/repo:/workspace:norbind", f"{SLOT}/home:/home/agent:norbind"])
-        self.assertEqual(worker["BindReadOnlyPaths"], [f"{CHANNEL}:/control:norbind", f"{BUILD}:/build:norbind"])
+        self.assertEqual(worker["BindReadOnlyPaths"], [
+            f"{CHANNEL}:/control:norbind", f"{BUILD}:/build:norbind",
+            "/etc/hosts /etc/resolv.conf /etc/ssl/certs/ca-certificates.crt",
+        ])
         self.assertEqual(worker["ReadWritePaths"], ["+/workspace +/home/agent"])
         self.assertEqual(worker["MountAPIVFS"], ["yes"])
         self.assertEqual(worker["ProtectSystem"], ["strict"])
-        self.assertEqual(worker["PrivateNetwork"], ["yes"])
+        self.assertNotIn("PrivateNetwork", worker)
         self.assertIn("RA_JOB_SOCKET=/control/job.sock", worker["Environment"])
         self.assertIn("PYTHONPATH=/opt/real-agent/lib", worker["Environment"])
         self.assertEqual(worker["ExecStart"], ["!/opt/real-agent/bin/worker-namespace"])

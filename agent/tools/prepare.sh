@@ -53,7 +53,7 @@ prepare_rootfs() {
     [[ ! -e $root/opt/real-agent && ! -L $root/opt/real-agent ]] || fail "existing Worker payload"
     install -d -o 0 -g 0 -m 0755 -- "$root/opt/real-agent/bin" "$root/opt/real-agent/lib/real_agent"
     local file name worker_config=$agent/deploy/worker
-    for file in __init__.py worker_runner.py agent_backend.py sandbox_client.py compute_terminal.py; do
+    for file in __init__.py worker_runner.py agent_backend.py sandbox_client.py compute_terminal.py gitlab.py worker_reply.py; do
         install -o 0 -g 0 -m 0444 -- "$agent/real_agent/$file" "$root/opt/real-agent/lib/real_agent/$file"
     done
     install -d -o 0 -g 0 -m 0755 -- "$root/opt/real-agent/share/skills"

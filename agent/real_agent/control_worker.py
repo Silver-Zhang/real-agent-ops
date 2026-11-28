@@ -15,7 +15,7 @@ from .executor import (ExecutionResult, ExecutionStatus, ExecutorCanceled, Execu
 from .gitlab import GitLabAssignmentDenied, GitLabClient, GitLabPreflightTransient, GitLabSourceAccessError
 from .local_docker import ComputeLimits, STANDARD_IMAGE
 from .site_settings import COMPUTE_MINIMUMS
-from .opencode import OPENCODE_SHA256, worker_provider
+from .opencode import OPENCODE_SHA256
 from .retention import Retention
 from .deployment import SETTINGS, SITE, RUNTIME_UID, RUNTIME_SOCKET, WORKER_UID, WORKER_WORKSPACES, worker_uid
 from .runtime_socket import RuntimeClient
@@ -32,7 +32,7 @@ def compute_overrides(compute):
     return {key: compute[key] for key in COMPUTE_MINIMUMS if key in compute}
 
 
-def configured_provider(name, entry):
+def verify_backend(name, entry):
     if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
         raise ConfigError("invalid Worker backend name")
     if name == "opencode":
@@ -56,12 +56,6 @@ def configured_provider(name, entry):
     with binary.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
             raise ConfigError("Worker binary digest mismatch")
-    if name == "opencode":
-        try:
-            return worker_provider(entry["provider"])
-        except (AttributeError, ValueError, TypeError, KeyError):
-            raise ConfigError("invalid OpenCode provider settings") from None
-    return None
 
 
 class ControlWorkerExecutor:
@@ -254,7 +248,8 @@ def build_worker_executor(config, *, check_only=False, task_store=None):
         registered = settings["backends"]
         if not names.issubset(registered):
             raise ConfigError("configured Worker backend is not registered")
-        providers = {name: configured_provider(name, registered[name]) for name in names}
+        for name in names:
+            verify_backend(name, registered[name])
         task_root = config.task_root
         if settings.get("root", task_root) != task_root:
             raise ConfigError("legacy Worker task root differs from the deployment profile")
@@ -281,11 +276,11 @@ def build_worker_executor(config, *, check_only=False, task_store=None):
                 dependencies = DependencyCache(baseline, baseline.mr.source_remote or project["remote"],
                                                project.get("submodule_remotes", {}),
                                                package_sources=project.get("package_sources", ()))
-            return WorkerExecutor(baseline, runtime, jobs, launcher, providers[backend], default_adapter=backend,
+            return WorkerExecutor(baseline, runtime, jobs, launcher, registered[backend].get("model"),
+                                  default_adapter=backend,
                                   adapters=(backend,), compute_image=compute.get("image", STANDARD_IMAGE),
                                   compute_limits=compute_overrides(compute),
                                   dependencies=dependencies, temporary_only=True, repair_build=True, gitlab=client,
-                                  model_limits=registered[backend].get("provider", {}).get("limits"),
                                   source_profile=project.get("source_profile", "default"))
 
         manager = TaskManager(task_root, settings["projects"], runtime, factory, worker_workspace=True,

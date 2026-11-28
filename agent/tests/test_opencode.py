@@ -17,7 +17,6 @@ from real_agent.executor import (ExecutionContext, ExecutionResult, ExecutionSta
                                  ExecutorNeedsReview, ExecutorPermanentError)
 from real_agent.gitlab import GitLabClient, RecordingTransport
 from real_agent.local_runtime import LocalRuntime, _write_json
-from real_agent.opencode import ModelGateway
 from real_agent.runtime_socket import RuntimeClient, RuntimeServer
 from real_agent.store import Task
 from tests.test_local_runtime import FakeDocker
@@ -265,50 +264,3 @@ class BrokerTests(PipelineFixture):
             executor.execute(ExecutionContext(task, None, None, 1, timeout_seconds=30))
         self.assertEqual(manager.execute.call_count, count)
         self.assertEqual(len(transport.requests), 4)
-
-
-class GatewayTests(unittest.TestCase):
-    def test_gateway_rejects_endpoint_credentials_and_http(self):
-        for url in ("https://user:secret@example.invalid/v1", "http://example.invalid/v1"):
-            with self.assertRaises(ValueError): ModelGateway(url, "model")
-
-    def test_gateway_selects_model_passes_token_request_and_sanitizes_remote_failure(self):
-        upstream = LocalProvider(lambda _: {"status": 500, "content_type": "text/plain", "body": "SYNTHETIC_KEY SOURCE_SECRET"})
-        self.addCleanup(upstream.close)
-        gateway = ModelGateway(upstream.endpoint, "approved-model", "SYNTHETIC_KEY", max_calls=1, allow_loopback_http=True)
-        result = gateway({"model": "expensive-other", "max_tokens": 999999, "stream": True})
-        body, authorization = upstream.requests[0]
-        self.assertEqual(body["model"], "approved-model")
-        self.assertEqual(body["max_tokens"], 999999)
-        self.assertEqual(authorization, "Bearer SYNTHETIC_KEY")
-        self.assertEqual(result["status"], 502)
-        self.assertNotIn("SYNTHETIC_KEY", json.dumps(result))
-        with self.assertRaises(ValueError): gateway({})
-
-    def test_http_redirect_or_denial_does_not_forward_raw_error(self):
-        provider = LocalProvider(lambda _: {"status": 302, "content_type": "text/plain", "body": "SYNTHETIC_PRIVATE_KEY"})
-        self.addCleanup(provider.close)
-        gateway = ModelGateway(provider.endpoint, "fixed", allow_loopback_http=True)
-        result = gateway({"model": "other", "stream": True})
-        self.assertEqual(result["status"], 502)
-        self.assertNotIn("SYNTHETIC_PRIVATE_KEY", result["body"])
-        self.assertEqual(len(provider.requests), 1)
-
-    def test_slow_stream_is_interrupted_by_absolute_deadline(self):
-        import time
-        release = threading.Event()
-        class Slow(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *_): pass
-            def do_POST(self):
-                self.rfile.read(int(self.headers["Content-Length"]))
-                self.send_response(200);self.send_header("Content-Type", "text/event-stream");self.end_headers()
-                self.wfile.write(b"data: ");self.wfile.flush();release.wait(3)
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01});thread.start()
-        try:
-            gateway = ModelGateway("http://127.0.0.1:" + str(server.server_port) + "/v1", "fixed", timeout=.15, allow_loopback_http=True)
-            started = time.monotonic(); result = gateway({"stream": True})
-            self.assertEqual(result["status"], 502)
-            self.assertLess(time.monotonic() - started, 1.5)
-        finally:
-            release.set();server.shutdown();server.server_close();thread.join()

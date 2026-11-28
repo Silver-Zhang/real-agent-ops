@@ -32,6 +32,7 @@ UNITS = (CONTROL, RUNTIME, LAUNCH, "real-agent-worker-launch@.service",
          "real-agent-worker@.service", "real-agent-workers.slice",
          "real-agent-retention.service", TIMER)
 TLS_UNITS = (HTTPS, PROXY, "real-agent-worker@.service.d/60-gitlab-https.conf")
+REPLY_UNITS = ("real-agent-worker-reply.socket", "real-agent-worker-reply@.service")
 # Ordered as in the last installer with split site files. Old rollback snapshots
 # without a destination list use that order to identify the numbered copies.
 LEGACY_CONTROL_DROPIN = "real-agent-control.service.d/90-rmc-validation-time.conf"
@@ -73,9 +74,9 @@ if __name__ == "__main__":
         helper = Path(__file__).resolve().parents[1] / "real_agent/site_settings.py"
     trusted(helper)
     sys.path.insert(0, str(helper.parent))
-    from site_settings import PROFILE as SITE_PROFILE, read_profile, values
+    from site_settings import GITLAB_MCP_CREDENTIAL, PROFILE as SITE_PROFILE, read_profile, values
 else:
-    from real_agent.site_settings import PROFILE as SITE_PROFILE, read_profile, values
+    from real_agent.site_settings import GITLAB_MCP_CREDENTIAL, PROFILE as SITE_PROFILE, read_profile, values
 
 
 def read_site(path):
@@ -179,7 +180,7 @@ class Deployment:
                          "OR (send_target IS NOT NULL AND reply_note_id IS NULL) "
                          "GROUP BY state")
         require(not busy, f"drain the queue and confirm pending sends first: {busy}")
-        active_workers = self.ctl("list-units", "real-agent-worker@*.service",
+        active_workers = self.ctl("list-units", "real-agent-worker@*.service", "real-agent-worker-reply@*.service",
                                   "--state=active,activating,deactivating", "--no-legend")
         require(not active_workers and not self.active("real-agent-retention.service"),
                 "a Worker or retention process is still active")
@@ -200,14 +201,18 @@ class Deployment:
         return json.loads(self.worker_settings.read_text())
 
     def files(self, release):
-        sources = {self.systemd / name: release / "units" / name for name in (*UNITS, *TLS_UNITS)}
+        sources = {self.systemd / name: release / "units" / name for name in UNITS}
+        if (release / "units" / HTTPS).is_file():
+            sources.update({self.systemd / name: release / "units" / name for name in TLS_UNITS})
+        if (release / "units" / REPLY_UNITS[0]).is_file():
+            sources.update({self.systemd / name: release / "units" / name for name in REPLY_UNITS})
         sources[self.config / "gitconfig"] = release / "deploy/gitconfig.example"
         return sources
 
     def retired_files(self):
         return (self.systemd / LEGACY_CONTROL_DROPIN, self.systemd / LEGACY_RUNTIME_DROPIN,
                 self.systemd / LEGACY_WORKER_DROPIN, self.config / LEGACY_CONTROL_ENV,
-                self.systemd / LEGACY_RUNTIME_TIME_DROPIN)
+                self.systemd / LEGACY_RUNTIME_TIME_DROPIN, *(self.systemd / name for name in (*TLS_UNITS, *REPLY_UNITS)))
 
     def check_retired_files(self, release, candidate=None):
         # Early releases kept site overrides on the host, outside the release manifest.
@@ -225,15 +230,19 @@ class Deployment:
                     f"unexpected retired site file: {destination}")
             relative = (Path("systemd") / destination.relative_to(self.systemd)
                         if destination.is_relative_to(self.systemd) else destination.relative_to(self.config))
-            matches = (release / "deploy/sites").glob(f"*/{relative}")
             content = destination.read_bytes()
+            if destination.is_relative_to(self.systemd):
+                old_unit = release / "units" / destination.relative_to(self.systemd)
+                if old_unit.is_file() and old_unit.read_bytes() == content:
+                    continue
+            matches = (release / "deploy/sites").glob(f"*/{relative}")
             if any(source.is_file() and source.read_bytes() == content for source in matches):
                 continue
             require(hashes.get(str(relative)) == hashlib.sha256(content).hexdigest(),
                     f"unrecognized retired site file; compare with its archived version: {destination}")
 
     def checkpoint(self, path, release):
-        destinations = [*self.files(release), *self.retired_files()]
+        destinations = list(dict.fromkeys((*self.files(release), *self.retired_files())))
         present = []
         for index, destination in enumerate(destinations):
             require(not destination.is_symlink(), f"managed destination is a symlink: {destination}")
@@ -307,7 +316,7 @@ class Deployment:
             if destination == self.config / "gitconfig":
                 data = data.replace(b"RELEASE_COMMIT", release.name.encode("ascii"))
             atomic_write(destination, data, 0o644)
-        for destination in self.retired_files():
+        for destination in set(self.retired_files()) - sources.keys():
             destination.unlink(missing_ok=True)
         # New releases read these budgets from their immutable profile. Restore
         # reinstates the checkpoint values if returning to a legacy release.
@@ -622,7 +631,7 @@ def stage(host, archive, digest, commit, base, binary):
     snapshot = release / "deployment.toml"
     require(read_site(snapshot) == host.site, "staged release uses a different site profile")
     subprocess.run(["systemd-analyze", "verify", "--man=no", "--recursive-errors=no",
-                    *(release / "units" / unit for unit in (CONTROL, RUNTIME, LAUNCH, TIMER, HTTPS, PROXY))], check=True)
+                    *(release / "units" / unit for unit in (CONTROL, RUNTIME, LAUNCH, TIMER))], check=True)
     return release
 
 
@@ -652,6 +661,10 @@ def main():
     if args.action == "rollback":
         host.switch()
         return
+    if host.site["gitlab"].get("mcp_enabled"):
+        token = trusted(host.config / GITLAB_MCP_CREDENTIAL).stat()
+        require(stat.S_ISREG(token.st_mode) and stat.S_IMODE(token.st_mode) == 0o600 and token.st_size > 0,
+                "GitLab MCP credential must be a nonempty root-owned file with mode 0600")
     verify_archive(args.archive, args.sha256, args.commit)
     trusted(args.worker_base)
     trusted(args.opencode)

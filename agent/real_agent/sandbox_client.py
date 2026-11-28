@@ -4,7 +4,6 @@ This file is intentionally standalone: the trusted real_agent package is never
 mounted into the model namespace. A stolen channel only permits this job's tools.
 """
 import argparse
-import http.server
 import json
 import os
 import socket
@@ -29,8 +28,7 @@ def call(message):
             body.extend(data)
         return body
     raw = json.dumps(message).encode()
-    model_request = message.get("kind") == "provider"
-    if not model_request and len(raw) > MAX_MESSAGE:
+    if len(raw) > MAX_MESSAGE:
         raise ValueError("channel message too large")
     with socket.socket(socket.AF_UNIX) as connection:
         deadline = os.environ.get("RA_JOB_DEADLINE")
@@ -42,68 +40,11 @@ def call(message):
         connection.settimeout(5 if timeout is None else timeout)
         connection.connect(os.environ.get("RA_JOB_SOCKET", "/run/job.sock"))
         connection.settimeout(timeout)
-        if model_request:
-            connection.sendall(b"\0" * 4)
         connection.sendall(struct.pack("!I", len(raw)) + raw)
         size = struct.unpack("!I", exact(connection, 4))[0]
-        if not model_request and size > MAX_MESSAGE:
+        if size > MAX_MESSAGE:
             raise ValueError("channel response too large")
         return json.loads(exact(connection, size))
-
-
-class Provider(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *_): pass
-
-    def do_POST(self):
-        diagnostics = getattr(self.server, "provider_diagnostics", None)
-        if diagnostics:
-            report, counter = diagnostics
-            request_id = next(counter)
-            report("PROVIDER_REQUEST", request=request_id)
-        upstream_status, category, socket_error = None, None, None
-        status, content_type = 502, "application/json"
-        raw = b'{"error":{"message":"model channel failed"}}'
-        try:
-            count = int(self.headers.get("Content-Length", "0"))
-            if self.path != "/v1/chat/completions" or count <= 0:
-                raise ValueError("unsupported model operation")
-            result = call({"kind": "provider", "body": json.loads(self.rfile.read(count))})
-            if "error" in result:
-                category = "channel_refused"
-            else:
-                raw = result["body"].encode()
-                status, content_type = result["status"], result["content_type"]
-                upstream_status, category = result.get("upstream_status"), result.get("error_category")
-        except TimeoutError:
-            socket_error = "timeout"
-        except FileNotFoundError:
-            socket_error = "missing"
-        except PermissionError:
-            socket_error = "permission"
-        except ConnectionRefusedError:
-            socket_error = "refused"
-        except ConnectionError:
-            socket_error = "disconnected"
-        except OSError:
-            socket_error = "io"
-        except (ValueError, TypeError, KeyError, AttributeError):
-            category = "invalid_request_or_frame"
-        response_written = False
-        try:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-            response_written = True
-        except OSError:
-            category = category or "client_disconnected"
-        finally:
-            if diagnostics:
-                report("PROVIDER_RESPONSE", request=request_id, status=status,
-                       response_written=response_written,
-                       upstream_status=upstream_status, error_category=category, socket_error=socket_error,
-                       timed_out=category == "upstream_timeout" or socket_error == "timeout")
 
 
 def main():

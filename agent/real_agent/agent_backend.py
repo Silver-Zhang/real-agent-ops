@@ -1,15 +1,23 @@
 """Backend-specific CLI invocation and result decoding for a system Worker."""
-from contextlib import contextmanager
-import http.server
-import itertools
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
-import threading
 
 SHARED = Path("/opt/real-agent/share")
+GITLAB_READ_TOOLS = (
+    "get_artifact_file", "get_commit", "get_job", "get_mcp_server_version", "get_merge_request",
+    "get_pipeline", "get_project", "get_repository_file", "get_saved_view_work_items", "get_user",
+    "get_work_item", "get_work_item_types", "list_branches", "list_commits", "list_groups",
+    "list_merge_requests", "list_pipelines", "list_project_members", "list_projects", "list_releases",
+    "list_repository_tree", "list_tags", "list_wiki_pages", "list_work_items", "search", "search_labels",
+    "semantic_search",
+)
+GITLAB_WRITE_TOOLS = (
+    "accept_merge_request", "add_branch", "add_commit", "fork_repository", "link_work_items",
+    "save_merge_request", "save_merge_request_review", "save_note", "save_pipeline", "save_work_item",
+)
 PROGRESS_PREFIX = "<!-- ra-progress -->"
 TEXT_STEP_REASONS = ("stop", "tool-calls", "length")
 COMPACTION_HEADINGS = (
@@ -34,62 +42,56 @@ def is_compaction_summary(text):
 
 
 class OpenCodeBackend:
-    uses_provider = True
+    def __init__(self, model=None, *, gitlab_write=False):
+        self.model = model
+        self.gitlab_write = gitlab_write
 
-    def __init__(self, limits=None):
-        self.limits = limits
-
-    @contextmanager
-    def launch(self, session, report):
-        from .sandbox_client import Provider
-
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
-        requests = itertools.count(1)
-        server.provider_diagnostics = report, requests
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
-        try:
-            thread.start()
-            report("PROVIDER_STARTED")
-            model = {"name": "model"}
-            if self.limits:
-                model["limit"] = self.limits
-            config = {
-                "model": "broker/model", "small_model": "broker/model", "autoupdate": False,
-                "share": "disabled", "snapshot": False,
-                "permission": {"*": "allow", "external_directory": "deny"},
-                "provider": {"broker": {"npm": "@ai-sdk/openai-compatible", "name": "Scoped gateway",
-                                        "options": {"baseURL": f"http://127.0.0.1:{server.server_port}/v1",
-                                                    "apiKey": "local-job", "timeout": False,
-                                                    "headerTimeout": False, "chunkTimeout": False},
-                                        "models": {"model": model}}},
-            }
-            # Keep project executable config/plugins disabled. Select only the
-            # documented rule file and skill directories in this MR explicitly.
-            workspace = Path.cwd()
-            instructions = [str(path) for path in (SHARED / "AGENTS.md", workspace / "AGENTS.md") if path.is_file()]
-            skills = [str(path) for path in (SHARED / "skills", workspace / ".opencode/skills") if path.is_dir()]
-            config.update(instructions=instructions, skills={"paths": skills})
-            argv = [os.environ.get("RA_OPENCODE", "/opt/real-agent/opencode"), "run", "--pure",
-                    "--format", "json", "--model", "broker/model"]
-            if session is not None:
-                if not self.valid_session(session):
-                    raise ValueError("invalid native session identity")
-                argv.extend(["--session", session])
-            # A per-note CLI reads the workspace on demand. In 1.19.5 the
-            # background Git directory watcher can stall before the model request.
-            env = {**os.environ, "OPENCODE_CONFIG_CONTENT": json.dumps(config),
-                   "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER": "true",
-                   "OPENCODE_DISABLE_MODELS_FETCH": "true", "OPENCODE_DISABLE_AUTOUPDATE": "true",
-                   "OPENCODE_DISABLE_PROJECT_CONFIG": "true"}
-            if self.limits:
-                env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] = str(self.limits["output"])
-            yield argv, env
-        finally:
-            if thread.ident is not None:
-                server.shutdown()
-                thread.join()
-            server.server_close()
-            report("PROVIDER_STOPPED", requests=next(requests) - 1)
+    def launch(self, session):
+        settings = self.model
+        model = {"id": settings["model"], "name": settings["model"],
+                 "limit": {"context": settings["context_tokens"], "output": settings["output_tokens"]}}
+        options = {"baseURL": settings["endpoint"], "apiKey": "{file:{env:CREDENTIALS_DIRECTORY}/model-api-key}",
+                   "timeout": settings["timeout"] * 1000 or False, "headerTimeout": False, "chunkTimeout": False}
+        # Preserve the provider/model alias used in existing native sessions.
+        config = {
+            "model": "broker/model", "small_model": "broker/model", "autoupdate": False,
+            "share": "disabled", "snapshot": False,
+            "permission": {"*": "allow", "external_directory": "deny"},
+            "provider": {"broker": {"npm": "@ai-sdk/openai-compatible", "name": "Site model",
+                                    "options": options, "models": {"model": model}}},
+        }
+        credentials = os.environ.get("CREDENTIALS_DIRECTORY")
+        if credentials and (Path(credentials) / "gitlab-mcp-token").is_file():
+            tools = GITLAB_READ_TOOLS + GITLAB_WRITE_TOOLS if self.gitlab_write else GITLAB_READ_TOOLS
+            config["mcp"] = {"gitlab": {
+                "type": "remote", "url": os.environ["RA_GITLAB_BASE_URL"] + "/api/v4/mcp", "oauth": False,
+                "headers": {
+                    "Authorization": "Bearer {file:{env:CREDENTIALS_DIRECTORY}/gitlab-mcp-token}",
+                    "X-Gitlab-Enabled-Mcp-Server-Tools": ",".join(tools),
+                },
+            }}
+            config["permission"]["gitlab_*"] = "deny"
+            config["permission"].update({f"gitlab_{tool}": "allow" for tool in tools})
+        # Keep project executable config/plugins disabled. Select only the
+        # documented rule file and skill directories in this MR explicitly.
+        workspace = Path.cwd()
+        instructions = [str(path) for path in (SHARED / "AGENTS.md", workspace / "AGENTS.md") if path.is_file()]
+        skills = [str(path) for path in (SHARED / "skills", workspace / ".opencode/skills") if path.is_dir()]
+        config.update(instructions=instructions, skills={"paths": skills})
+        argv = [os.environ.get("RA_OPENCODE", "/opt/real-agent/opencode"), "run", "--pure",
+                "--format", "json", "--model", "broker/model"]
+        if session is not None:
+            if not self.valid_session(session):
+                raise ValueError("invalid native session identity")
+            argv.extend(["--session", session])
+        # A per-note CLI reads the workspace on demand. In 1.19.5 the
+        # background Git directory watcher can stall before the model request.
+        env = {**os.environ, "OPENCODE_CONFIG_CONTENT": json.dumps(config),
+               "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER": "true",
+               "OPENCODE_DISABLE_MODELS_FETCH": "true", "OPENCODE_DISABLE_AUTOUPDATE": "true",
+               "OPENCODE_DISABLE_PROJECT_CONFIG": "true"}
+        env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] = str(settings["output_tokens"])
+        return argv, env
 
     @staticmethod
     def valid_session(value):
@@ -154,13 +156,10 @@ class OpenCodeBackend:
 class TextCommandBackend:
     """An explicitly provisioned executable receives the prompt on stdin and returns plain text."""
 
-    uses_provider = False
-
     def __init__(self, name):
         self.executable = Path("/opt/real-agent/adapters") / name
 
-    @contextmanager
-    def launch(self, session, report):
+    def launch(self, session):
         if self.executable.is_symlink() or not self.executable.is_file() or not os.access(self.executable, os.X_OK):
             raise FileNotFoundError("configured backend executable missing")
         home = Path.home() / "backends" / self.executable.name
@@ -168,16 +167,16 @@ class TextCommandBackend:
         env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
                "XDG_DATA_HOME": str(home / ".local/share"), "XDG_STATE_HOME": str(home / ".local/state"),
                "XDG_CACHE_HOME": str(home / ".cache")}
-        yield [str(self.executable)], env
+        return [str(self.executable)], env
 
     @staticmethod
     def response(path, expected_session=None):
         return path.read_bytes().decode().rstrip("\r\n"), None
 
 
-def backend_for(name, model_limits=None):
+def backend_for(name, model=None, *, gitlab_write=False):
     if name == "opencode":
-        return OpenCodeBackend(model_limits)
+        return OpenCodeBackend(model, gitlab_write=gitlab_write)
     if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
         raise ValueError("invalid backend name")
     return TextCommandBackend(name)

@@ -32,7 +32,7 @@
 | [worker_objects.py](worker_objects.py) | 为 MR 安装只读的 Git 历史对象包 |
 | [worker_baseline.py](worker_baseline.py) | 校验 MR 提交并向 Worker 提供初始源码 |
 | [worker_launch.py](worker_launch.py) | 通过受限入口启动或停止指定 Worker 单元 |
-| [worker_execution.py](worker_execution.py) | 启动隔离的 Agent 进程，校验任务的计算、模型和发布请求 |
+| [worker_execution.py](worker_execution.py) | 启动隔离的 Agent 进程，校验任务的计算和发布请求 |
 | [worker_runner.py](worker_runner.py) | 在 Worker 中同步源码、调用后端并汇报执行结果 |
 | [agent_backend.py](agent_backend.py) | 构造 OpenCode 或文本后端的启动配置并解析输出 |
 | [sandbox_client.py](sandbox_client.py) | Worker 的任务通道客户端 |
@@ -62,7 +62,7 @@
 | [retention.py](retention.py) | 核对已结束的 MR，判断何时可回收任务数据 |
 | [retention_files.py](retention_files.py) | 提供安全的目录操作和服务日志轮换 |
 | [opencode.lock.json](opencode.lock.json) | 固定 OpenCode 版本、归档来源和 SHA-256 |
-| [opencode.py](opencode.py) | 提供模型请求网关 |
+| [opencode.py](opencode.py) | 读取发布锁中的 OpenCode 版本和二进制校验值 |
 | [job_tools.py](job_tools.py) | 在重启时核对历史任务的编辑记录 |
 
 管理员命令与测试脚本见 [tools/README.md](../tools/README.md)。

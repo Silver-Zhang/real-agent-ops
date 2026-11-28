@@ -237,6 +237,10 @@ profile = Path("/etc/real-agent-platform/deployment.toml")
 profile.parent.mkdir()
 shutil.copyfile("/fixture/deployment.toml", profile)
 shutil.copyfile(profile, root / "deployment.toml")
+for name in ("@MODEL_CREDENTIAL@", "@GITLAB_HEADER@", "@GITLAB_CA@", "/etc/ssl/certs/ca-certificates.crt"):
+    path = Path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch(exist_ok=True)
 stage = Path("/staged")
 for name, text in (
     ("passwd", "@WORKER_USER@:x:@WORKER_UID@:@WORKER_GID@::@WORKER_HOME@:/usr/sbin/nologin\\n"
