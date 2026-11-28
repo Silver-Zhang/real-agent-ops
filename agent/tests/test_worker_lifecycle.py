@@ -979,7 +979,35 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.assertEqual(len(self.transport.requests), 2)
         reply = self.transport.requests[1]
         self.assertEqual(reply["url"], "https://git.invalid/api/v4/projects/98/merge_requests/1/discussions/thread/notes")
-        self.assertEqual(json.loads(reply["body"])["body"], f"{draft}\n\n{closing_text}\n\n<!-- real-agent:note-2 -->")
+        self.assertEqual(json.loads(reply["body"])["body"],
+                         f"{draft}\n\n{closing_text}\n\n本次 MR 基线提交 `{self.origin.head}`\n\n"
+                         "<!-- real-agent:note-2 -->")
+
+    def test_reply_names_the_executed_mr_baseline_when_the_gitlab_head_changes(self):
+        self.retention_fixture()
+        baseline = self.origin.head
+        start_worker = self.unit.start.side_effect
+
+        def finish_then_advance_gitlab(key):
+            start_worker(key)
+            self.origin.commit({"upstream.txt": "new GitLab head\n"})
+            self.origin.push()
+
+        self.unit.start.side_effect = finish_then_advance_gitlab
+        self.retained_note(1, "thread")
+        self.assertNotEqual(self.origin.head, baseline)
+        reply = json.loads(self.transport.requests[0]["body"])["body"]
+        self.assertEqual(reply, f"done\n\n本次 MR 基线提交 `{baseline}`\n\n<!-- real-agent:note-1 -->")
+        self.assertEqual(self.store.get_task(1).reply_body, reply)
+
+        self.unit.start.side_effect = start_worker
+        payload = note_payload(note_id=2, project_id=98, project_path="lab/synthetic", iid=1,
+                               discussion_id="thread", body="workspace: none\n@real-agent Check the discussion")
+        self.assertEqual(self.ingress.handle_payload(payload)[1]["status"], "queued")
+        self.assertTrue(self.consumer.process_one())
+        self.assertEqual(self.store.get_task(2).state, "replied")
+        query_reply = json.loads(self.transport.requests[1]["body"])["body"]
+        self.assertEqual(query_reply, "done\n\n<!-- real-agent:note-2 -->")
 
     def test_opencode_incomplete_reply_posts_verified_excerpt_as_failure(self):
         self.retention_fixture()
@@ -1005,7 +1033,8 @@ for event in events:
         self.assertTrue(reply["url"].endswith("/projects/98/merge_requests/1/discussions/thread/notes"))
         self.assertEqual(json.loads(reply["body"])["body"],
                          "REAL Agent 任务 1 未完成。Agent 未生成完整回复。\n\n以下是已生成的正文片段。\n\n"
-                         "A verified finding.\n\nA second finding that\n\n<!-- real-agent:note-1 -->")
+                         f"A verified finding.\n\nA second finding that\n\n本次 MR 基线提交 `{self.origin.head}`\n\n"
+                         "<!-- real-agent:note-1 -->")
 
     def test_open_mr_retains_old_materials_and_can_resume(self):
         self.retention_fixture()
@@ -1114,12 +1143,15 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
 """
         self.assertTrue(self.consumer.process_one())
         self.assertEqual(self.store.get_task(1).state, "needs_review")
-        self.assertTrue(self.store.get_task(1).send_target)
+        pending_reply = self.store.get_task(1)
+        self.assertTrue(pending_reply.send_target)
+        self.assertIn(f"本次 MR 基线提交 `{self.origin.head}`", pending_reply.reply_body)
         self.retained_note(2, "thread")
         self.assertEqual(json.loads((self.control / "workspace.json").read_text())["note"], 2)
 
-        with mock.patch.object(self.consumer.gitlab, "confirmed_reply", return_value=1001):
+        with mock.patch.object(self.consumer.gitlab, "confirmed_reply", return_value=1001) as confirmed:
             self.consumer.reconcile_deliveries()
+        confirmed.assert_called_once_with(pending_reply, pending_reply.reply_body)
         self.assertEqual(self.store.get_task(1).reply_note_id, 1001)
         session = self.store.get_session(self.store.get_task(2).session_key)
         self.assertEqual((session.executor_session_id, session.turns), ("ses_2", 2))

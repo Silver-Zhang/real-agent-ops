@@ -227,6 +227,9 @@ class Worker(threading.Thread):
             self.on_task_done(task, result)
 
     def _deliver(self, task, body, target, result, error=None):
+        if (task.noteable_type == "MergeRequest" and result is not None
+                and result.metadata.get("workspace_verified") is True and result.artifacts.commit_sha):
+            body += f"\n\n本次 MR 基线提交 `{result.artifacts.commit_sha}`"
         # The marker is part of the persisted POST. It distinguishes repeated
         # identical answers in the same GitLab discussion after a lost receipt.
         outgoing = f"{body}\n\n<!-- real-agent:note-{task.note_id} -->"
