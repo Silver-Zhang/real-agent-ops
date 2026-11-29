@@ -188,6 +188,9 @@ if note == 121:
     expected = "Fixture reviewer asked for the rollback evidence"
 if note == 122:
     prompt = "workspace: none\n@real-agent Create an issue titled MCP fixture issue with lost receipt in project 496."
+    expected = "/lab/fixture/-/work_items/914"
+if note == 125:
+    prompt = "workspace: none\n@real-agent Create an issue titled MCP fixture issue with unconfirmed result in project 496."
     expected = "fixture work item creation not confirmed"
 if note == 123:
     prompt = "workspace: none\n@real-agent ACCEPT_COMMAND_REPLY"
@@ -387,8 +390,16 @@ if [[ -n ${mcp_token:-} ]]; then
     note 121 2 query
     echo RA_REHEARSAL_MCP_REVIEW_THREAD=ok
     note 122 2 query
-    test "$(grep -Fxc 'MCP fixture issue with lost receipt' /var/lib/ra-fixture/mcp-issue-writes)" = 1
     echo RA_REHEARSAL_MCP_WORK_ITEM_LOST_RECEIPT=ok
+    note 125 2 query
+    diff -u /var/lib/ra-fixture/mcp-work-item-calls - <<'CALLS'
+save_work_item MCP fixture issue
+save_work_item MCP fixture issue with lost receipt
+list_work_items MCP fixture issue with lost receipt
+save_work_item MCP fixture issue with unconfirmed result
+list_work_items MCP fixture issue with unconfirmed result
+CALLS
+    echo RA_REHEARSAL_MCP_WORK_ITEM_UNCONFIRMED=ok
     note 123 2 query
     echo RA_REHEARSAL_MCP_COMMAND_REPLY=ok
     journalctl --no-pager -u 'real-agent-worker-reply@*.service' > /tmp/reply-worker.journal
@@ -616,7 +627,7 @@ with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3
     if Path("/var/lib/ra-fixture/mcp-token-rotated").exists():
         notes.extend([114, 118, 117])
         add_parallel(115, 116)
-        notes.extend([119, 120, 121, 122, 123])
+        notes.extend([119, 120, 121, 122, 125, 123])
     notes.append(102)
     add_parallel(104, 105)
     notes.extend([106, 110])
