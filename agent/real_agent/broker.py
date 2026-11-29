@@ -6,6 +6,7 @@ from contextlib import nullcontext
 import fcntl
 import hashlib
 import json
+import logging
 import math
 import os
 import subprocess
@@ -151,6 +152,17 @@ class TaskManager:
                     path.parent, completed=state["status"] == "completed"):
                 if self.repo_cache is not None and task:
                     self.blocked_workspaces.add(identity.key)
+                    if (state["status"] == "running" and self.launcher is not None
+                            and identity.noteable_type == "MergeRequest"
+                            and (path.parent / "EXECUTION-REVIEW.json").is_file()):
+                        key = f"{identity.project_id}-mr-{identity.iid}"
+                        try:
+                            self.launcher.stop(key)
+                            # Fence only this interrupted note; Runtime retains the build.
+                            self.client.call("environment", key=key, lease=path.parent.name, action="abort")
+                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                            logging.getLogger(__name__).warning("Could not release interrupted lease for %s: %s",
+                                                                path.parent.name, exc)
                     continue
                 raise ValueError("unconfirmed execution/evidence requires operator review")
             if self.repo_cache is None and state.get("result", {}).get("status") == "succeeded":

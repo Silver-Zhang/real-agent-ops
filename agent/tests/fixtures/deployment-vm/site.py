@@ -289,6 +289,9 @@ class Site(BaseHTTPRequestHandler):
             elif publish:
                 command = ("printf published > publication.txt && ra-publish -m 'Publish selected fixture' "
                            "--file publication.txt")
+            elif "ACCEPT_INTERRUPTED_BUILD" in goal:
+                command = ("ra-compute run /bin/sh -ec 'cmake -S /workspace -B /build/cmake && "
+                           "cmake --build /build/cmake && /build/cmake/check > /build/interrupted-result && sleep 120'")
             elif build:
                 command = ("ra-compute run /bin/sh -ec 'cmake -S /workspace -B /build/cmake && "
                            "cmake --build /build/cmake && ctest --test-dir /build/cmake --output-on-failure && "

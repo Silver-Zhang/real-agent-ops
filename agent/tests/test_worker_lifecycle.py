@@ -15,6 +15,7 @@ from unittest import mock
 
 from real_agent import evidence, worker_launch
 from real_agent.agent_backend import IncompleteReply, OpenCodeBackend
+from real_agent.broker import TaskManager
 from real_agent.control_worker import ControlWorkerExecutor
 from real_agent.worker_baseline import WorkerBaseline
 from real_agent.environments import Environments
@@ -1644,6 +1645,37 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.assertIn("fixture stdout", (self.control / "worker.stdout").read_text())
         self.assertTrue((self.source / ".git").is_dir())
         self.assertFalse(self.compute.containers)
+
+    def test_control_restart_releases_interrupted_worker_lease_and_keeps_build(self):
+        self.runtime.environments.close()
+        env = Environments(self.runtime, self.compute, shared_workspaces=self.source,
+                           max_environments=1, max_lease_seconds=0, watch=False)
+        self.runtime.environments = env
+        self.addCleanup(env.close)
+        for key in (self.key, "98-mr-2"):
+            (env.directory(key) / "build").mkdir(parents=True, mode=0o700)
+        result = env.directory(self.key) / "build" / "cached-result"
+        with mock.patch.object(env, "shared_source", return_value=self.source):
+            self.assertEqual(env.call(self.key, "note-1", "acquire")["deadline"], 0)
+            result.write_text("finished before interruption")
+            self.assertEqual(env.call("98-mr-2", "note-2", "acquire")["status"], "waiting")
+
+            job = self.backend.directory(1)
+            job.mkdir()
+            (job / "state.json").write_text(json.dumps({"status": "running", "request": self.request()}))
+            marker = job / "EXECUTION-REVIEW.json"
+            marker.write_text(json.dumps({"reason": "Worker and compute lease not finalized", "slot": self.key}))
+            self.backend.close()
+            restarted = TaskManager(self.backend.root, self.backend.projects, self.client,
+                                    self.backend.factory, launcher=self.unit)
+            self.addCleanup(restarted.close)
+
+            state = env.call(self.key, "note-1", "status")
+            self.assertEqual((state["status"], state["lease"]), ("destroyed", None))
+            self.assertEqual(result.read_text(), "finished before interruption")
+            self.assertTrue(marker.is_file())
+            self.assertIn(self.identity().key, restarted.blocked_workspaces)
+            self.assertEqual(env.call("98-mr-2", "note-2", "acquire")["status"], "running")
 
     def test_channel_close_failure_preserves_worker_logs(self):
         close = WorkerChannel.server_close

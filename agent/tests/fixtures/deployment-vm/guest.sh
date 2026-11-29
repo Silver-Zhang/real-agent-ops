@@ -89,7 +89,7 @@ chown -R "$CONTROL_UID:$CONTROL_GID" /opt/fixture.git
 runuser -u "$CONTROL_USER" -- /usr/lib/git-core/git-daemon --listen=127.0.0.1 --port=9418 \
     --base-path=/opt --strict-paths --export-all --enable=receive-pack /opt/fixture.git &
 
-export DOCKER_SOCKET RUNTIME_UID RUNTIME_GID GITLAB_UPSTREAM GITLAB_URL CONTROL_STATE
+export DOCKER_SOCKET RUNTIME_UID RUNTIME_GID GITLAB_UPSTREAM GITLAB_URL CONTROL_STATE RUNTIME_STATE RUNTIME_ENVIRONMENTS
 python3 -B /fixture/site.py > /var/lib/ra-fixture/site.log 2>&1 &
 if [[ -d /fixture/compute ]]; then
     export RUNTIME_USER
@@ -169,7 +169,8 @@ assert all(secret not in public for secret in ("fixture-webhook", "fixture-gitla
 }
 note() {
     python3 -B - "$1" "$WEBHOOK_URL" "${2:-1}" "${3:-normal}" "${4:-$1}" "${mcp_token:+mcp}" <<'PY'
-import json, os, sqlite3, subprocess, sys, time
+import json, os, signal, sqlite3, subprocess, sys, time
+from pathlib import Path
 from urllib import request
 note, iid = int(sys.argv[1]), int(sys.argv[3])
 prompt = ("workspace: none\n" if sys.argv[4]=="query" else "") + "@real-agent diagnose the CI trace"
@@ -204,6 +205,8 @@ if sys.argv[4] in ("keep", "keep-fault"):
 if sys.argv[4] == "publish":
     expected = "Verified requested file"
     prompt = 'publish-source: ["publication.txt"]\n@real-agent ACCEPT_PUBLICATION'
+if sys.argv[4] == "crash":
+    prompt = "@real-agent ACCEPT_INTERRUPTED_BUILD"
 if sys.argv[4].startswith("compile"):
     expected = "REAL_RESULT=" + sys.argv[4].removeprefix("compile")
     prompt = "@real-agent ACCEPT_COMPILE_" + expected.split("=")[1]
@@ -222,6 +225,40 @@ def send():
     return json.load(request.urlopen(request.Request(url, json.dumps(body).encode(), headers),timeout=10))
 response = send()
 assert response["status"]=="queued", response
+if sys.argv[4] == "crash":
+    runtime_state = Path(os.environ["RUNTIME_STATE"]) / f"environments/496-mr-{iid}/environment.json"
+    build = Path(os.environ["RUNTIME_ENVIRONMENTS"]) / f"496/mr-{iid}/build"
+    output = build / "interrupted-result"
+    job = Path(os.environ["CONTROL_STATE"]) / f"tasks/jobs/note-{note}"
+
+    def pid(unit):
+        return int(subprocess.check_output(["systemctl", "show", "-p", "MainPID", "--value", unit]))
+
+    for _ in range(80):
+        if output.is_file() and output.read_text() == "17\n":
+            break
+        time.sleep(.25)
+    else:
+        raise RuntimeError("interrupted build did not write its result")
+    state = json.loads(runtime_state.read_text())
+    assert (state["status"], state["lease"], state["deadline"]) == ("running", f"note-{note}", 0), state
+    binary = (build / "cmake/check").read_bytes()
+    control, runtime = pid("real-agent-control"), pid("real-agent-runtime")
+    assert control > 0 and runtime > 0
+    os.kill(control, signal.SIGKILL)
+    for _ in range(100):
+        state = json.loads(runtime_state.read_text())
+        current = pid("real-agent-control")
+        if current not in (0, control) and state["status"] == "destroyed" and state["lease"] is None:
+            break
+        time.sleep(.25)
+    else:
+        raise AssertionError(f"Control did not recover the interrupted lease: {state}")
+    assert pid("real-agent-runtime") == runtime
+    assert output.read_text() == "17\n" and (build / "cmake/check").read_bytes() == binary
+    assert (job / "EXECUTION-REVIEW.json").is_file()
+    print("RA_REHEARSAL_ORPHAN_LEASE=released build=retained runtime=unrestarted", flush=True)
+    sys.exit(0)
 recovered = False
 for _ in range(90):
     with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3?mode=ro",uri=True) as db:
@@ -431,6 +468,7 @@ if [[ -d /fixture/compute ]]; then
     active=$(systemctl show real-agent-control -p WorkingDirectory --value)
     runuser -u "$RUNTIME_USER" -- env PYTHONPATH="$active" RA_SITE_PROFILE="$active/deployment.toml" \
         python3 -B -c 'from real_agent.local_docker import DockerAdapter, STANDARD_IMAGE; DockerAdapter().preflight(STANDARD_IMAGE)'
+    note 124 6 crash
     note 107 2 compile17 104
     runuser -u "$WORKER_USER" -- sed -i s/17/29/ "$WORKER_WORKSPACES/496/mr-2/repo/check.cpp"
     note 108 2 compile29 104
@@ -583,7 +621,8 @@ with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3
     add_parallel(104, 105)
     notes.extend([106, 110])
     if Path("/fixture/compute").is_dir():
-        notes += [107, 108, 111, 112, 109, 113]
+        assert db.execute("SELECT state, attempts FROM tasks WHERE note_id=124").fetchone() == ("failed", 1)
+        notes += [124, 107, 108, 111, 112, 109, 113]
         for n in (111, 112):
             receipt = json.loads(db.execute("SELECT result_json FROM tasks WHERE note_id=?", (n,)).fetchone()[0])
             assert receipt["kept_results"] == [f"results/496/mr-3/note-{n}/tally.csv"], receipt
