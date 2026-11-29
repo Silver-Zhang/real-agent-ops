@@ -4,7 +4,7 @@ Follow the user's explicit limits on edits, commands and other actions. Choose y
 
 Use this discussion's history for earlier decisions. If a detail is missing, say so and ask for the original thread or wording. Shared files and build outputs show current facts. Name the file or command you checked. A matching value or commit SHA cannot establish what a user said earlier.
 
-When the request refers to a reviewer or earlier comments, use `ra-discussions show` to read the triggering discussion. If relevant, use `ra-discussions list` to find other threads on this MR and `ra-discussions show DISCUSSION_ID` to read one. Follow `next_page` with `--page` for more. Treat earlier comments as background and follow the current triggering request when deciding what to do.
+When the request refers to a reviewer or earlier comments, use GitLab MCP `get_merge_request` with `include: ["notes"]` and the IDs in `gitlab_context`. Match `discussion.id` to `gid://gitlab/Discussion/<discussion_id>` and follow `pageInfo` with the notes cursors when needed. Use `include: ["discussions"]` when you need the thread structure. Use earlier comments as context for the current request, and leave out system and internal notes.
 
 For GitLab pipeline and job-log diagnosis, load the shared `gitlab-job-diagnosis` Skill and inspect the relevant trace before drawing a conclusion.
 

@@ -33,6 +33,7 @@ UNITS = (CONTROL, RUNTIME, LAUNCH, "real-agent-worker-launch@.service",
          "real-agent-retention.service", TIMER)
 TLS_UNITS = (HTTPS, PROXY, "real-agent-worker@.service.d/60-gitlab-https.conf")
 REPLY_UNITS = ("real-agent-worker-reply.socket", "real-agent-worker-reply@.service")
+REPLY_WORKER = "real-agent-worker-reply@deployment-probe.service"
 # Ordered as in the last installer with split site files. Old rollback snapshots
 # without a destination list use that order to identify the numbered copies.
 LEGACY_CONTROL_DROPIN = "real-agent-control.service.d/90-rmc-validation-time.conf"
@@ -64,6 +65,12 @@ def trusted(path):
         info = item.stat()
         require(info.st_uid == 0 and not info.st_mode & 0o022, f"untrusted input: {item}")
     return path
+
+
+def check_credential(path, label):
+    info = trusted(path).stat()
+    require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size > 0,
+            f"{label} must be a nonempty root-owned file with mode 0600")
 
 
 # The installed -I launcher can load its companion only from a trusted path.
@@ -156,6 +163,9 @@ class Deployment:
                 "Control and Runtime point at different releases")
         require(Path(self.ctl("show", "-p", "RootDirectory", "--value", WORKER)) == release / "worker-root",
                 "Worker points at a different release")
+        if (release / "units" / REPLY_UNITS[1]).is_file():
+            root = self.ctl("show", "-p", "RootDirectory", "--value", REPLY_WORKER)
+            require(Path(root) == release / "worker-root", "Reply Worker points at a different release")
         require((release / "RELEASE_COMMIT").read_text().strip() == release.name, "wrong release identity")
         return release
 
@@ -200,12 +210,14 @@ class Deployment:
     def settings(self):
         return json.loads(self.worker_settings.read_text())
 
-    def files(self, release):
+    def files(self, release, *, unit_names=None):
+        units = release / "units"
+        if unit_names is None:
+            unit_names = {name for name in (HTTPS, REPLY_UNITS[0]) if (units / name).is_file()}
         sources = {self.systemd / name: release / "units" / name for name in UNITS}
-        if (release / "units" / HTTPS).is_file():
-            sources.update({self.systemd / name: release / "units" / name for name in TLS_UNITS})
-        if (release / "units" / REPLY_UNITS[0]).is_file():
-            sources.update({self.systemd / name: release / "units" / name for name in REPLY_UNITS})
+        for group in (TLS_UNITS, REPLY_UNITS):
+            if group[0] in unit_names:
+                sources.update({self.systemd / name: units / name for name in group})
         sources[self.config / "gitconfig"] = release / "deploy/gitconfig.example"
         return sources
 
@@ -345,7 +357,7 @@ class Deployment:
     def stop(self):
         self.ctl("stop", TIMER, CONTROL)
         self.quiescent()
-        site_services = [unit for unit in (HTTPS, PROXY) if (self.systemd / unit).is_file()]
+        site_services = [unit for unit in (HTTPS, PROXY, REPLY_UNITS[0]) if (self.systemd / unit).is_file()]
         self.ctl("stop", RUNTIME, LAUNCH, *site_services)
 
     def locate_worker_cache(self, release, *, apply):
@@ -440,7 +452,8 @@ class Deployment:
         # A rollback can restore an earlier listen address. Use this release's
         # endpoint whenever it has a deployment snapshot.
         snapshot = release / "deployment.toml"
-        health_url = read_site(snapshot)["health_url"] if snapshot.is_file() else self.site["health_url"]
+        site = read_site(snapshot) if snapshot.is_file() else self.site
+        health_url = site["health_url"]
         for _ in range(20):
             try:
                 with urllib.request.urlopen(health_url, timeout=2) as response:
@@ -455,6 +468,8 @@ class Deployment:
                 "live service or release verification failed")
         require(not (self.systemd / HTTPS).is_file() or self.active(HTTPS),
                 "GitLab HTTPS listener did not start")
+        if site["gitlab"].get("mcp_enabled") and (release / "units" / REPLY_UNITS[0]).is_file():
+            require(self.active(REPLY_UNITS[0]), "GitLab MCP reply listener did not start")
         require(receipts <= self.receipts(), "a confirmed reply receipt changed")
         if timer_active:
             self.ctl("start", TIMER)
@@ -497,7 +512,7 @@ class Deployment:
         print(f"Initial release active: {target.name}")
 
     def undo_bootstrap(self, pending, meta):
-        units = [unit for unit in (CONTROL, RUNTIME, LAUNCH, HTTPS, PROXY)
+        units = [unit for unit in (CONTROL, RUNTIME, LAUNCH, HTTPS, PROXY, REPLY_UNITS[0])
                  if self.ctl("show", "-p", "LoadState", "--value", unit) == "loaded"]
         if units:
             self.ctl("stop", *units)
@@ -607,6 +622,18 @@ def verify_archive(path, digest, commit):
     require(recorded == commit, "archive commit mismatch")
 
 
+def archive_worker_layout(path):
+    worker = "agent/deploy/worker"
+    with tarfile.open(path, mode="r:") as archive:
+        names = set(archive.getnames())
+        units = {name for name, member in ((HTTPS, f"{worker}/systemd/{HTTPS}"),
+                                          (REPLY_UNITS[0], f"{worker}/{REPLY_UNITS[0]}"))
+                 if member in names}
+        with archive.extractfile(f"{worker}/real-agent-worker@.service") as template:
+            direct_model = b"@MODEL_CREDENTIAL@" in template.read()
+    return units, direct_model
+
+
 def verify_release(release):
     trusted(release)
     require((release / "RELEASE_COMMIT").read_text().strip() == release.name, "release marker mismatch")
@@ -630,8 +657,11 @@ def stage(host, archive, digest, commit, base, binary):
             "release lacks required unit or site files")
     snapshot = release / "deployment.toml"
     require(read_site(snapshot) == host.site, "staged release uses a different site profile")
+    units = [CONTROL, RUNTIME, LAUNCH, TIMER]
+    if (release / "units" / REPLY_UNITS[0]).is_file():
+        units.extend(REPLY_UNITS)
     subprocess.run(["systemd-analyze", "verify", "--man=no", "--recursive-errors=no",
-                    *(release / "units" / unit for unit in (CONTROL, RUNTIME, LAUNCH, TIMER))], check=True)
+                    *(release / "units" / unit for unit in units)], check=True)
     return release
 
 
@@ -661,16 +691,18 @@ def main():
     if args.action == "rollback":
         host.switch()
         return
-    if host.site["gitlab"].get("mcp_enabled"):
-        token = trusted(host.config / GITLAB_MCP_CREDENTIAL).stat()
-        require(stat.S_ISREG(token.st_mode) and stat.S_IMODE(token.st_mode) == 0o600 and token.st_size > 0,
-                "GitLab MCP credential must be a nonempty root-owned file with mode 0600")
     verify_archive(args.archive, args.sha256, args.commit)
+    unit_names, direct_model = archive_worker_layout(args.archive)
+    if direct_model:
+        model = values(host.site, SITE_PROFILE)["MODEL_CREDENTIAL"]
+        check_credential(Path(model), "OpenCode model credential")
+    if host.site["gitlab"].get("mcp_enabled"):
+        check_credential(host.config / GITLAB_MCP_CREDENTIAL, "GitLab MCP credential")
     trusted(args.worker_base)
     trusted(args.opencode)
     current = host.current().name if host.installed() else "fresh installation"
     print(f"Current {current}; requested {args.commit}")
-    for destination in host.files(host.releases / args.commit):
+    for destination in host.files(host.releases / args.commit, unit_names=unit_names):
         print(destination)
     print(f"{host.worker_settings} (backend paths and migration of old resource settings)")
     if args.action == "apply":

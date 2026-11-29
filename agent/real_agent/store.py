@@ -499,6 +499,17 @@ class Store:
         finally:
             conn.close()
 
+    def finish_refused_delivery(self, note_id: int, error: str) -> None:
+        """Record a permanent refusal with no remote write or pending send."""
+        conn = self._connect()
+        try:
+            conn.execute("""UPDATE tasks SET state='needs_review', send_target=NULL,
+                            send_rejected=0, last_error=?, updated_at=?
+                            WHERE note_id=? AND state='sending' AND send_target IS NOT NULL""",
+                         (error, utc_now(), note_id))
+        finally:
+            conn.close()
+
     def claim_refused_delivery(self, note_id: int) -> bool:
         """Reopen only a known HTTP rejection, after the discussion has been read."""
         conn = self._connect()
@@ -566,9 +577,9 @@ class Store:
                 conn.execute("COMMIT")
                 return True
 
-            if reconciled and conn.execute("""SELECT 1 FROM tasks WHERE session_key=? AND state='replied'
-                                              AND workspace_retired=0 AND (started_at,note_id)>(?,?) LIMIT 1""",
-                                           (row["session_key"], row["started_at"], note_id)).fetchone():
+            if conn.execute("""SELECT 1 FROM tasks WHERE session_key=? AND state='replied'
+                               AND workspace_retired=0 AND (started_at,note_id)>(?,?) LIMIT 1""",
+                            (row["session_key"], row["started_at"], note_id)).fetchone():
                 executor_session_id = None  # A late receipt must not replace a newer conversation.
             conn.execute(
                 "INSERT OR IGNORE INTO sessions "

@@ -81,7 +81,8 @@ def run_agent(spec, deadline):
     continuation = spec.get("continuation") or {}
     session = continuation.get("session") if continuation.get("previous_adapter") == name else None
     history = spec.get("previous_notes") or []
-    context = {key: spec[key] for key in ("merge_request", "workspace_update", "discussion_history_incomplete")
+    context = {key: spec[key] for key in ("gitlab_context", "merge_request", "workspace_update",
+                                        "discussion_history_incomplete")
                if key in spec}
     remaining(deadline)
     argv, env = backend.launch(session)

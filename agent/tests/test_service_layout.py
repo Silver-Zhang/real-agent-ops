@@ -162,7 +162,7 @@ class DeploymentTests(unittest.TestCase):
                      "prepare.sh rootfs", "prepare.sh project"):
             self.assertIn(path, runbook)
         for component in ("worker_runner.py", "agent_backend.py", "sandbox_client.py", "compute_terminal.py",
-                          "ra-compute", "ra-discussions", "chroot", "setfacl"):
+                          "ra-compute", "ra-publish", "chroot", "setfacl"):
             self.assertIn(component, script.read_text())
 
     def test_systemd_instance_unescapes_to_project_and_mr(self):

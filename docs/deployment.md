@@ -11,7 +11,7 @@
 
 原先使用 JSON 或环境变量的主机，先将实际授权范围、模拟模式、模型端点和限额逐项核对到 TOML。历史授权列表与新配置同时存在且不一致时，Control 会拒绝启动。升级前按 `agent.opencode.credential` 在 `<paths.config_dir>/credentials/` 备好模型密钥。保留原版本所需的认证材料供回退。旧 `provider_max_calls = 0` 可直接升级，使用过非零次数上限的站点需先确认取消该上限并移除该项。[模型与密钥](agent-configuration.md#管理模型与密钥)
 
-启用 GitLab MCP 时，先安装站点专用的细粒度令牌。部署预览会核对凭据文件的所有者和权限。验收选用已知项目中的一条流水线，确认 Agent 通过官方 MCP 读到 GitLab 返回的状态。[GitLab MCP 配置](agent-configuration.md#mcp)
+部署预览会核对发布所需的 OpenCode 模型凭据。启用 GitLab MCP 时，还会检查站点专用的细粒度令牌，并列出发布包中的回帖 socket 和服务。验收选用已知项目中的一条流水线，确认 Agent 通过官方 MCP 读到 GitLab 返回的状态。[GitLab MCP 配置](agent-configuration.md#mcp)
 
 ## 准备发布包
 

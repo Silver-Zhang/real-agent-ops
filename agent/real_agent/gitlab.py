@@ -7,7 +7,6 @@ requests without a network or a real token.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from itertools import islice
 import json
 from pathlib import Path
 import re
@@ -22,26 +21,10 @@ from uuid import uuid4
 # (method, url, headers, body, timeout) -> (status, raw_body)
 Transport = Callable[[str, str, Mapping[str, str], bytes, float], tuple[int, bytes]]
 DEVELOPER_ACCESS = 30  # GitLab API access_level for a Developer.
-DISCUSSIONS_PER_PAGE = 10
-COMMENT_PART_CHARS = 2048
-COMMENT_PARTS_PER_PAGE = 4
 MCP_PROTOCOL_VERSION = "2025-06-18"
-
-
-def _discussion_comments(notes):
-    for note in notes:
-        if (note.get("system") or note.get("internal") or note.get("confidential")
-                or type(note.get("id")) is not int or not isinstance(note.get("body"), str)):
-            continue
-        comment = {
-            "note_id": note["id"],
-            "author": (note.get("author") or {}).get("username"),
-            "body": re.sub(r"\n\n<!-- real-agent:note-\d+ -->\s*\Z", "", note["body"]),
-        }
-        if isinstance(note.get("position"), dict):
-            comment["position"] = {key: note["position"][key] for key in
-                                   ("old_path", "old_line", "new_path", "new_line") if key in note["position"]}
-        yield comment
+# GitLab 19.5.8 rejects quick actions in save_note before invoking the mutation.
+QUICK_ACTION = re.compile(r"^[^\S\n]*/\w", re.MULTILINE | re.ASCII)
+QUICK_ACTION_ERROR = "Validation error: Quick actions (commands starting with /) are not allowed in note body"
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -83,6 +66,11 @@ class GitLabPreflightTransient(GitLabError):
 
 class GitLabReplyNotSent(GitLabError):
     """MCP initialization failed before a reply request was sent."""
+
+
+class GitLabReplyInvalidBody(GitLabError):
+    def __init__(self):
+        super().__init__("GitLab MCP rejected the reply because it contains a quick action")
 
 
 def reply_rejected(error):
@@ -262,51 +250,20 @@ class GitLabClient:
             f"/{noteable}/{iid}/discussions/{quoted}/notes"
         )
 
-    def _read_discussions(self, url, timeout):
+    def discussion(self, task, *, timeout=None):
         if not self.token:
             raise GitLabError("no GitLab token configured")
+        url = self._url(task.project_id, task.api_noteable, task.noteable_iid,
+                        task.discussion_id).removesuffix("/notes")
         headers = {"PRIVATE-TOKEN": self.token, "User-Agent": "real-agent/1.0"}
         status, raw = self.transport("GET", url, headers, b"",
                                      self.timeout if timeout is None else min(self.timeout, timeout))
         if status != 200:
             raise GitLabError("discussion unavailable", status=status)
-        return json.loads(raw)
-
-    def discussion(self, task, *, timeout=None, discussion_id=None):
-        selected = task.discussion_id if discussion_id is None else discussion_id
-        url = self._url(task.project_id, task.api_noteable, task.noteable_iid, selected)
-        discussion = self._read_discussions(url.removesuffix("/notes"), timeout)
-        if discussion["id"] != selected or not isinstance(discussion["notes"], list):
+        discussion = json.loads(raw)
+        if discussion["id"] != task.discussion_id or not isinstance(discussion["notes"], list):
             raise GitLabError("discussion identity unconfirmed")
         return discussion["notes"]
-
-    def mr_discussion_page(self, task, *, view, page=1, discussion_id=None, timeout):
-        if task.api_noteable != "merge_requests" or type(page) is not int or page < 1:
-            raise ValueError("invalid MR discussion request")
-        if view == "list" and discussion_id is None:
-            url = (f"{self.base_url.rstrip('/')}/api/v4/projects/{task.project_id}/merge_requests/"
-                   f"{task.noteable_iid}/discussions?page={page}&per_page={DISCUSSIONS_PER_PAGE}")
-            discussions = self._read_discussions(url, timeout)
-            if not isinstance(discussions, list):
-                raise GitLabError("MR discussions unavailable")
-            items = []
-            for entry in discussions:
-                first = next(_discussion_comments(entry["notes"]), None)
-                if first:
-                    items.append({"discussion_id": entry["id"], "first_comment": first | {
-                        "body": first["body"][:512], "truncated": len(first["body"]) > 512}})
-            return {"discussions": items, "next_page": page + 1 if len(discussions) == DISCUSSIONS_PER_PAGE else None}
-        if view != "show" or (discussion_id is not None and
-                              (not isinstance(discussion_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", discussion_id))):
-            raise ValueError("invalid MR discussion view")
-        selected = task.discussion_id if discussion_id is None else discussion_id
-        notes = _discussion_comments(self.discussion(task, timeout=timeout, discussion_id=selected))
-        parts = (note | {"body": note["body"][offset:offset + COMMENT_PART_CHARS], "offset": offset}
-                 for note in notes for offset in range(0, len(note["body"]) or 1, COMMENT_PART_CHARS))
-        start = (page - 1) * COMMENT_PARTS_PER_PAGE
-        items = list(islice(parts, start, start + COMMENT_PARTS_PER_PAGE + 1))
-        return {"discussion_id": selected, "comments": items[:COMMENT_PARTS_PER_PAGE],
-                "next_page": page + 1 if len(items) > COMMENT_PARTS_PER_PAGE else None}
 
     def token_user_id(self) -> int:
         if not self.token:
@@ -394,6 +351,9 @@ class GitLabMCP:
 
     def _mcp_tool(self, headers, name, arguments):
         result = self._mcp_request(headers, "tools/call", {"name": name, "arguments": arguments})
+        if (name == "save_note" and result.get("isError") is True
+                and result.get("content") == [{"type": "text", "text": QUICK_ACTION_ERROR}]):
+            raise GitLabReplyInvalidBody()
         data = result.get("structuredContent")
         if result.get("isError") is not False or not isinstance(data, dict):
             raise GitLabError("GitLab MCP tool did not confirm success")

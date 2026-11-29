@@ -25,7 +25,7 @@ from .executor import (
     ExecutorNeedsReview,
     SupportsCancel,
 )
-from .gitlab import GitLabClient, GitLabError, reply_rejected
+from .gitlab import GitLabClient, GitLabError, GitLabReplyInvalidBody, QUICK_ACTION, reply_rejected
 from .store import Store, Task
 from .workspace import (
     WorkspaceBaselineError,
@@ -232,6 +232,9 @@ class Worker(threading.Thread):
         if (task.noteable_type == "MergeRequest" and result is not None
                 and result.metadata.get("workspace_verified") is True and result.artifacts.commit_sha):
             body += f"\n\n本次 MR 基线提交 `{result.artifacts.commit_sha}`"
+        if self.reply_worker is not None and task.api_noteable == "merge_requests" and QUICK_ACTION.search(body):
+            # Block prefixes pass GitLab's raw-text check without changing fenced code.
+            body = "\n".join(f"> {line}" if line else ">" for line in body.split("\n"))
         # The marker is part of the persisted POST. It distinguishes repeated
         # identical answers in the same GitLab discussion after a lost receipt.
         outgoing = f"{body}\n\n<!-- real-agent:note-{task.note_id} -->"
@@ -244,6 +247,10 @@ class Worker(threading.Thread):
             reply_id = self._post_reply(task, task.reply_body)
             if type(reply_id) is not int or reply_id <= 0:
                 raise GitLabError("missing delivery receipt")
+        except GitLabReplyInvalidBody as exc:
+            self.store.finish_refused_delivery(task.note_id, str(exc))
+            LOGGER.warning("note %s: %s", task.note_id, exc)
+            return
         except Exception as exc:
             # A gateway failure or disconnect can occur *after* GitLab wrote the
             # note. Only explicit refusal before acceptance permits a new POST.

@@ -8,11 +8,12 @@ from tempfile import TemporaryDirectory
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from real_agent.gitlab import (
-    GitLabClient, GitLabError, GitLabMCP, GitLabPreflightTransient, GitLabReplyNotSent, GitLabSourceAccessError,
-    RecordingTransport,
+    GitLabClient, GitLabError, GitLabMCP, GitLabPreflightTransient, GitLabReplyInvalidBody, GitLabReplyNotSent,
+    GitLabSourceAccessError, RecordingTransport,
 )
 from real_agent.workspace import WorkspaceBaselineError, WorkspaceIdentity
 
@@ -57,6 +58,21 @@ class GitLabClientTests(unittest.TestCase):
                 self.assertIs(self.client(transport).project_member_has_role(98, 7), allowed)
                 self.assertEqual(transport.requests[0]["method"], "GET")
                 self.assertTrue(transport.requests[0]["url"].endswith("/projects/98/members/all/7"))
+
+    def test_save_note_distinguishes_known_validation_from_ambiguous_tool_failure(self):
+        client = GitLabMCP("https://fixture.invalid", Path("fixture"), expected_user_id=111, timeout=1)
+        for message, expected in (
+            ("Validation error: Quick actions (commands starting with /) are not allowed in note body",
+             GitLabReplyInvalidBody),
+            ("Tool execution failed after creating a note", GitLabError),
+        ):
+            with self.subTest(message=message), mock.patch.object(client, "_mcp_headers", return_value={}), \
+                    mock.patch.object(client, "_mcp_request", return_value={
+                        "isError": True, "content": [{"type": "text", "text": message}],
+                    }):
+                with self.assertRaises(expected) as caught:
+                    client.reply(98, 2, "fixture-discussion", "Reply")
+                self.assertIs(type(caught.exception), expected)
 
     def test_project_membership_distinguishes_missing_access_and_temporary_failure(self):
         for status in (403, 404):

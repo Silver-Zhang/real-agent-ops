@@ -34,6 +34,7 @@ LEASE = re.compile(r"note-[1-9][0-9]{0,18}")
 SESSION = re.compile(r"[a-zA-Z0-9_-]{1,32}")
 RUNNING = {"creating", "running", "stopping"}
 MODES = {"temporary", "paused", "persistent"}
+WAITING_TICKET_SECONDS = 30
 
 
 class Environments:
@@ -107,6 +108,7 @@ class Environments:
 
     def reap(self):
         with self.lock:
+            self.expire_waiting(self.clock())
             for record in self.root.glob("*/environment.json"):
                 state = self.load(record.parent)
                 if state["status"] != "running":
@@ -307,6 +309,9 @@ class Environments:
                 raise
         return {}
 
+    def expire_waiting(self, now):
+        self.waiting = {key: deadline for key, deadline in self.waiting.items() if deadline > now}
+
     def acquire(self, directory, lease, mode, seconds, image, dependencies=None, package_policy=None, *,
                 limits=None, reopen=False):
         dependencies = {} if dependencies is None else dependencies
@@ -333,10 +338,11 @@ class Environments:
             path.parent != directory and self.load(path.parent)["status"] in RUNNING
             for path in self.root.glob("*/environment.json"))
         if self.shared_workspaces and not reopen:
-            birthday = self.clock()
-            self.waiting = {key: end for key, end in self.waiting.items() if not end or end > birthday}
+            now = self.clock()
+            self.expire_waiting(now)
             waiting_key = (directory, lease)
-            self.waiting.setdefault(waiting_key, birthday + seconds if seconds else 0)
+            # Refreshing an existing entry preserves its place in the queue.
+            self.waiting[waiting_key] = now + min(WAITING_TICKET_SECONDS, seconds or WAITING_TICKET_SECONDS)
             if used >= self.max_environments or next(iter(self.waiting)) != waiting_key:
                 return {"status": "waiting"}
             del self.waiting[waiting_key]
@@ -654,12 +660,12 @@ class Environments:
                 return result
             if action not in ("workspace", "retry-keep"):
                 raise ValueError("unknown Runtime retention action")
+            self.expire_waiting(self.clock())
             directory = self.directory(key)
             record = directory / "environment.json"
             state = self.load(directory) if record.exists() else None
             if (directory in self.quarantined or state and state["status"] == "cleanup_blocked"
-                    or any(path == directory and (not deadline or deadline > self.clock())
-                           for (path, _), deadline in self.waiting.items())
+                    or any(path == directory for path, _ in self.waiting)
                     or state and state["lease"] and (not state["deadline"] or state["deadline"] > self.clock())):
                 return {"skip": "active or unconfirmed Runtime lease"}
             if action == "retry-keep":

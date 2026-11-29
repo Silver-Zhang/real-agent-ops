@@ -8,7 +8,7 @@ import socket
 import struct
 import sys
 
-from .gitlab import GitLabError, GitLabMCP, GitLabReplyNotSent, reply_rejected
+from .gitlab import GitLabError, GitLabMCP, GitLabReplyInvalidBody, GitLabReplyNotSent, reply_rejected
 
 
 def peer_uid(connection):
@@ -47,6 +47,8 @@ class WorkerReply:
                 result = json.loads(stream.readline(1024))
         if type(result.get("reply_id")) is int and result["reply_id"] > 0:
             return result["reply_id"]
+        if result.get("invalid_body") is True:
+            raise GitLabReplyInvalidBody()
         if result.get("rejected") is True:
             raise GitLabReplyNotSent("reply Worker reported a rejection before delivery")
         raise GitLabError("reply Worker did not confirm delivery")
@@ -65,7 +67,8 @@ def main():
         try:
             note_id = client.reply(**request)
         except GitLabError as exc:
-            result = {"rejected": reply_rejected(exc)}
+            print(f"GitLab MCP reply failed (status={exc.status}): {exc}", file=sys.stderr)
+            result = {"rejected": reply_rejected(exc), "invalid_body": isinstance(exc, GitLabReplyInvalidBody)}
         else:
             print(f"GitLab MCP save_note returned reply {note_id}", file=sys.stderr)
             result = {"reply_id": note_id}

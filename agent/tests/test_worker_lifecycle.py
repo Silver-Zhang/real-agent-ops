@@ -1332,64 +1332,18 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.assertEqual(self.origin.branch_head(self.origin.branch), sha)
         self.assertEqual(len(transport.requests), 3)
 
-    def test_worker_reads_reviewer_and_mr_discussions_only_on_demand(self):
+    def test_worker_receives_original_discussion_identity_for_mcp(self):
         self.retention_fixture()
-        self.unit.uid = os.getuid()
-        reviewer = {"id": 1, "author": {"username": "reviewer"}, "body": "请确认回退路径是否仍然可用。",
-                    "position": {"new_path": ".gitlab-ci.yml", "new_line": 42}}
-        comments = [reviewer, {"id": 11, "body": "Restricted note", "internal": True},
-                    {"id": 12, "body": "System note", "system": True}]
-        long_reply = "上下文" * 3000
-        other = {"id": "other-thread", "notes": [{"id": 20, "body": long_reply}]}
-        current = {"id": "thread", "notes": comments}
-        full_page = [current] * 10
-        transport = RecordingTransport(
-            [(503, b"upstream diagnostics")]
-            + [(200, json.dumps(item).encode()) for item in (current, full_page, [other], other, other)])
-        client = GitLabClient("https://gitlab.example.invalid", "fixture", transport=transport)
-        factory = self.backend.factory
-
-        def with_discussions(*args):
-            executor = factory(*args)
-            executor.gitlab = client
-            return executor
-
-        self.backend.factory = with_discussions
         self.retained_note(30, "thread")
-        self.assertEqual(transport.requests, [])
-        tool = Path(__file__).resolve().parents[1] / "tools" / "ra-discussions"
-        self.child = f"tool = {str(tool)!r}\n" + r"""
-import json, os, subprocess, sys
-from real_agent.sandbox_client import call
+        self.child = """
+import json, sys
 
 prompt = json.load(sys.stdin)
 assert prompt["current_goal"] == "@real-agent 请结合评审意见回答。"
-assert "gitlab_discussion" not in prompt
+assert prompt["gitlab_context"] == {
+    "project_id": "98", "merge_request_iid": 1, "discussion_id": "thread", "note_id": 32,
+}
 assert sys.argv[sys.argv.index("--session") + 1] == "ses_30"
-os.environ["RA_JOB_SOCKET"] = os.environ["RA_CONTROL"] + "/job.sock"
-
-def discussions(*args):
-    return json.loads(subprocess.check_output([tool, *args], text=True))
-
-for forbidden in ({"view": "show", "project_id": 1}, {"view": "show", "noteable_iid": 2},
-                  {"view": "show", "discussion_id": "../4"}, {"view": "delete"}):
-    assert "error" in call({"kind": "discussions", **forbidden})
-failed = subprocess.run([tool], capture_output=True, text=True)
-assert failed.returncode == 1 and failed.stderr.strip() == "GitLab MR discussions unavailable"
-context = discussions()
-assert context["discussion_id"] == "thread"
-first, = context["comments"]
-assert first["author"] == "reviewer" and first["body"] == "请确认回退路径是否仍然可用。"
-assert first["position"] == {"new_path": ".gitlab-ci.yml", "new_line": 42}
-assert discussions("list")["next_page"] == 2
-other = discussions("list", "--page", "2")["discussions"][0]
-thread = other["discussion_id"]
-assert thread == "other-thread" and other["first_comment"]["truncated"]
-page = discussions("show", thread)
-assert page["next_page"] == 2
-last = discussions("show", thread, "--page", "2")
-assert last["next_page"] is None
-assert "".join(n["body"] for n in page["comments"] + last["comments"]) == "上下文" * 3000
 print('{"type":"text","sessionID":"ses_30","part":{"text":"reviewed the existing discussions"}}')
 print('{"type":"step_finish","part":{"reason":"stop"}}')
 """
@@ -1399,11 +1353,6 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.assertTrue(self.consumer.process_one())
         self.assertEqual(self.store.get_task(32).state, "replied",
                          (self.backend.directory(32) / "agent.stderr.log").read_text())
-        prefix = "https://gitlab.example.invalid/api/v4/projects/98/merge_requests/1/discussions"
-        self.assertEqual([(req["method"], req["url"]) for req in transport.requests],
-                         [("GET", prefix + suffix) for suffix in
-                          ("/thread", "/thread", "?page=1&per_page=10", "?page=2&per_page=10",
-                           "/other-thread", "/other-thread")])
         self.assertEqual([req["url"] for req in self.transport.requests],
                          ["https://git.invalid/api/v4/projects/98/merge_requests/1/discussions/thread/notes"] * 2)
         self.assertEqual(self.compute.created, 0)
