@@ -5,15 +5,10 @@ workflow:
 
 stages: [validate, test, release]
 
-.linux:
-  image: ubuntu:24.04
-  tags: [docker-real]
-  before_script:
-    - apt-get update -qq
-    - DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git python3 curl openssl systemd
+default:
+  tags: [real-agent-release]
 
 validate:
-  extends: .linux
   stage: validate
   script:
     - |
@@ -27,7 +22,6 @@ validate:
 
 test:
   stage: test
-  tags: [real-agent-release]
   script:
     - |
       set -eu
@@ -48,7 +42,6 @@ test:
 
 release-smoke:
   stage: test
-  tags: [real-agent-release]
   variables:
     GIT_DEPTH: "0"
     RA_TEST_GITLAB_MCP: "1"
@@ -61,7 +54,6 @@ release-smoke:
       TMPDIR="$scratch" bash agent/tests/rehearse_deployment_vm.sh
 
 release-archive:
-  extends: .linux
   stage: release
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
