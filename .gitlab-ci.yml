@@ -7,7 +7,7 @@ stages: [validate, test, release]
 
 .linux:
   image: ubuntu:24.04
-  tags: [real-agent-linux]
+  tags: [docker-real]
   before_script:
     - apt-get update -qq
     - DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git python3 curl openssl systemd
@@ -49,8 +49,16 @@ test:
 release-smoke:
   stage: test
   tags: [real-agent-release]
+  variables:
+    GIT_DEPTH: "0"
+    RA_TEST_GITLAB_MCP: "1"
   script:
-    - bash agent/tests/rehearse_deployment_vm.sh
+    - |
+      set -eu
+      : "${RA_TEST_COMPUTE_DIR:?configure the offline compute fixture on the release Runner}"
+      scratch=$(mktemp -d /tmp/ra-smoke.XXXXXXXX)
+      trap 'rm -rf -- "$scratch"' EXIT
+      TMPDIR="$scratch" bash agent/tests/rehearse_deployment_vm.sh
 
 release-archive:
   extends: .linux

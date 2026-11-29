@@ -9,7 +9,7 @@ expected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["bina
     "$agent/real_agent/opencode.lock.json")
 printf '%s  %s\n' "$RA_TEST_VM_IMAGE_SHA256" "$RA_TEST_VM_IMAGE" \
     "$expected" "$RA_TEST_OPENCODE_BIN" | sha256sum -c -
-lab=$(mktemp -d /tmp/real-agent-deploy-vm.XXXXXXXX)
+lab=$(mktemp -d "${TMPDIR:-/tmp}/real-agent-deploy-vm.XXXXXXXX")
 printf 'VM rehearsal evidence: %s\n' "$lab"
 inputs=$lab/inputs
 mkdir -p "$inputs"/{archives,foundation/usr/bin}
@@ -84,7 +84,7 @@ timeout 600s qemu-system-x86_64 -accel kvm -machine q35 -cpu host -smp 2 -m 2456
     -nographic -monitor none -no-reboot -nic user,restrict=on,model=virtio-net-pci \
     -drive "file=$lab/guest.qcow2,if=virtio,format=qcow2" \
     -drive "file=$lab/seed.img,if=virtio,format=raw,readonly=on" \
-    -drive "file=$lab/input.ext4,if=virtio,format=raw,readonly=on" > "$lab/console.log" 2>&1
+    -drive "file=$lab/input.ext4,if=virtio,format=raw,readonly=on" </dev/null > "$lab/console.log" 2>&1
 tr -d '\r' < "$lab/console.log" | grep -E '^RA_(REHEARSAL|KEEP)' || true
 if ! grep -q '^RA_REHEARSAL_RESULT=0' "$lab/console.log"; then
     tr -d '\r' < "$lab/console.log" | sed -n '/OpenSSL 3\./,/RA_REHEARSAL_RESULT/p' | tail -65 >&2
