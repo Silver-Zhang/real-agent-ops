@@ -25,7 +25,7 @@ from .executor import (
     ExecutorNeedsReview,
     SupportsCancel,
 )
-from .gitlab import GitLabClient, GitLabError, GitLabReplyInvalidBody, QUICK_ACTION, reply_rejected
+from .gitlab import GitLabClient, GitLabError, GitLabReplyRefused, QUICK_ACTION, reply_rejected
 from .store import Store, Task
 from .workspace import (
     WorkspaceBaselineError,
@@ -247,7 +247,7 @@ class Worker(threading.Thread):
             reply_id = self._post_reply(task, task.reply_body)
             if type(reply_id) is not int or reply_id <= 0:
                 raise GitLabError("missing delivery receipt")
-        except GitLabReplyInvalidBody as exc:
+        except GitLabReplyRefused as exc:
             self.store.finish_refused_delivery(task.note_id, str(exc))
             LOGGER.warning("note %s: %s", task.note_id, exc)
             return

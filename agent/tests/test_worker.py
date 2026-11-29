@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 from real_agent.executor import ExecutionContext, ExecutionResult, MockExecutor
-from real_agent.gitlab import GitLabClient, GitLabReplyInvalidBody, RecordingTransport
+from real_agent.gitlab import GitLabClient, GitLabReplyRefused, RecordingTransport
 from real_agent.ingress import Ingress
 from real_agent.store import (
     STATE_FAILED,
@@ -284,11 +284,11 @@ class WorkerTests(unittest.TestCase):
         self.enqueue(2203)
         worker = self.make_worker(RecordingExecutor())
         worker.reply_worker = mock.Mock()
-        worker.reply_worker.send.side_effect = GitLabReplyInvalidBody()
+        worker.reply_worker.send.side_effect = GitLabReplyRefused("GitLab MCP rejected the reply (HTTP 403)")
         self.assertTrue(worker.process_one())
         task = self.store.get_task(2203)
         self.assertEqual((task.state, task.reply_note_id, task.send_target), (STATE_NEEDS_REVIEW, None, None))
-        self.assertIn("quick action", task.last_error)
+        self.assertIn("HTTP 403", task.last_error)
         self.assertIn("real-agent:note-2203", task.reply_body)
         worker.reconcile_deliveries()
         worker.reply_worker.send.assert_called_once()

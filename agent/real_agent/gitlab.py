@@ -25,6 +25,11 @@ MCP_PROTOCOL_VERSION = "2025-06-18"
 # GitLab 19.5.8 rejects quick actions in save_note before invoking the mutation.
 QUICK_ACTION = re.compile(r"^[^\S\n]*/\w", re.MULTILINE | re.ASCII)
 QUICK_ACTION_ERROR = "Validation error: Quick actions (commands starting with /) are not allowed in note body"
+MCP_REPLY_REFUSALS = {
+    QUICK_ACTION_ERROR: "GitLab MCP rejected the reply because it contains a quick action",
+    "Validation error: body is invalid": "GitLab MCP rejected the reply body",
+    "insufficient_granular_scope": "GitLab MCP credential lacks reply permission",
+}
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -68,9 +73,8 @@ class GitLabReplyNotSent(GitLabError):
     """MCP initialization failed before a reply request was sent."""
 
 
-class GitLabReplyInvalidBody(GitLabError):
-    def __init__(self):
-        super().__init__("GitLab MCP rejected the reply because it contains a quick action")
+class GitLabReplyRefused(GitLabError):
+    """A definitive GitLab rejection that repeating the reply won't resolve."""
 
 
 def reply_rejected(error):
@@ -336,6 +340,8 @@ class GitLabMCP:
             message["id"] = uuid4().hex
         status, raw = self.transport("POST", self.base_url.rstrip("/") + "/api/v4/mcp", headers,
                                      json.dumps(message).encode(), self.timeout)
+        if status in (400, 403, 404, 422):
+            raise GitLabReplyRefused(f"GitLab MCP rejected the reply (HTTP {status})", status=status)
         if not 200 <= status < 300:
             raise GitLabError("GitLab MCP request failed", status=status)
         if "id" not in message and status == 202:
@@ -351,9 +357,12 @@ class GitLabMCP:
 
     def _mcp_tool(self, headers, name, arguments):
         result = self._mcp_request(headers, "tools/call", {"name": name, "arguments": arguments})
-        if (name == "save_note" and result.get("isError") is True
-                and result.get("content") == [{"type": "text", "text": QUICK_ACTION_ERROR}]):
-            raise GitLabReplyInvalidBody()
+        if name == "save_note" and result.get("isError") is True:
+            # GitLab 19.5.8 omits its internal error reason on the wire. Match
+            # only known pre-write errors and log fixed, credential-free text.
+            for text, reason in MCP_REPLY_REFUSALS.items():
+                if result.get("content") == [{"type": "text", "text": text}]:
+                    raise GitLabReplyRefused(reason)
         data = result.get("structuredContent")
         if result.get("isError") is not False or not isinstance(data, dict):
             raise GitLabError("GitLab MCP tool did not confirm success")
@@ -386,6 +395,8 @@ class GitLabMCP:
     def reply(self, project_id, iid, discussion_id, body):
         try:
             headers = self._mcp_headers()
+        except GitLabReplyRefused:
+            raise
         except GitLabError as exc:
             raise GitLabReplyNotSent(str(exc), status=exc.status) from exc
         discussion_gid = "gid://gitlab/Discussion/" + discussion_id

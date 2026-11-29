@@ -12,8 +12,8 @@ from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from real_agent.gitlab import (
-    GitLabClient, GitLabError, GitLabMCP, GitLabPreflightTransient, GitLabReplyInvalidBody, GitLabReplyNotSent,
-    GitLabSourceAccessError, RecordingTransport,
+    GitLabClient, GitLabError, GitLabMCP, GitLabPreflightTransient, GitLabReplyNotSent, GitLabReplyRefused,
+    GitLabSourceAccessError, RecordingTransport, reply_rejected,
 )
 from real_agent.workspace import WorkspaceBaselineError, WorkspaceIdentity
 
@@ -63,7 +63,10 @@ class GitLabClientTests(unittest.TestCase):
         client = GitLabMCP("https://fixture.invalid", Path("fixture"), expected_user_id=111, timeout=1)
         for message, expected in (
             ("Validation error: Quick actions (commands starting with /) are not allowed in note body",
-             GitLabReplyInvalidBody),
+             GitLabReplyRefused),
+            ("Validation error: body is invalid", GitLabReplyRefused),
+            ("insufficient_granular_scope", GitLabReplyRefused),
+            ("Validation error: unexpected failure after creating a note", GitLabError),
             ("Tool execution failed after creating a note", GitLabError),
         ):
             with self.subTest(message=message), mock.patch.object(client, "_mcp_headers", return_value={}), \
@@ -73,6 +76,21 @@ class GitLabClientTests(unittest.TestCase):
                 with self.assertRaises(expected) as caught:
                     client.reply(98, 2, "fixture-discussion", "Reply")
                 self.assertIs(type(caught.exception), expected)
+
+    def test_mcp_http_reply_failure_classifies_permanent_refusals_and_retries(self):
+        for status in (400, 401, 403, 404, 422, 429, 503):
+            with self.subTest(status=status):
+                transport = RecordingTransport([(status, b'{}')])
+                client = GitLabMCP("https://fixture.invalid", Path("fixture"), 111, 1, transport)
+                with mock.patch.object(client, "_mcp_headers", return_value={}), self.assertRaises(GitLabError) as caught:
+                    client.reply(98, 2, "fixture-discussion", "Reply")
+                error = caught.exception
+                self.assertEqual(error.status, status)
+                if status in (400, 403, 404, 422):
+                    self.assertIsInstance(error, GitLabReplyRefused)
+                else:
+                    self.assertIs(type(error), GitLabError)
+                    self.assertEqual(reply_rejected(error), status in (401, 429))
 
     def test_project_membership_distinguishes_missing_access_and_temporary_failure(self):
         for status in (403, 404):

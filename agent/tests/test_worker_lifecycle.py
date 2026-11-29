@@ -1647,6 +1647,16 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.assertFalse(self.compute.containers)
 
     def test_control_restart_releases_interrupted_worker_lease_and_keeps_build(self):
+        self.assert_restart_releases_lease("running")
+
+    def test_control_restart_releases_lease_when_worker_stop_is_unconfirmed(self):
+        self.unit.status.side_effect = OSError("Worker status unavailable")
+        self.assert_restart_releases_lease("running")
+
+    def test_control_restart_releases_lease_after_task_cleanup_was_blocked(self):
+        self.assert_restart_releases_lease("cleanup_blocked")
+
+    def assert_restart_releases_lease(self, status):
         self.runtime.environments.close()
         env = Environments(self.runtime, self.compute, shared_workspaces=self.source,
                            max_environments=1, max_lease_seconds=0, watch=False)
@@ -1662,7 +1672,7 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
 
             job = self.backend.directory(1)
             job.mkdir()
-            (job / "state.json").write_text(json.dumps({"status": "running", "request": self.request()}))
+            (job / "state.json").write_text(json.dumps({"status": status, "request": self.request()}))
             marker = job / "EXECUTION-REVIEW.json"
             marker.write_text(json.dumps({"reason": "Worker and compute lease not finalized", "slot": self.key}))
             self.backend.close()
@@ -1675,6 +1685,8 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
             self.assertEqual(result.read_text(), "finished before interruption")
             self.assertTrue(marker.is_file())
             self.assertIn(self.identity().key, restarted.blocked_workspaces)
+            with self.assertRaisesRegex(ValueError, "environment lease fenced"):
+                env.call(self.key, "note-1", "acquire")
             self.assertEqual(env.call("98-mr-2", "note-2", "acquire")["status"], "running")
 
     def test_channel_close_failure_preserves_worker_logs(self):
