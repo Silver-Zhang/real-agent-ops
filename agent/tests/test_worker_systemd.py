@@ -71,8 +71,8 @@ class WorkerSystemdSandboxTests(unittest.TestCase):
                 "ra-worker-synthetic:local", "/usr/lib/systemd/systemd", "--unit=worker-fixture.target",
             ])
             try:
-                def guest(*args):
-                    return self.run_checked([*cli, "exec", name, *args])
+                def guest(*args, timeout=30):
+                    return self.run_checked([*cli, "exec", name, *args], timeout=timeout)
                 for _ in range(30):
                     ready = subprocess.run([*cli, "exec", name, "systemctl", "show", "-p", "Version"],
                                            capture_output=True, text=True, timeout=5)
@@ -99,14 +99,16 @@ class WorkerSystemdSandboxTests(unittest.TestCase):
                 except AssertionError as exc:
                     diagnostics = subprocess.run(
                         [*cli, "exec", name, "/bin/sh", "-c",
-                         "systemctl status real-agent-runtime.service real-agent-control.service; "
+                         "journalctl -b -u real-agent-runtime.service -u real-agent-control.service --no-pager; "
                          f"cat {SETTINGS['CONTROL_STATE']}/logs/service.log {SETTINGS['RUNTIME_STATE']}/service.log"],
                         capture_output=True, text=True, timeout=10)
                     self.fail(str(exc) + diagnostics.stdout + diagnostics.stderr)
                 try:
-                    guest("/usr/bin/python3", "/fixture/launcher.py")
+                    # This probe performs a series of real systemd operations.
+                    guest("/usr/bin/python3", "/fixture/launcher.py", timeout=90)
                 except AssertionError as exc:
-                    diagnostics = subprocess.run([*cli, "exec", name, "systemctl", "status", UNIT],
+                    diagnostics = subprocess.run([*cli, "exec", name, "journalctl", "-u", "real-agent-worker@*.service",
+                                                  "--no-pager", "-n", "30"],
                                                  capture_output=True, text=True, timeout=10)
                     self.fail(str(exc) + diagnostics.stdout + diagnostics.stderr)
                 self.assertEqual(guest("stat", "-c", "%u:%g", f"{SLOT}/repo/written").strip(), f"{SETTINGS['WORKER_UID']}:{SETTINGS['WORKER_GID']}")
@@ -125,8 +127,8 @@ class WorkerSystemdSandboxTests(unittest.TestCase):
             finally:
                 subprocess.run([*cli, "stop", "--time", "3", name], capture_output=True, timeout=15)
 
-    def run_checked(self, argv):
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    def run_checked(self, argv, *, timeout=30):
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
@@ -234,10 +236,13 @@ import sys
 
 root = Path("{RELEASE}")
 profile = Path("/etc/real-agent-platform/deployment.toml")
-profile.parent.mkdir()
+profile.parent.mkdir(mode=0o755)
 shutil.copyfile("/fixture/deployment.toml", profile)
+profile.chmod(0o644)
+os.environ["RA_SITE_PROFILE"] = str(profile)
 shutil.copyfile(profile, root / "deployment.toml")
-for name in ("@MODEL_CREDENTIAL@", "@GITLAB_HEADER@", "@GITLAB_CA@", "/etc/ssl/certs/ca-certificates.crt"):
+for name in ("@MODEL_CREDENTIAL@", "@GITLAB_HEADER@", "@GITLAB_CA@",
+             "/etc/resolv.conf", "/etc/ssl/certs/ca-certificates.crt"):
     path = Path(name)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.touch(exist_ok=True)
@@ -342,6 +347,10 @@ bootstrap.chmod(0o555)
 shutil.copyfile("/fixture/probe.py", root / "worker-root/opt/real-agent/sandbox-probe.py")
 for name in ("pilot-probe.py", "runtime-probe.py", "listener.py"):
     shutil.copyfile(Path("/fixture") / name, root / name)
+for name in ("@RUNTIME_RESULTS@", "@RUNTIME_STATE@", "@RUNTIME_ENVIRONMENTS@"):
+    directory = Path(name)
+    directory.mkdir(mode=0o750, parents=True, exist_ok=True)
+    os.chown(directory, @RUNTIME_UID@, @RUNTIME_GID@)
 # Inert stand-in used only to exercise Runtime's single-file bind.
 fake_docker = Path("@DOCKER_SOCKET@")
 fake_docker.parent.mkdir(parents=True)
@@ -399,6 +408,12 @@ for parent in (Path("{CHANNEL}"), Path("{BUILD}")):
     marker = parent / "readable"
     marker.write_text("visible")
     os.chown(marker, @WORKER_UID@, @WORKER_GID@)
+# Bootstrap reads the Control request before entering its PID namespace.
+for mr in ("496/mr-1", "496/mr-2", "497/mr-1"):
+    request = Path("@CONTROL_STATE@/channels") / mr / "request.json"
+    request.write_text("{{}}")
+    os.chown(request, @CONTROL_UID@, @WORKER_GID@)
+    request.chmod(0o640)
 Path("@CONTROL_HOME@/credential").touch()
 subprocess.Popen(["setpriv", "--reuid=@CONTROL_UID@", "--regid=@CONTROL_GID@", "--clear-groups",
                   sys.executable, "{RELEASE}/listener.py"], stdin=subprocess.DEVNULL,
@@ -418,7 +433,8 @@ for _ in range(80):
         break
     time.sleep(.1)
 else:
-    raise AssertionError("second Worker did not enter the sandbox")
+    error = second_log.with_suffix(".stderr")
+    raise AssertionError(error.read_text() if error.is_file() else "second Worker stderr missing")
 second_group = subprocess.check_output(["systemctl", "show", "-p", "ControlGroup", "--value", second_unit], text=True).strip()
 assert second_group.startswith("/")
 second_pids = (Path("/sys/fs/cgroup") / second_group.lstrip("/") / "cgroup.procs").read_text().split()

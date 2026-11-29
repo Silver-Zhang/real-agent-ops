@@ -9,6 +9,6 @@ for pair in bin:usr/bin sbin:usr/sbin lib:usr/lib lib64:usr/lib64; do
 done
 printf 'root:x:0:0:root:/tmp:/bin/bash\n' > "$scratch/root/etc/passwd"
 printf 'root:x:0:\n' > "$scratch/root/etc/group"
-tar -C "$scratch/root" -cf "$scratch/root.tar" .
+tar --owner=0 --group=0 -C "$scratch/root" -cf "$scratch/root.tar" .
 podman --root "$scratch/store" --runroot "$scratch/run" import "$scratch/root.tar" ra-worker-synthetic:local >&2
 printf '%s\n' "$scratch"

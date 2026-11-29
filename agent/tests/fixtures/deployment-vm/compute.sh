@@ -19,7 +19,7 @@ cat >/etc/systemd/user/fixture-docker.service <<'UNIT'
 Type=notify
 NotifyAccess=all
 Delegate=yes
-ExecStart=/usr/bin/rootlesskit --state-dir=%t/dockerd-rootless --net=host --copy-up=/etc --copy-up=/run --propagation=rslave /usr/bin/dockerd --storage-driver=vfs --iptables=false --ip6tables=false --bridge=none --ip-forward=false --ip-masq=false
+ExecStart=/usr/bin/rootlesskit --state-dir=%t/dockerd-rootless --net=host --copy-up=/etc --copy-up=/run --propagation=rslave /usr/bin/dockerd --storage-driver=overlay2 --iptables=false --ip6tables=false --bridge=none --ip-forward=false --ip-masq=false
 UNIT
 systemctl daemon-reload
 loginctl enable-linger "$RUNTIME_USER"

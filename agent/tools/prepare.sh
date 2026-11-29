@@ -79,6 +79,21 @@ prepare_rootfs() {
         fi
     done
 
+    # Pin the read-only host bind destinations before systemd first uses the release.
+    for name in etc etc/ssl etc/ssl/certs; do
+        if [[ ! -e $root/$name ]]; then
+            install -d -o 0 -g 0 -m 0755 -- "$root/$name"
+        fi
+        trusted_ancestry "$root/$name"
+    done
+    for name in etc/hosts etc/resolv.conf etc/ssl/certs/ca-certificates.crt; do
+        [[ ! -L $root/$name && ( ! -e $root/$name || -f $root/$name ) ]] ||
+            fail "invalid RootFS mount point: $name"
+        if [[ ! -e $root/$name ]]; then
+            install -o 0 -g 0 -m 0444 -- /dev/null "$root/$name"
+        fi
+    done
+
     # Pin the backing directories systemd would otherwise create at first start.
     local mode
     for name in run sys root var; do
@@ -175,13 +190,14 @@ if [[ ${1-} == enroll-owner ]]; then
         [[ $(id -u):$(id -g) == $WORKER_UID:$WORKER_GID ]] || fail "Worker credentials required"
         worker_home=$WORKER_HOME
         workspaces=$WORKER_WORKSPACES
+        acl_paths=("$workspaces" "$workspaces/$3")
         if [[ $(stat -c '%u:%a' -- "$worker_home") == 0:1770 && ! -L $worker_home ]]; then
             [[ $(getfacl -cpn -- "$worker_home" | sed '/^$/d' | sort) == "$(acl_text user::rwx \
                 "user:$WORKER_UID:rwx" "user:$CONTROL_UID:--x" "user:$RUNTIME_UID:--x" group::--- mask::rwx other::---)" ]] ||
                 fail "unexpected Worker home ACL"
         else
             check_traversal_dir "$worker_home"
-            setfacl -m "u:$CONTROL_UID:--x,u:$RUNTIME_UID:--x,g::---,o::---,m::--x" -- "$worker_home"
+            acl_paths+=("$worker_home")
         fi
         for parent in "$workspaces" "$workspaces/$3"; do
             if [[ ! -e $parent && ! -L $parent ]]; then mkdir -m 0700 -- "$parent"; fi
@@ -190,7 +206,7 @@ if [[ ${1-} == enroll-owner ]]; then
         check_unshared_entries "$worker_home" "$workspaces"
         check_unshared_entries "$workspaces" "$workspaces/$3"
         check_unshared_entries "$workspaces/$3" ""
-        setfacl -m "u:$CONTROL_UID:--x,u:$RUNTIME_UID:--x,g::---,o::---,m::--x" -- "$workspaces" "$workspaces/$3"
+        setfacl -m "u:$CONTROL_UID:--x,u:$RUNTIME_UID:--x,g::---,o::---,m::--x" -- "${acl_paths[@]}"
         ;;
     runtime)
         [[ $(id -u):$(id -g) == $RUNTIME_UID:$RUNTIME_GID ]] || fail "Runtime credentials required"

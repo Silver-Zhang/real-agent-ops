@@ -376,7 +376,8 @@ class RealWorkerTests(PipelineFixture):
         reply = transport.requests[-1]
         self.assertEqual(reply["method"], "POST")
         self.assertIn(payload["object_attributes"]["discussion_id"], reply["url"])
-        self.assertEqual(json.loads(reply["body"])["body"], raw + "\n\n<!-- real-agent:note-123 -->")
+        self.assertEqual(json.loads(reply["body"])["body"],
+                         f"{raw}\n\n本次 MR 基线提交 `{self.origin.head}`\n\n<!-- real-agent:note-123 -->")
         self.assertEqual(state["result"]["metadata"]["compute_results"][0]["exit_code"], 0, state)
         self.assertTrue((launcher.build / "passed").is_file())
         self.assertEqual(len(state["result"]["metadata"]["compute_results"][0]["log_sha256"]["stdout"]), 64)

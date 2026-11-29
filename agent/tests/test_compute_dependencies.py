@@ -366,7 +366,7 @@ class DependenciesTests(unittest.TestCase):
                    "-e", "HOME=/tmp", "--cap-drop=ALL", "--cpus=1", "--memory=512m", "--pids-limit=64",
                    "-v", "/usr:/usr:ro", "-v", f"{self.app}:/workspace:ro", "-v", f"{build}:/build:rw"]
         # Exercise the Docker adapter's actual mount arguments in the local OCI runtime.
-        adapter = DockerAdapter()
+        adapter = DockerAdapter(compute_limits=ComputeLimits(1, 2048, 64))
         with patch.object(adapter, "call") as invoked, patch.object(adapter, "find_environment"):
             adapter.create_environment("sample", "owner", self.app, build, shared=True, dependencies=mounts)
         argv = invoked.call_args.args
