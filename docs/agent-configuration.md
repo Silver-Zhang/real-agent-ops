@@ -27,7 +27,7 @@ Worker 从只读任务文件取得站点 `[agent.opencode]` 配置的端点、�
 | --- | --- |
 | OpenCode 内置工具 | 在隔离的 Worker 中读取和修改当前 MR 的源码 |
 | [ra-compute](../agent/tools/ra-compute) | 在项目计算容器内执行编译和测试，复用该 MR 的 `/build` |
-| [ra-discussions](../agent/tools/ra-discussions) | 读取当前 MR 的讨论 |
+| GitLab MCP `get_merge_request` | 分页读取当前 MR 的评论，按讨论 ID 找到对应评审线程 |
 | [ra-publish](../agent/tools/ra-publish) | 将已授权的文件更新交给 Control 核验和发布 |
 | [gitlab-job-diagnosis](../agent/deploy/worker/skills/gitlab-job-diagnosis/SKILL.md) | 用可用的 MCP 工具查询流水线和 Job，通过站点 HTTPS 补读原始 trace |
 
@@ -38,6 +38,8 @@ Worker 从只读任务文件取得站点 `[agent.opencode]` 配置的端点、�
 使用站点的 GitLab Agent 账号创建细粒度个人访问令牌，添加用户级 `MCP tool → Execute`。管理员将令牌保存为 `<paths.config_dir>/credentials/gitlab-mcp-token`，文件由 root 所有，权限为 `0600`。systemd 启动分析 Worker 和回帖 Worker 时加载凭据。轮换时在同目录原子替换文件，下一次启动的 Worker 使用新令牌。核对读工具和回帖都可用后，再撤销旧令牌。 [GitLab MCP 认证](https://docs.gitlab.com/user/model_context_protocol/mcp_server/#authentication)
 
 GitLab 拒绝 MCP 访问时，Job 日志仍可通过原有 HTTPS 查询。如果回帖也被拒绝，未确认的 MR 回复会保留在现有投递记录中。更换有效令牌后，新 Worker 可以恢复 MCP。
+
+按需读取 GitLab 上的评审评论需要启用 MCP。Worker 收到当前项目、MR、原讨论和触发评论的编号，按需查询。已留存的 Agent 对话继续按原讨论续接。
 
 正式任务提供 27 项读取工具和 10 项写入工具。Agent 根据发起评论的自然语言请求选择工具，写入遵循该评论授权的操作和目标。演练任务提供 27 项读取工具。GitLab 按令牌及其账号的实际权限校验调用。项目资料可跨项目查阅。同一 MR 的任务依次运行，不同 MR 受站点并发上限调度。
 

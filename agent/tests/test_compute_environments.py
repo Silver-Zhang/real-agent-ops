@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest import mock
 
-from real_agent.environments import Environments
+from real_agent.environments import Environments, WAITING_TICKET_SECONDS
 from real_agent.local_runtime import LocalRuntime
 from real_agent.local_docker import ComputeLimits, DockerError, STANDARD_IMAGE, require_limits
 from real_agent.storage import MIB, StorageExceeded, StoragePolicy
@@ -299,6 +299,39 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(call(8, "acquire")["status"], "running")
         with self.assertRaisesRegex(ValueError, "fenced"):
             call(7, "acquire")
+
+    def test_waiting_tickets_expire_without_expiring_running_leases(self):
+        env = Environments(self.runtime, self.docker, shared_workspaces=self.root, max_environments=1,
+                           max_lease_seconds=0, clock=lambda: self.now, watch=False)
+        self.addCleanup(env.close)
+        for iid in (1, 2, 3, 4):
+            (env.directory(f"496-mr-{iid}") / "build").mkdir(parents=True, mode=0o700)
+
+        def call(iid, action):
+            return env.call(f"496-mr-{iid}", f"note-{iid}", action)["status"]
+
+        with mock.patch.object(env, "shared_source", return_value=self.root):
+            self.assertEqual(call(1, "acquire"), "running")
+            self.assertEqual(call(2, "acquire"), "waiting")
+            self.assertEqual(call(3, "acquire"), "waiting")
+            self.now += WAITING_TICKET_SECONDS - 1
+            self.assertEqual(call(3, "acquire"), "waiting")
+            self.assertEqual(call(4, "acquire"), "waiting")
+            self.assertEqual(call(2, "acquire"), "waiting")
+            self.assertEqual(call(1, "release"), "destroyed")
+            self.assertEqual(call(3, "acquire"), "waiting")  # Refreshing 2 preserved its place.
+            self.now += 2
+            env.reap()
+            self.assertEqual(call(4, "acquire"), "waiting")
+            self.now += WAITING_TICKET_SECONDS - 3
+            self.assertEqual(call(4, "acquire"), "waiting")
+            self.now += 1
+            self.assertNotIn("skip", env.retention("workspace", key="496-mr-2"))
+            self.assertEqual(call(4, "acquire"), "running")
+            self.now += WAITING_TICKET_SECONDS * 2
+            env.reap()
+            self.assertEqual(call(4, "status"), "running")
+            self.assertEqual(call(4, "release"), "destroyed")
 
     def test_recovery_stops_container_and_blocks_on_uncertainty(self):
         self.call("acquire", mode="persistent")

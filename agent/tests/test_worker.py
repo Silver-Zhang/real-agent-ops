@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import threading
 import unittest
+from unittest import mock
 
 from real_agent.executor import ExecutionContext, ExecutionResult, MockExecutor
-from real_agent.gitlab import GitLabClient, RecordingTransport
+from real_agent.gitlab import GitLabClient, GitLabReplyInvalidBody, RecordingTransport
 from real_agent.ingress import Ingress
 from real_agent.store import (
     STATE_FAILED,
@@ -236,6 +237,62 @@ class WorkerTests(unittest.TestCase):
                     self.assertEqual((task.state, task.reply_note_id), (STATE_NEEDS_REVIEW, None))
                     self.assertEqual(methods, ["POST", "GET", "GET"])
                 self.assertEqual(len(executor.contexts), 1)
+
+    def test_retried_rejection_keeps_newer_session_and_both_receipts(self):
+        for note in (2210, 2220):
+            self.enqueue(note, discussion_id=DISCUSSION_A)
+        transport = RecordingTransport([
+            (429, b'{}'), (201, b'{"id":2320}'), (200, b'{"id":42}'),
+            (200, json.dumps({"id": DISCUSSION_A, "notes": []}).encode()), (201, b'{"id":2310}'),
+        ])
+        executor = RecordingExecutor()
+        worker = self.make_worker(executor, gitlab=GitLabClient("https://fixture.invalid", "t", transport=transport))
+        worker.reconcile = False
+        with mock.patch.object(executor, "execute", side_effect=[
+                ExecutionResult(body="older reply", executor_session_id="ses_older"),
+                ExecutionResult(body="newer reply", executor_session_id="ses_newer"),
+        ]):
+            self.assertTrue(worker.process_one())
+            self.assertTrue(worker.process_one())
+        older = self.store.get_task(2210)
+        self.assertTrue(older.send_rejected)
+        self.assertEqual(self.store.get_session(older.session_key).executor_session_id, "ses_newer")
+        worker.reconcile_deliveries()
+        self.assertEqual(self.store.get_task(2210).reply_note_id, 2310)
+        self.assertEqual(self.store.get_task(2220).reply_note_id, 2320)
+        session = self.store.get_session(older.session_key)
+        self.assertEqual((session.executor_session_id, session.turns), ("ses_newer", 2))
+
+    def test_mcp_reply_preserves_commands_in_a_quoted_fenced_block(self):
+        self.enqueue(2202)
+        executor = RecordingExecutor()
+        worker = self.make_worker(executor)
+        worker.reply_worker = mock.Mock()
+        worker.reply_worker.send.return_value = 2302
+        body = "Run this:\n\n```sh\n/workspace/output --check\n  /workspace/report\n```"
+        with mock.patch.object(executor, "execute", return_value=ExecutionResult(body=body)):
+            self.assertTrue(worker.process_one())
+        sent = worker.reply_worker.send.call_args.args[1]
+        self.assertEqual(sent, "> Run this:\n>\n> ```sh\n> /workspace/output --check\n"
+                               ">   /workspace/report\n> ```\n\n"
+                               "<!-- real-agent:note-2202 -->")
+        task = self.store.get_task(2202)
+        self.assertEqual((task.reply_body, task.reply_note_id), (sent, 2302))
+        self.assertEqual(self.transport.requests, [])
+
+    def test_mcp_permanent_refusal_keeps_evidence_without_a_pending_send(self):
+        self.enqueue(2203)
+        worker = self.make_worker(RecordingExecutor())
+        worker.reply_worker = mock.Mock()
+        worker.reply_worker.send.side_effect = GitLabReplyInvalidBody()
+        self.assertTrue(worker.process_one())
+        task = self.store.get_task(2203)
+        self.assertEqual((task.state, task.reply_note_id, task.send_target), (STATE_NEEDS_REVIEW, None, None))
+        self.assertIn("quick action", task.last_error)
+        self.assertIn("real-agent:note-2203", task.reply_body)
+        worker.reconcile_deliveries()
+        worker.reply_worker.send.assert_called_once()
+        self.assertEqual(self.transport.requests, [])
 
     def test_session_turn_is_incremented_per_task(self):
         self.enqueue(2006, note_type="DiffNote")

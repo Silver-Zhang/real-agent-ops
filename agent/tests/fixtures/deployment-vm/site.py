@@ -11,12 +11,17 @@ import ssl
 import socket
 import subprocess
 import threading
+import time
 
 sha = Path("/var/lib/ra-fixture/head").read_text().strip()
 replies = {}
 lock = threading.Lock()
 parallel_workers = threading.Barrier(2, timeout=35)
+parallel_reply_started = threading.Event()
 error = "fixture compiler failed at step 42"
+review_comment = "Fixture reviewer asked for the rollback evidence"
+issue_title = "MCP fixture issue"
+lost_issue_title = issue_title + " with lost receipt"
 mcp_token = "fixture-mcp-credential"
 mcp_token_next = "fixture-mcp-credential-new"
 
@@ -93,6 +98,10 @@ class Site(BaseHTTPRequestHandler):
             elif method == "tools/list":
                 fields = {"get_pipeline": {"pipeline_id": {"type": "integer"}},
                           "get_job": {"job_id": {"type": "integer"}, "include": {"type": "array", "items": {"type": "string"}}},
+                          "get_merge_request": {"project_id": {"type": "string"},
+                                                "merge_request_iid": {"type": "integer"},
+                                                "include": {"type": "array", "items": {"type": "string"}},
+                                                "notes_after": {"type": "string"}},
                           "save_work_item": {key: {"type": "string"} for key in ("project_id", "type_name", "title")},
                           "save_note": {"body": {"type": "string"}}}
                 result = {"tools": [{"name": name, "inputSchema": {
@@ -110,11 +119,28 @@ class Site(BaseHTTPRequestHandler):
                     if args != {"id": "lab/fixture", "job_id": 90729, "include": ["log"]}:
                         return self.reply({}, 400)
                     result = {"content": [{"type": "text", "text": error}]}
+                elif name == "get_merge_request":
+                    cursor = args.pop("notes_after", None)
+                    if args != {"project_id": "496", "merge_request_iid": 2, "include": ["notes"]} or cursor not in (None, "next"):
+                        return self.reply({}, 400)
+                    thread = "a" * 37 + ("121" if cursor else "099")
+                    nodes = [{"body": review_comment if cursor else "Unrelated comment",
+                              "discussion": {"id": f"gid://gitlab/Discussion/{thread}"}}]
+                    data = {"notes": {"nodes": nodes, "pageInfo": {"hasNextPage": cursor is None, "endCursor": "next"}}}
+                    result = {"content": [{"type": "text", "text": json.dumps(data)}], "structuredContent": data}
                 elif name == "get_user" and args == {"me": True}:
                     result = {"isError": False, "structuredContent": {"id": 111, "username": "real-agent"}}
                 elif name == "save_work_item":
-                    if args != {"project_id": "496", "type_name": "issue", "title": "MCP fixture issue"}:
+                    title = args.get("title")
+                    if title not in (issue_title, lost_issue_title) or args != {
+                            "project_id": "496", "type_name": "issue", "title": title}:
                         return self.reply({}, 400)
+                    with lock, Path("/var/lib/ra-fixture/mcp-issue-writes").open("a") as receipt:
+                        print(title, file=receipt)
+                    if title == lost_issue_title:
+                        self.close_connection = True
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        return
                     result = {"content": [{"type": "text", "text": "fixture work item 913 created"}], "isError": False}
                 elif name == "save_note":
                     if Path("/var/lib/ra-fixture/mcp-token-rotated").exists() and authorization != "Bearer " + mcp_token_next:
@@ -124,6 +150,13 @@ class Site(BaseHTTPRequestHandler):
                         return self.reply({}, 400)
                     thread = gid.removeprefix("gid://gitlab/Discussion/")
                     body = args["body"]
+                    if re.search(r"^[^\S\n]*/\w", body, re.MULTILINE | re.ASCII):
+                        result = {"isError": True, "content": [{"type": "text", "text":
+                            "Validation error: Quick actions (commands starting with /) are not allowed in note body"}]}
+                        return self.reply({"jsonrpc": "2.0", "id": payload["id"], "result": result})
+                    if "<!-- real-agent:note-104 -->" in body:
+                        parallel_reply_started.set()
+                        time.sleep(.3)  # Allow the probe to sample the overlapping reply Worker.
                     with lock:
                         notes = replies.setdefault((args["merge_request_iid"], thread), [])
                         note_id = 1000 + sum(map(len, replies.values()))
@@ -165,8 +198,10 @@ class Site(BaseHTTPRequestHandler):
         messages = messages[last_user:]
         evidence = any(row.get("role") == "tool" and error in row.get("content", "") for row in messages)
         goal = messages[0].get("content", "") if messages and messages[0].get("role") == "user" else ""
+        context = {}
         if isinstance(goal, str) and goal.startswith("{"):
-            goal = json.loads(goal)["current_goal"]
+            prompt = json.loads(goal)
+            goal, context = prompt["current_goal"], prompt.get("gitlab_context", {})
         goal = str(goal)
         build = "ACCEPT_COMPILE" in goal
         expected = "29" if "ACCEPT_COMPILE_29" in goal else "17"
@@ -176,17 +211,39 @@ class Site(BaseHTTPRequestHandler):
         parallel = re.search(r"NETWORK_PARALLEL_(104|105)", goal)
         if (parallel or "ACCEPT_MCP_PARALLEL" in goal) and has_tool and not any(row.get("role") == "tool" for row in messages):
             parallel_workers.wait()
+            if parallel and parallel[1] == "105" and Path("/var/lib/ra-fixture/mcp-token-rotated").exists():
+                assert parallel_reply_started.wait(25), "The other MR never reached its reply Worker"
         delta = {"role": "assistant"}
         reason = "stop"
         publish = "ACCEPT_PUBLICATION" in goal
         proposed = any("pending_verified_workspace" in str(row.get("content")) for row in messages
                        if row.get("role") == "tool")
         keep = "ACCEPT_KEEP" in goal
-        write = "Create an issue titled MCP fixture issue in project 496." in goal
-        if ("ACCEPT_MCP" in goal or write) and has_tool:
+        write = "Create an issue titled " + issue_title in goal
+        lost_receipt = lost_issue_title in goal
+        if "ACCEPT_COMMAND_REPLY" in goal:
+            delta["content"] = "Run the fixture command:\n\n```sh\n/workspace/bin/check --version\n```"
+        elif "ACCEPT_REVIEW_THREAD" in goal and has_tool:
+            assert context == {"project_id": "496", "merge_request_iid": 2,
+                               "discussion_id": "a" * 37 + "121", "note_id": 121}, context
+            last = next((row["content"] for row in reversed(messages) if row.get("role") == "tool"), "")
+            thread_gid = "gid://gitlab/Discussion/" + context["discussion_id"]
+            if thread_gid in last and review_comment in last:
+                delta["content"] = review_comment
+            else:
+                args = {"project_id": context["project_id"], "merge_request_iid": context["merge_request_iid"],
+                        "include": ["notes"]}
+                if last:
+                    assert "Unrelated comment" in last and '"endCursor": "next"' in last, last
+                    args["notes_after"] = "next"
+                reason = "tool_calls"
+                delta["tool_calls"] = [{"index": 0, "id": f"fixture-review-{len(messages)}", "type": "function",
+                                        "function": {"name": "gitlab_get_merge_request", "arguments": json.dumps(args)}}]
+        elif ("ACCEPT_MCP" in goal or write) and has_tool:
             names = {tool["function"]["name"] for tool in payload["tools"]}
             if write:
-                name, args = "save_work_item", {"project_id": "496", "type_name": "issue", "title": "MCP fixture issue"}
+                name, args = "save_work_item", {"project_id": "496", "type_name": "issue",
+                                               "title": lost_issue_title if lost_receipt else issue_title}
             elif "ACCEPT_MCP_JOB" in goal:
                 name, args = "get_job", {"id": "lab/fixture", "job_id": 90729, "include": ["log"]}
             else:
@@ -194,7 +251,8 @@ class Site(BaseHTTPRequestHandler):
             if not {f"gitlab_{name}", "gitlab_save_note", "gitlab_save_work_item"} <= names:
                 delta["content"] = "Unexpected MCP tool set"
             elif any(row.get("role") == "tool" for row in messages):
-                delta["content"] = next(row["content"] for row in reversed(messages) if row.get("role") == "tool")
+                last = next(row["content"] for row in reversed(messages) if row.get("role") == "tool")
+                delta["content"] = "fixture work item creation not confirmed" if lost_receipt and "913 created" not in last else last
             else:
                 reason = "tool_calls"
                 delta["tool_calls"] = [{"index": 0, "id": "fixture-mcp", "type": "function", "function": {

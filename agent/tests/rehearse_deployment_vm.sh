@@ -13,7 +13,7 @@ lab=$(mktemp -d /tmp/real-agent-deploy-vm.XXXXXXXX)
 printf 'VM rehearsal evidence: %s\n' "$lab"
 inputs=$lab/inputs
 mkdir -p "$inputs"/{archives,foundation/usr/bin}
-cp "$agent/tests/fixtures/deployment-vm/"{guest.sh,site.py} "$inputs/"
+cp "$agent/tests/fixtures/deployment-vm/"{guest.sh,site.py,sample_worker_slice.py} "$inputs/"
 python3 "$agent/tests/site_fixture.py" "$inputs/deployment.toml"
 if [[ -n ${RA_TEST_COMPUTE_DIR:-} ]]; then
     mkdir "$inputs/compute"

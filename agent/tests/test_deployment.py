@@ -212,6 +212,26 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(self.host.current(), self.old)
         self.assertFalse(pending.exists())
 
+    def test_first_start_failure_stops_reply_socket_before_removing_units(self):
+        for destination in self.host.files(self.old):
+            destination.unlink()
+        self.host.online.clear()
+        for unit in deploy.REPLY_UNITS:
+            (self.new / "units" / unit).write_text("[Unit]\nDescription=Fixture\n")
+        listener = deploy.REPLY_UNITS[0]
+
+        def fail_after_socket_started(*_):
+            self.host.ctl("start", listener)
+            raise deploy.DeploymentError("synthetic first start failure")
+
+        with mock.patch.object(deploy.subprocess, "run"), \
+                mock.patch.object(self.host, "start", side_effect=fail_after_socket_started):
+            with self.assertRaisesRegex(deploy.DeploymentError, "synthetic first start failure"):
+                self.host.switch(self.new)
+        self.assertFalse(self.host.active(listener))
+        self.assertFalse((self.host.systemd / listener).exists())
+        self.assertFalse((self.host.state / "pending").exists())
+
     def test_pending_tasks_refuse_to_stop_services_or_change_files(self):
         with sqlite3.connect(self.host.database) as database:
             database.execute("INSERT INTO tasks VALUES (6, NULL, 'sending', 'replied')")

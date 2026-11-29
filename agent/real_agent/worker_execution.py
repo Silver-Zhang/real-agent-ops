@@ -204,14 +204,13 @@ class WorkerExecutor:
 
     def __init__(self, baseline, runtime, jobs, launcher, model=None, *, adapters=("opencode",),
                  default_adapter="opencode", temporary_only=False, compute_image=STANDARD_IMAGE,
-                 compute_limits=None, source_profile="default", dependencies=None, repair_build=False, gitlab=None):
+                 compute_limits=None, source_profile="default", dependencies=None, repair_build=False):
         self.baseline, self.runtime, self.jobs = baseline, runtime, Path(jobs)
         self.launcher, self.model = launcher, model
         self.adapters = frozenset(adapters)
         self.default_adapter = default_adapter
         self.dependencies = dependencies
         self.repair_build = repair_build
-        self.gitlab = gitlab
         self.dependency_manifest = {}
         self.packages = {}
         self.mounts_active = False
@@ -243,7 +242,7 @@ class WorkerExecutor:
         if self.cancelled.is_set():
             raise ValueError("Worker canceled")
         kind = message.pop("kind")
-        if self.query_only and kind != "discussions":
+        if self.query_only:
             return {"error": "workspace: none permits GitLab queries only"}
         if kind == "install-objects":
             with self.lease_lock:
@@ -281,14 +280,6 @@ class WorkerExecutor:
                     return {"error": "A different publication is already registered for this task"}
                 self.publication = (mode, plan)
             return {"status": "pending_verified_workspace", "mode": mode}
-        if kind == "discussions":
-            timeout = min(5, self.compute_deadline - time.monotonic())
-            if self.gitlab is not None and task is not None and timeout > 0:
-                try:
-                    return self.gitlab.mr_discussion_page(task, timeout=timeout, **message)
-                except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
-                    pass
-            return {"error": "GitLab MR discussions unavailable"}
         if kind != "compute":
             raise ValueError("Worker capability kind refused")
         action = message.pop("action")
@@ -584,6 +575,11 @@ class WorkerExecutor:
             if spec["adapter"] == "opencode":
                 spec["model"] = self.model
                 spec["gitlab_write"] = task.mode == "live"
+            if spec["adapter"] == "opencode" and task.noteable_type == "MergeRequest":
+                spec["gitlab_context"] = {
+                    "project_id": str(task.project_id), "merge_request_iid": task.noteable_iid,
+                    "discussion_id": task.discussion_id, "note_id": task.note_id,
+                }
             if self.repair_build:
                 self.environment("ensure-build")
             self.initializing = spec["initialize"]

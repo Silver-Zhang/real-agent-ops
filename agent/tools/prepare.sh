@@ -69,7 +69,6 @@ prepare_rootfs() {
     fi
     install -o 0 -g 0 -m 0555 -- "$binary" "$root/opt/real-agent/opencode"
     install -o 0 -g 0 -m 0555 -- "$agent/tools/ra-compute" "$root/opt/real-agent/bin/ra-compute"
-    install -o 0 -g 0 -m 0555 -- "$agent/tools/ra-discussions" "$root/opt/real-agent/bin/ra-discussions"
     install -o 0 -g 0 -m 0555 -- "$agent/tools/ra-publish" "$root/opt/real-agent/bin/ra-publish"
     install -o 0 -g 0 -m 0555 -- "$agent/tools/worker-namespace" "$root/opt/real-agent/bin/worker-namespace"
     for name in workspace control build home home/agent tmp proc dev; do
@@ -124,7 +123,6 @@ prepare_rootfs() {
         /usr/bin/python3 -B -s -P -c "import http.server, ssl, socket, termios, real_agent.worker_runner"
         /opt/real-agent/opencode --version
         ra-compute --help
-        ra-discussions --help
         ra-publish --help
     ' "$WORKER_USER" "$WORKER_GROUP"
 

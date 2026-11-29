@@ -67,21 +67,7 @@ def main():
             parser.exit(1, result["error"] + "\n")
         print(json.dumps(result, ensure_ascii=False))
         return
-    if len(sys.argv) > 1 and sys.argv[1] == "discussions":
-        parser = argparse.ArgumentParser(prog="ra-discussions", description="Read discussions on the current GitLab MR.")
-        parser.add_argument("view", nargs="?", choices=("show", "list"), default="show")
-        parser.add_argument("discussion_id", nargs="?")
-        parser.add_argument("--page", type=int, default=1)
-        args = parser.parse_args(sys.argv[2:])
-        try:
-            result = call({"kind": "discussions", **vars(args)})
-        except (OSError, ValueError):
-            parser.exit(1, "GitLab MR discussions unavailable\n")
-        if "error" in result:
-            parser.exit(1, result["error"] + "\n")
-        print(json.dumps(result, ensure_ascii=False))
-        return
-    raise SystemExit("expected publish or discussions")
+    raise SystemExit("expected publish")
 
 
 if __name__ == "__main__":

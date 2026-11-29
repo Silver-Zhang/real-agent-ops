@@ -154,6 +154,9 @@ public = raw.replace(gitlab_socket, "")
 assert all(secret not in public for secret in ("fixture-webhook", "fixture-gitlab", "fixture-model"))
 ' "$root" "$DOCKER_SOCKET" "$GITLAB_SOCKET"
     systemctl is-active real-agent-control real-agent-runtime real-agent-worker-launch.socket
+    if [[ $1 != one && -n ${mcp_token:-} ]]; then
+        systemctl is-active real-agent-worker-reply.socket
+    fi
     if [[ -e "$root/units/real-agent-gitlab-https.socket" ]]; then
         systemctl is-active real-agent-gitlab-https.socket
         touch /var/lib/ra-fixture/legacy-transport
@@ -179,6 +182,15 @@ if note == 119:
 if note == 120:
     prompt = "workspace: none\n@real-agent Create an issue titled MCP fixture issue in project 496."
     expected = "fixture work item 913 created"
+if note == 121:
+    prompt = "workspace: none\n@real-agent ACCEPT_REVIEW_THREAD"
+    expected = "Fixture reviewer asked for the rollback evidence"
+if note == 122:
+    prompt = "workspace: none\n@real-agent Create an issue titled MCP fixture issue with lost receipt in project 496."
+    expected = "fixture work item creation not confirmed"
+if note == 123:
+    prompt = "workspace: none\n@real-agent ACCEPT_COMMAND_REPLY"
+    expected = "> ```sh\n> /workspace/bin/check --version\n> ```"
 if note == 117:
     prompt += " ACCEPT_REVOKED_MCP"
 if note in (104, 105):
@@ -265,16 +277,30 @@ install -m 0640 -g "$CONTROL_GID" /fixture/candidate.toml "$RA_SITE_PROFILE"
 # Install the candidate's administrative entry point before attempting the switch.
 tar -xOf "$incoming/two.tar" agent/tools/deploy_agent.py > /usr/local/sbin/real-agent-deploy
 tar -xOf "$incoming/two.tar" agent/real_agent/site_settings.py > /usr/local/sbin/site_settings.py
+read -r candidate < "$incoming/two.sha"
+digest=$(sha256sum "$incoming/two.tar" | cut -d ' ' -f 1)
+plan_candidate() {
+    real-agent-deploy plan "$incoming/two.tar" "$digest" "$candidate" /opt/ra-base /opt/opencode
+}
+chmod 0644 "$CONFIG_DIR/credentials/test-model"
+if plan_candidate > /tmp/model-plan.log 2>&1; then
+    echo 'model credential with mode 0644 unexpectedly passed'
+    exit 1
+fi
+grep -q 'OpenCode model credential must be' /tmp/model-plan.log
+chmod 0600 "$CONFIG_DIR/credentials/test-model"
+echo RA_REHEARSAL_MODEL_CREDENTIAL_CHECK=ok
 if [[ -n ${mcp_token:-} ]]; then
     chmod 0644 "$mcp_token"
-    read -r candidate < "$incoming/two.sha"
-    digest=$(sha256sum "$incoming/two.tar" | cut -d ' ' -f 1)
-    if real-agent-deploy plan "$incoming/two.tar" "$digest" "$candidate" /opt/ra-base /opt/opencode > /tmp/mcp-plan.log 2>&1; then
+    if plan_candidate > /tmp/mcp-plan.log 2>&1; then
         echo 'MCP credential with mode 0644 unexpectedly passed'
         exit 1
     fi
     grep -q 'GitLab MCP credential must be' /tmp/mcp-plan.log
     chmod 0600 "$mcp_token"
+    plan_candidate > /tmp/mcp-plan.log
+    grep -Fxq '/etc/systemd/system/real-agent-worker-reply.socket' /tmp/mcp-plan.log
+    grep -Fxq '/etc/systemd/system/real-agent-worker-reply@.service' /tmp/mcp-plan.log
     echo RA_REHEARSAL_MCP_CREDENTIAL_CHECK=ok
 fi
 if apply unhealthy; then
@@ -321,6 +347,13 @@ if [[ -n ${mcp_token:-} ]]; then
     echo RA_REHEARSAL_MCP_JOB_LOG=ok
     note 120 2
     echo RA_REHEARSAL_MCP_NATIVE_WRITE=ok
+    note 121 2 query
+    echo RA_REHEARSAL_MCP_REVIEW_THREAD=ok
+    note 122 2 query
+    test "$(grep -Fxc 'MCP fixture issue with lost receipt' /var/lib/ra-fixture/mcp-issue-writes)" = 1
+    echo RA_REHEARSAL_MCP_WORK_ITEM_LOST_RECEIPT=ok
+    note 123 2 query
+    echo RA_REHEARSAL_MCP_COMMAND_REPLY=ok
     journalctl --no-pager -u 'real-agent-worker-reply@*.service' > /tmp/reply-worker.journal
     grep -Fq 'GitLab MCP save_note returned reply' /tmp/reply-worker.journal
     echo RA_REHEARSAL_MCP_WORKER_DELIVERY=ok
@@ -341,10 +374,26 @@ echo RA_REHEARSAL_CANARY=ok
 test ! -e "$CONTROL_STATE/tasks/repos"
 printf '%s\n' fixture-rotated-key > "$CONFIG_DIR/credentials/test-model"
 touch /var/lib/ra-fixture/key-rotated
+probe=$(mktemp -d /tmp/worker-slice-probe.XXXXXXXX)
+slice=real-agent-workers.slice
+# Recreate the idle slice in this disposable guest so kernel peaks cover this pair.
+systemctl restart "$slice"
+group=$(systemctl show "$slice" -p ControlGroup --value)
+test -n "$group"
+python3 -B /fixture/sample_worker_slice.py "/sys/fs/cgroup$group" "$probe" "${mcp_token:+mcp}" &
+sampling=$!
+for _ in {1..50}; do
+    [[ -e "$probe/ready" ]] && break
+    kill -0 "$sampling"
+    sleep .1
+done
+test -e "$probe/ready"
 note 104 2 &
 first_worker=$!
 note 105 3
 wait "$first_worker"
+touch "$probe/done"
+wait "$sampling"
 echo RA_REHEARSAL_PARALLEL_HTTPS=ok
 echo RA_REHEARSAL_MODEL_KEY_ROTATION=ok
 for mr in 2 3; do
@@ -529,7 +578,7 @@ with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3
     if Path("/var/lib/ra-fixture/mcp-token-rotated").exists():
         notes.extend([114, 118, 117])
         add_parallel(115, 116)
-        notes.extend([119, 120])
+        notes.extend([119, 120, 121, 122, 123])
     notes.append(102)
     add_parallel(104, 105)
     notes.extend([106, 110])
