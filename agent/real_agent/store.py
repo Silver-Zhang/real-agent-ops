@@ -13,6 +13,7 @@ discussion readback. Historical unmarked sends remain available for review.
 from __future__ import annotations
 
 import json
+from contextlib import closing
 import os
 import sqlite3
 from dataclasses import dataclass
@@ -672,6 +673,18 @@ class Store:
 
     # -- context ----------------------------------------------------------
 
+    def latest_discussion_reply(self, task):
+        """Only the latest delivered response can be the subject of an approval."""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """SELECT * FROM tasks WHERE project_id=? AND noteable_type=? AND noteable_iid=?
+                   AND discussion_id=? AND author_id=? AND reply_note_id < ?
+                   ORDER BY reply_note_id DESC LIMIT 1""",
+                (task["project_id"], task["noteable_type"], task["noteable_iid"],
+                 task["discussion_id"], task["author_id"], task["note_id"]),
+            ).fetchone()
+        return _task_from_row(row) if row is not None else None
+
     def prior_notes(self, task: Task) -> tuple[tuple[int, ...], int | None]:
         """Confirmed discussion turns and the latest verified MR workspace."""
         conn = self._connect()
@@ -688,7 +701,7 @@ class Store:
                 scope).fetchone()
             turns = conn.execute(
                 """SELECT note_id FROM tasks WHERE project_id=? AND noteable_type=? AND noteable_iid=?
-                   AND COALESCE(json_extract(result_json, '$.history_source'), '') IN ('','gitlab-query')
+                   AND COALESCE(json_extract(result_json, '$.history_source'), '') IN ('','gitlab-query','publication')
                    AND workspace_retired=0 AND context_expired_at IS NULL AND materials_expired_at IS NULL
                    AND discussion_id=? AND (state='replied' OR (state='simulated' AND ?='dry_run')
                        OR (state='failed' AND json_extract(result_json, '$.workspace_verified')=1))

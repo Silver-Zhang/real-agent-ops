@@ -220,8 +220,11 @@ if sys.argv[4] in ("keep", "keep-fault"):
     if sys.argv[4] == "keep-fault":
         expected = "原构建文件已保留"
 if sys.argv[4] == "publish":
-    expected = "Verified requested file"
-    prompt = 'publish-source: ["publication.txt"]\n@real-agent ACCEPT_PUBLICATION'
+    expected = "待确认源码发布"
+    prompt = "@real-agent ACCEPT_PUBLICATION"
+if sys.argv[4] == "approve":
+    expected = "已推送"
+    prompt = "@real-agent 我同意发布。"
 if sys.argv[4] == "crash":
     prompt = "@real-agent ACCEPT_INTERRUPTED_BUILD"
 if sys.argv[4].startswith("compile"):
@@ -478,18 +481,21 @@ for mr in 2 3; do
     ! runuser -u "$WORKER_USER" -- test -w "$path"
 done
 echo "RA_REHEARSAL_SHARED_PACK=$(stat -c 'inode=%i links=%h bytes=%s blocks=%b' "$path")"
-note 106 4 query
+printf '%s\n' merged > /var/lib/ra-fixture/mr-4.state
+note 106 4
 test ! -e "$WORKER_WORKSPACES/496/mr-4/repo/.git"
 test -z "$(ls -A "$WORKER_WORKSPACES/496/mr-4/repo")"
 echo RA_REHEARSAL_QUERY=ok
-note 110 5 publish
 remote_git() { runuser -u "$CONTROL_USER" -- git --git-dir=/opt/fixture.git "$@"; }
+note 110 5 publish
+test "$(remote_git rev-parse refs/heads/topic/publish)" = "$(remote_git rev-parse main)"
+note 1500 5 approve 110
 published=$(remote_git rev-parse refs/heads/topic/publish)
 test "$published" != "$(remote_git rev-parse main)"
 test "$(remote_git rev-parse "$published^")" = "$(remote_git rev-parse main)"
 test "$(remote_git diff-tree --no-commit-id --name-only -r "$published")" = publication.txt
 test "$(remote_git show "$published:publication.txt")" = published
-python3 - "$CONTROL_STATE/tasks/jobs/note-110/state.json" "$published" <<'RECEIPT'
+python3 - "$CONTROL_STATE/tasks/jobs/note-1500/state.json" "$published" <<'RECEIPT'
 import json, sys
 state = json.load(open(sys.argv[1]))
 assert state["result"]["metadata"]["publication"]["commit"] == sys.argv[2]
@@ -648,7 +654,7 @@ with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3
         notes.extend([119, 120, 121, 122, 125, 123, 126])
     notes.append(102)
     add_parallel(104, 105)
-    notes.extend([106, 110])
+    notes.extend([106, 110, 1500])
     if Path("/fixture/compute").is_dir():
         assert db.execute("SELECT state, attempts FROM tasks WHERE note_id=124").fetchone() == ("failed", 1)
         notes += [124, 107, 108, 111, 112, 109, 113]

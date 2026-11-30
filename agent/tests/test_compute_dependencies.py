@@ -137,7 +137,7 @@ class DependenciesTests(unittest.TestCase):
         jobs.mkdir()
         for note in (1, 2):
             worker = WorkerExecutor(self.cache_api.baseline, runtime, jobs, Mock(), None,
-                                    temporary_only=True, dependencies=self.cache_api)
+                                    dependencies=self.cache_api)
             worker.key, worker.lease = "44-mr-1", f"note-{note}"
             worker.compute_mode, worker.compute_deadline = "temporary", time.monotonic() + 15
             worker.gitlinks = {"deps/dep": self.dep}
@@ -164,7 +164,7 @@ class DependenciesTests(unittest.TestCase):
     def test_plain_compute_does_not_fetch_configured_ci_modules(self):
         runtime = Mock()
         worker = WorkerExecutor(self.cache_api.baseline, runtime, self.tmp, Mock(), None,
-                                temporary_only=True, dependencies=self.cache_api)
+                                dependencies=self.cache_api)
         worker.key, worker.lease = "44-mr-1", "note-1"
         worker.compute_mode, worker.compute_deadline = "temporary", time.monotonic() + 15
         worker.gitlinks = {"deps/dep": self.dep}
@@ -219,7 +219,7 @@ class DependenciesTests(unittest.TestCase):
         job = self.tmp / "tasks" / "note-3"
         job.mkdir(parents=True)
         worker = WorkerExecutor(self.cache_api.baseline, runtime, job.parent, Mock(), None,
-                                temporary_only=True, dependencies=self.cache_api)
+                                dependencies=self.cache_api)
         worker.key, worker.lease = "44-mr-1", job.name
         worker.compute_mode, worker.compute_deadline = "temporary", time.monotonic() + 15
         worker.gitlinks = {"deps/dep": missing}
@@ -238,7 +238,7 @@ class DependenciesTests(unittest.TestCase):
         job = self.tmp / "tasks" / "note-1"
         job.mkdir(parents=True)
         worker = WorkerExecutor(self.cache_api.baseline, runtime, job.parent, Mock(), None,
-                                temporary_only=True, dependencies=self.cache_api)
+                                dependencies=self.cache_api)
         worker.key, worker.lease = "44-mr-1", job.name
         worker.compute_mode, worker.compute_deadline = "temporary", time.monotonic() + 15
         worker.gitlinks = {"deps/dep": self.dep}
@@ -269,7 +269,7 @@ class DependenciesTests(unittest.TestCase):
         jobs = self.tmp / "jobs"
         (jobs / "note-8").mkdir(parents=True)
         runtime = Mock()
-        worker = WorkerExecutor(deps.baseline, runtime, jobs, Mock(), None, temporary_only=True, dependencies=deps)
+        worker = WorkerExecutor(deps.baseline, runtime, jobs, Mock(), None, dependencies=deps)
         worker.key, worker.lease = "44-mr-1", "note-8"
         worker.compute_deadline = time.monotonic() + 15
         def invoke(action, **fields):

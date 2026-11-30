@@ -206,7 +206,8 @@ class GitLabClient:
                                         target_branch=data.get("target_branch", ""),
                                         base_sha=refs.get("base_sha") or "", start_sha=refs.get("start_sha") or "",
                                         source_path=path, source_remote=remote,
-                                        use_target_mr_ref=use_target_mr_ref and source != identity.project_id)
+                                        use_target_mr_ref=use_target_mr_ref and source != identity.project_id,
+                                        closed=data.get("state") in ("closed", "merged"))
         # Issues explicitly use API-confirmed project default branch and tip;
         # this is never a guessed fallback for an MR.
         branch = get(prefix)["default_branch"]

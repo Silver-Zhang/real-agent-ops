@@ -280,13 +280,14 @@ def build_worker_executor(config, *, check_only=False, task_store=None):
                                   default_adapter=backend,
                                   adapters=(backend,), compute_image=compute.get("image", STANDARD_IMAGE),
                                   compute_limits=compute_overrides(compute),
-                                  dependencies=dependencies, temporary_only=True, repair_build=True,
+                                  dependencies=dependencies, repair_build=True,
                                   source_profile=project.get("source_profile", "default"))
 
         manager = TaskManager(task_root, settings["projects"], runtime, factory, worker_workspace=True,
                               agent_commit=agent_commit, max_workers=resources["worker_policy"]["max_workers"], launcher=launcher,
                               gitlab=client,
-                              repo_cache_root=SETTINGS["WORKER_REPOS"], max_timeout=timeout, task_store=task_store)
+                              repo_cache_root=SETTINGS["WORKER_REPOS"], max_timeout=timeout, task_store=task_store,
+                              bot_username=config.bot_username)
         executor = ControlWorkerExecutor(manager)
         executor.retention = lambda store: Retention(store, manager, launcher, client, projects=config.allowed_projects)
         return executor
