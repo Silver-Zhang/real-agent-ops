@@ -654,7 +654,7 @@ with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3
         notes.extend([119, 120, 121, 122, 125, 123, 126])
     notes.append(102)
     add_parallel(104, 105)
-    notes.extend([106, 110])
+    notes.extend([106, 110, 1500])
     if Path("/fixture/compute").is_dir():
         assert db.execute("SELECT state, attempts FROM tasks WHERE note_id=124").fetchone() == ("failed", 1)
         notes += [124, 107, 108, 111, 112, 109, 113]
