@@ -1,5 +1,7 @@
 """HTTPS fixtures for GitLab and the OpenAI-compatible provider in the VM."""
 from urllib.parse import urlsplit
+from email.parser import BytesParser
+from email.policy import default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
@@ -27,6 +29,12 @@ unconfirmed_issue_title = issue_title + " with unconfirmed result"
 work_item_calls = Path("/var/lib/ra-fixture/mcp-work-item-calls")
 mcp_token = "fixture-mcp-credential"
 mcp_token_next = "fixture-mcp-credential-new"
+input_attachment = "/uploads/" + "1" * 32 + "/input.txt"
+reply_attachment = "/uploads/" + "2" * 32 + "/result.txt"
+attachment_url = "/api/v4/projects/496"
+attachment_bytes = b"fixture attachment line 42\n"
+attachment_calls = Path("/var/lib/ra-fixture/attachment-calls")
+uploaded_attachment = Path("/var/lib/ra-fixture/result.txt")
 
 
 class Site(BaseHTTPRequestHandler):
@@ -34,7 +42,8 @@ class Site(BaseHTTPRequestHandler):
         pass
 
     def reply(self, body, status=200, content="application/json"):
-        data = json.dumps(body).encode() if content == "application/json" else body.encode()
+        data = (json.dumps(body).encode() if content == "application/json"
+                else body if isinstance(body, bytes) else body.encode())
         self.send_response(status)
         self.send_header("Content-Type", content)
         self.send_header("Content-Length", str(len(data)))
@@ -45,6 +54,12 @@ class Site(BaseHTTPRequestHandler):
         route = self.path.split("?", 1)[0]
         if route == "/api/v4/mcp":
             return self.reply({}, 405)
+        if route == attachment_url + input_attachment:
+            if self.headers.get("PRIVATE-TOKEN") != mcp_token_next:
+                return self.reply({}, 401)
+            with attachment_calls.open("a") as calls:
+                print("download", file=calls)
+            return self.reply(attachment_bytes, content="application/octet-stream")
         if self.headers.get("PRIVATE-TOKEN") != "fixture-gitlab":
             return self.reply({}, 401)
         if route == "/api/v4/user":
@@ -75,6 +90,18 @@ class Site(BaseHTTPRequestHandler):
 
     def do_POST(self):
         raw = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == attachment_url + "/uploads":
+            if self.headers.get("PRIVATE-TOKEN") != mcp_token_next:
+                return self.reply({}, 401)
+            header = "Content-Type: " + self.headers["Content-Type"]
+            form = BytesParser(policy=default).parsebytes(header.encode() + b"\r\n\r\n" + raw)
+            with attachment_calls.open("a") as calls:
+                print("upload", file=calls)
+            part, = form.iter_parts()
+            assert part.get_param("name", header="Content-Disposition") == "file"
+            assert part.get_filename() == "result.txt"
+            uploaded_attachment.write_bytes(part.get_payload(decode=True))
+            return self.reply({"markdown": f"[result.txt]({reply_attachment})"}, 201)
         payload = json.loads(raw)
         if self.path == "/api/v4/mcp":
             authorization = self.headers.get("Authorization")
@@ -243,6 +270,34 @@ class Site(BaseHTTPRequestHandler):
         lost_title = next((title for title in (lost_issue_title, unconfirmed_issue_title) if title in goal), None)
         if "ACCEPT_COMMAND_REPLY" in goal:
             delta["content"] = "Run the fixture command:\n\n```sh\n/workspace/bin/check --version\n```"
+        elif "Read the attached input and return it" in goal and has_tool:
+            assert input_attachment in goal and context["project_id"] == "496"
+            observations = [row["content"] for row in messages if row.get("role") == "tool"]
+            link = f"[result.txt]({reply_attachment})"
+            if observations and link in observations[-1]:
+                delta["content"] = link
+            elif len(observations) < 4:
+                if len(observations) == 3:
+                    assert attachment_bytes.decode().strip() in observations[-1], observations
+                    src = re.search(r"/tmp/ra-attachment-\w+/input\.txt", observations[1]).group()
+                    command = (f'source="{src}"; result="$(dirname "$source")/result.txt" && '
+                               '{ cat "$source"; printf "verified\\n"; } > "$result" && '
+                               'ra-attachment upload 496 "$result"')
+                    name, args = "bash", {"command": command, "description": "Return the attachment"}
+                elif len(observations) == 2:
+                    src = re.search(r"/tmp/ra-attachment-\w+/input\.txt", observations[-1]).group()
+                    name, args = "read", {"filePath": src}
+                elif observations:
+                    assert "ra-attachment download" in observations[-1], observations
+                    name, args = "bash", {"command": f"ra-attachment download 496 '{input_attachment}'",
+                                          "description": "Download the attachment"}
+                else:
+                    name, args = "skill", {"name": "gitlab-attachments"}
+                reason = "tool_calls"
+                delta["tool_calls"] = [{"index": 0, "id": f"fixture-attachment-{len(observations)}",
+                                        "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]
+            else:
+                delta["content"] = "Fixture attachment transfer failed"
         elif "ACCEPT_REVIEW_THREAD" in goal and has_tool:
             assert context == {"project_id": "496", "merge_request_iid": 2,
                                "discussion_id": "a" * 37 + "121", "note_id": 121}, context

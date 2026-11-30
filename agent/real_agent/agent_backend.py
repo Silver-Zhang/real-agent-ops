@@ -56,7 +56,7 @@ class OpenCodeBackend:
         config = {
             "model": "broker/model", "small_model": "broker/model", "autoupdate": False,
             "share": "disabled", "snapshot": False,
-            "permission": {"*": "allow", "external_directory": "deny"},
+            "permission": {"*": "allow", "external_directory": {"*": "deny", "/tmp/ra-attachment-*/*": "allow"}},
             "provider": {"broker": {"npm": "@ai-sdk/openai-compatible", "name": "Site model",
                                     "options": options, "models": {"model": model}}},
         }

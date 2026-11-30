@@ -30,6 +30,13 @@ Worker 从只读任务文件取得站点 `[agent.opencode]` 配置的端点、�
 | GitLab MCP `get_merge_request` | 分页读取当前 MR 的评论，按讨论 ID 找到对应评审线程 |
 | [ra-publish](../agent/tools/ra-publish) | 将已授权的文件更新交给 Control 核验和发布 |
 | [gitlab-job-diagnosis](../agent/deploy/worker/skills/gitlab-job-diagnosis/SKILL.md) | 用可用的 MCP 工具查询流水线和 Job，通过站点 HTTPS 补读原始 trace |
+| [gitlab-attachments](../agent/deploy/worker/skills/gitlab-attachments/SKILL.md) | 按需读取 GitLab 评论附件，并把用户指定的结果附在原讨论回复中 |
+
+## 评论附件
+
+Worker 使用 GitLab Markdown Uploads API 收发附件，复用 `gitlab-mcp-token`。为该细粒度令牌在目标项目授权 `Projects → Markdown Upload → Read` 和 `Create`。GitLab 会继续校验账号在项目中的权限。
+
+下载文件存放在该 Worker 的临时目录，随任务结束回收。单次下载最多使用当前剩余临时空间的一半。Agent 可直接读取文本附件。图片和 PDF 可原样收发，OpenCode 原生识别这些文件还需配置对应的模型输入能力。回帖附件存放在 GitLab 项目的上传存储，可从原讨论打开。需要额外留存计算结果时，仍可使用 `ra-compute keep`。 [GitLab 附件 API](https://docs.gitlab.com/api/project_markdown_uploads/) · [细粒度令牌权限](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_rest/#markdown-upload)
 
 ## MCP
 
