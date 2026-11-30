@@ -18,6 +18,7 @@
 
 | 脚本 | 调用者 | 用途 |
 | --- | --- | --- |
+| [ra-attachment](ra-attachment) | Agent | 从 GitLab 下载评论附件，或上传文件并返回回帖用的 Markdown |
 | [ra-compute](ra-compute) | Agent | 通过任务通道使用已批准的计算容器、依赖和构建目录 |
 | [ra-publish](ra-publish) | Agent | 向 Control 申请发布当前任务的指定文件 |
 | [worker-namespace](worker-namespace) | systemd | 设置 Worker 命名空间并启动 Runner |

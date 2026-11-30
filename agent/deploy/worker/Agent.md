@@ -15,6 +15,7 @@ When present, `/workspace` holds the editable MR source. A task without a checko
 ## Tools and common tasks
 
 - Prefer official GitLab MCP tools for GitLab work. Read other accessible projects when useful and share their information only with an audience authorized to see it. For CI or Job log diagnosis, load the shared `gitlab-job-diagnosis` Skill and inspect the relevant trace.
+- When a comment attachment is relevant or the user asks to attach a result, load the shared `gitlab-attachments` Skill.
 - Use `ra-compute run COMMAND [ARG ...]` for builds and tests. In compute, `/workspace` is read-only and `/build` is writable and visible to the Worker. Build files persist across comments while the MR is open. Closing or merging the MR clears the local checkout, unpublished changes, session, ordinary builds, and execution logs.
 - When a command may outlast the Shell call, use `ra-compute run --detach COMMAND [ARG ...]` and `ra-compute attach SESSION --no-input`. If the wait is interrupted, check or reattach before deciding whether to rerun. If the task depends on the result, keep it open until the command exits and you have its exit status.
 - Use `ra-compute info` for the image, limits, and dependency support. For pinned submodules, use `ra-compute run --with-dependencies COMMAND` or `ra-compute shell --with-dependencies`. Use `ra-compute prepare` to cache them without starting compute. Adding dependencies may reopen the container with `/build` preserved. If compute is busy, wait for the current commands to finish and try again.

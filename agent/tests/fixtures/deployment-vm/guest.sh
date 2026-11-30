@@ -202,6 +202,10 @@ if note == 122:
 if note == 125:
     prompt = "workspace: none\n@real-agent Create an issue titled MCP fixture issue with unconfirmed result in project 496."
     expected = "fixture work item creation not confirmed"
+if note == 126:
+    attachment = "/uploads/" + "1" * 32 + "/input.txt"
+    prompt = f"workspace: none\n@real-agent Read the attached input and return it with a verified line. [input.txt]({attachment})"
+    expected = "[result.txt](/uploads/" + "2" * 32 + "/result.txt)"
 if note == 123:
     prompt = "workspace: none\n@real-agent ACCEPT_COMMAND_REPLY"
     expected = "> ```sh\n> /workspace/bin/check --version\n> ```"
@@ -414,6 +418,10 @@ CALLS
     echo RA_REHEARSAL_MCP_WORK_ITEM_UNCONFIRMED=ok
     note 123 2 query
     echo RA_REHEARSAL_MCP_COMMAND_REPLY=ok
+    note 126 2 query
+    printf 'fixture attachment line 42\nverified\n' | cmp - /var/lib/ra-fixture/result.txt
+    printf 'download\nupload\n' | cmp - /var/lib/ra-fixture/attachment-calls
+    echo RA_REHEARSAL_GITLAB_ATTACHMENTS=ok
     journalctl --no-pager -u 'real-agent-worker-reply@*.service' > /tmp/reply-worker.journal
     grep -Fq 'GitLab MCP save_note returned reply' /tmp/reply-worker.journal
     echo RA_REHEARSAL_MCP_WORKER_DELIVERY=ok
@@ -637,7 +645,7 @@ with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3
     if Path("/var/lib/ra-fixture/mcp-token-rotated").exists():
         notes.extend([114, 118, 117])
         add_parallel(115, 116)
-        notes.extend([119, 120, 121, 122, 125, 123])
+        notes.extend([119, 120, 121, 122, 125, 123, 126])
     notes.append(102)
     add_parallel(104, 105)
     notes.extend([106, 110])
