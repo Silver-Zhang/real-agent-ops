@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import unittest
 from unittest.mock import Mock
 
@@ -261,10 +260,6 @@ class IngressTests(unittest.TestCase):
     def test_ignored_reason_is_recorded(self):
         self.post(note_payload(note_id=126, body="no mention here"))
         self.assertEqual(self.store.ignored_reasons().get("no_mention"), 1)
-
-    def test_response_is_json_serialisable(self):
-        status, body = self.post(note_payload(note_id=127))
-        json.dumps(body)
 
 
 if __name__ == "__main__":

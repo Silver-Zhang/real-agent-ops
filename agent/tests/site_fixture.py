@@ -1,7 +1,6 @@
 """Generate a disposable site using the same schema and policies as the deployment."""
 import json
 from pathlib import Path
-import sys
 import tomllib
 
 
@@ -43,12 +42,3 @@ def fixture_site():
                  legacy_control_home="/srv/ra-fixture/legacy")
     paths.pop("docker_socket", None)
     return site
-
-
-if __name__ == "__main__":
-    profile = fixture_site()
-    profile["resources"]["worker_policy"]["max_workers"] = 2
-    # The first release in the upgrade rehearsal uses the old strict schema.
-    profile["agent"]["opencode"].pop("credential", None)
-    profile["resources"]["worker_policy"]["provider_max_calls"] = 0
-    write_profile(Path(sys.argv[1]), profile)

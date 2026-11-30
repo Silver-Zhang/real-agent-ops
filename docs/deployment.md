@@ -15,7 +15,7 @@
 
 ## 准备发布包
 
-如果 GitLab 已经生成发布包，先核对项目、流水线和完整提交号，再下载 `agent.tar`、`RELEASE_COMMIT` 和 `SHA256SUMS`。隔离演练也可从提交生成相同结构的归档。在工作站的仓库根目录执行，先将 `APPROVED_SHA` 换成完整提交号。
+如果 GitLab 已经生成发布包，先核对项目、流水线和完整提交号，再下载 `agent.tar`、`RELEASE_COMMIT` 和 `SHA256SUMS`。在可信工作站从同一提交生成归档，核对其 SHA-256 与下载包一致。隔离演练也可直接使用该归档。在仓库根目录执行，先将 `APPROVED_SHA` 换成完整提交号。
 
 ```bash
 set -eu
@@ -44,10 +44,12 @@ opencode=/absolute/path/to/verified-opencode
 sha=$(sudo cat "$input/RELEASE_COMMIT")
 digest=$(sudo awk '$2 == "agent.tar" { print $1 }' "$input/SHA256SUMS")
 test "$sha" = "$approved_sha" &&
+  cmp <(sudo tar -xOf "$input/agent.tar" agent/tools/deploy_agent.py) <(sudo cat /usr/local/sbin/real-agent-deploy) &&
+  cmp <(sudo tar -xOf "$input/agent.tar" agent/real_agent/site_settings.py) <(sudo cat /usr/local/sbin/site_settings.py) &&
   sudo real-agent-deploy plan "$input/agent.tar" "$digest" "$sha" "$base" "$opencode"
 ```
 
-`plan` 应显示当前版本、目标版本和受管文件路径。将这些路径与现场 drop-in 和配置核对后再批准切换。当前工具在 `apply` 阶段才构建、校验 Worker RootFS 并验证 unit。正式目录形如 `<release_home>/releases/RELEASE_COMMIT/worker-root`，其中 `RELEASE_COMMIT` 由完整提交号替换。
+若 `cmp` 发现宿主工具与候选归档不同，先更新两个管理工具，再重新预览。 `plan` 应显示当前版本、目标版本和受管文件路径。将这些路径与现场 drop-in 和配置核对后再批准切换。当前工具在 `apply` 阶段才构建、校验 Worker RootFS 并验证 unit。正式目录形如 `<release_home>/releases/RELEASE_COMMIT/worker-root`，其中 `RELEASE_COMMIT` 由完整提交号替换。
 
 从 `0599cab` 首次升级时，旧 Runtime 的 `90-rmc-validation-time.conf` 和 `95-validation-compute.conf` 都重设了启动命令。部署工具按文件名和 SHA-256 比对已知覆盖配置，一起保存并移走两份文件，回退时按原路径、内容、所有者和权限恢复。遇到未识别的现场修改，先对照旧服务的实际启动参数与目标站点配置，保留现场文件。目标版本的资源配置在 `deployment.toml` 中。
 

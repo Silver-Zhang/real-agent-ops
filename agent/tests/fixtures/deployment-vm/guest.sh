@@ -13,7 +13,9 @@ finish_rehearsal() {
         fi
         tail -n 12 "${CONTROL_STATE:-/nonexistent}"/tasks/jobs/note-*/agent.stderr.log 2>/dev/null | tail -32 || true
         find "${CONTROL_STATE:-/nonexistent}/tasks/jobs" -name state.json -exec cat {} \; 2>/dev/null | tail -c 3000 || true
+        printf '\n'
     fi
+    systemctl stop fixture-git.service 2>/dev/null || true
     echo "RA_REHEARSAL_RESULT=$result"
     systemctl poweroff
 }
@@ -86,8 +88,9 @@ git --git-dir=/opt/fixture.git update-ref refs/merge-requests/1/head "$(cat /var
 git --git-dir=/opt/fixture.git update-ref refs/heads/topic/publish "$(cat /var/lib/ra-fixture/head)"
 chown -R "$CONTROL_UID:$CONTROL_GID" /opt/fixture.git
 # A separate fixture Git service owns the remote. The Agent keeps ProtectSystem=strict.
-runuser -u "$CONTROL_USER" -- /usr/lib/git-core/git-daemon --listen=127.0.0.1 --port=9418 \
-    --base-path=/opt --strict-paths --export-all --enable=receive-pack /opt/fixture.git &
+systemd-run --unit=fixture-git --uid="$CONTROL_USER" --collect --property=TimeoutStopSec=5s \
+    /usr/lib/git-core/git-daemon --listen=127.0.0.1 --port=9418 \
+    --base-path=/opt --strict-paths --export-all --enable=receive-pack /opt/fixture.git
 
 export DOCKER_SOCKET RUNTIME_UID RUNTIME_GID GITLAB_UPSTREAM GITLAB_URL CONTROL_STATE RUNTIME_STATE RUNTIME_ENVIRONMENTS
 python3 -B /fixture/site.py > /var/lib/ra-fixture/site.log 2>&1 &
@@ -154,8 +157,11 @@ public = raw.replace(gitlab_socket, "")
 assert all(secret not in public for secret in ("fixture-webhook", "fixture-gitlab", "fixture-model"))
 ' "$root" "$DOCKER_SOCKET" "$GITLAB_SOCKET"
     systemctl is-active real-agent-control real-agent-runtime real-agent-worker-launch.socket
-    if [[ $1 != one && -n ${mcp_token:-} ]]; then
+    if [[ -f "$root/units/real-agent-worker-reply.socket" ]]; then
         systemctl is-active real-agent-worker-reply.socket
+    else
+        test ! -e /etc/systemd/system/real-agent-worker-reply.socket
+        ! systemctl is-active --quiet real-agent-worker-reply.socket
     fi
     if [[ -e "$root/units/real-agent-gitlab-https.socket" ]]; then
         systemctl is-active real-agent-gitlab-https.socket
@@ -168,7 +174,11 @@ assert all(secret not in public for secret in ("fixture-webhook", "fixture-gitla
     ! systemctl is-active --quiet real-agent-retention.timer
 }
 note() {
-    python3 -B - "$1" "$WEBHOOK_URL" "${2:-1}" "${3:-normal}" "${4:-$1}" "${mcp_token:+mcp}" <<'PY'
+    local mcp_reply=
+    if systemctl is-active --quiet real-agent-worker-reply.socket; then
+        mcp_reply=mcp
+    fi
+    python3 -B - "$1" "$WEBHOOK_URL" "${2:-1}" "${3:-normal}" "${4:-$1}" "$mcp_reply" <<'PY'
 import json, os, signal, sqlite3, subprocess, sys, time
 from pathlib import Path
 from urllib import request
@@ -282,8 +292,7 @@ req=request.Request(os.environ["GITLAB_URL"] + f"/api/v4/projects/496/merge_requ
                     headers={"PRIVATE-TOKEN":"fixture-gitlab"})
 notes=json.load(request.urlopen(req,timeout=5))["notes"]
 assert [(n["id"], expected in n["body"]) for n in notes if n["id"] == reply] == [(reply, True)], notes
-mcp_reply = sys.argv[6] == "mcp" and note != 103
-if mcp_reply:
+if sys.argv[6] == "mcp":
     marker = f"<!-- real-agent:note-{note} -->"
     current = [n for n in notes if n["body"].endswith(marker)]
     assert len(current) == 1 and current[0]["id"] == reply and current[0]["transport"] == "mcp", notes
@@ -294,6 +303,13 @@ assert json.load(request.urlopen(req,timeout=5))["notes"] == notes
 print(f"RA_REHEARSAL_NOTE={note} reply={reply}", flush=True)
 PY
 }
+# Modern releases use these files. The legacy release reads its model key from control.env.
+install -d -m 0700 "$CONFIG_DIR/credentials"
+(umask 077; printf '%s\n' fixture-direct-key > "$CONFIG_DIR/credentials/test-model")
+if grep -q '"mcp_enabled" = true' /fixture/candidate.toml; then
+    mcp_token=$CONFIG_DIR/credentials/gitlab-mcp-token
+    (umask 077; printf '%s\n' fixture-mcp-credential > "$mcp_token")
+fi
 read -r first < "$incoming/one.sha"
 digest=$(sha256sum "$incoming/one.tar" | cut -d ' ' -f 1)
 real-agent-deploy plan "$incoming/one.tar" "$digest" "$first" /opt/ra-base /opt/opencode
@@ -306,19 +322,13 @@ note 101
 legacy="$WORKER_WORKSPACES/496/mr-1/repo"
 runuser -u "$WORKER_USER" -- sh -c 'cd "$1"; printf legacy > local.txt; git add local.txt; printf dirty >> local.txt' sh "$legacy"
 printf 29 > "$RUNTIME_ENVIRONMENTS/496/mr-1/build/saved-output"
-# Only the legacy release uses the key in control.env. The candidate has a separate credential.
-install -d -m 0700 "$CONFIG_DIR/credentials"
-(umask 077; printf '%s\n' fixture-direct-key > "$CONFIG_DIR/credentials/test-model")
-if grep -q '"mcp_enabled" = true' /fixture/candidate.toml; then
-    mcp_token=$CONFIG_DIR/credentials/gitlab-mcp-token
-    (umask 077; printf '%s\n' fixture-mcp-credential > "$mcp_token")
-fi
 install -m 0640 -g "$CONTROL_GID" /fixture/candidate.toml "$RA_SITE_PROFILE"
 # Install the candidate's administrative entry point before attempting the switch.
 tar -xOf "$incoming/two.tar" agent/tools/deploy_agent.py > /usr/local/sbin/real-agent-deploy
 tar -xOf "$incoming/two.tar" agent/real_agent/site_settings.py > /usr/local/sbin/site_settings.py
 read -r candidate < "$incoming/two.sha"
 digest=$(sha256sum "$incoming/two.tar" | cut -d ' ' -f 1)
+printf 'RA_REHEARSAL_CANDIDATE_SHA256=%s\n' "$digest"
 plan_candidate() {
     real-agent-deploy plan "$incoming/two.tar" "$digest" "$candidate" /opt/ra-base /opt/opencode
 }
@@ -364,7 +374,9 @@ echo RA_REHEARSAL_UPGRADE=ok
 if [[ -n ${mcp_token:-} ]]; then
     systemctl is-active real-agent-worker-reply.socket
     [[ $(systemctl show real-agent-control.service -p LoadCredential --value) != *gitlab-mcp-token* ]]
+    touch /var/lib/ra-fixture/mcp-reject-init
     note 114 2
+    rm /var/lib/ra-fixture/mcp-reject-init
     test -f /var/lib/ra-fixture/mcp-control-init-rejected
     echo RA_REHEARSAL_MCP_RETRY_BEFORE_WRITE=ok
     note 118 2
@@ -592,8 +604,6 @@ fi
 real-agent-deploy dispatch all
 real-agent-deploy rollback
 check one
-test ! -e /etc/systemd/system/real-agent-worker-reply.socket
-! systemctl is-active --quiet real-agent-worker-reply.socket
 if [[ -d /fixture/compute ]]; then
     test "$(cat "$result")" = 29
     test "$(cat "$retry_result")" = 29

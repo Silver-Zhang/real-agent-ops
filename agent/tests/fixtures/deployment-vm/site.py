@@ -86,14 +86,15 @@ class Site(BaseHTTPRequestHandler):
                 return
             method = payload["method"]
             if method == "initialize":
-                if payload["params"]["clientInfo"]["name"] == "REAL Agent":
+                reply_client = payload["params"]["clientInfo"]["name"] == "REAL Agent"
+                if reply_client and Path("/var/lib/ra-fixture/mcp-reject-init").exists():
                     try:
                         Path("/var/lib/ra-fixture/mcp-control-init-rejected").touch(exist_ok=False)
                     except FileExistsError:
                         pass
                     else:
                         return self.reply({}, 503)
-                elif Path("/var/lib/ra-fixture/mcp-read-unavailable").exists():
+                elif not reply_client and Path("/var/lib/ra-fixture/mcp-read-unavailable").exists():
                     Path("/var/lib/ra-fixture/mcp-read-rejected").touch()
                     return self.reply({}, 401)
                 result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
