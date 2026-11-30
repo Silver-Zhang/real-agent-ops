@@ -30,8 +30,16 @@ python3 -B -m unittest discover -s tests -t . -v
 
 ## GitLab CI
 
-项目流水线使用带 `real-agent-release` 标签的专用 Linux Runner。作业由普通账号执行，运行环境提供 rootless Podman、KVM、锁定的 OpenCode、已校验的 Ubuntu 镜像和离线计算夹具。Runner 通过 Bash 登录 Shell 执行脚本。账号的 `.bash_logout` 仅在有终端时清屏，避免 CI 在初始化阶段退出。
+Server 29 的专用 CI VM 上，MR 使用 `real-agent-release`，默认分支使用 `real-agent-protected-release`。两个 Runner 分属独立的普通系统账号，各自使用独立 HOME 和工作目录。默认分支的 Runner 在 GitLab 标记为受保护，只接带标签的作业。作业共用一个 GitLab `resource_group`，避免占满同一台 VM。
 
-[rehearse_deployment_vm.sh](rehearse_deployment_vm.sh) 在隔离虚拟机中演练安装、升级、健康检查失败和回退。入口参数在脚本开头，OpenCode 版本和摘要来自 [发布锁](../real_agent/opencode.lock.json)。
+两个账号都使用 rootless Podman、KVM、锁定的 OpenCode、已校验的 Ubuntu 镜像和离线计算夹具。Runner 通过 Bash 登录 Shell 执行脚本，`.bash_logout` 仅在有终端时清屏。
+
+回归作业先检查脚本与配置语法，再运行完整测试。产品代码、部署配置、流水线或演练输入发生变化的 MR 在回归通过后执行演练，纯文档和普通单测改动的 MR 只跑回归。默认分支始终运行回归和演练，演练通过后才发布同一份提交归档。演练产物配置为保留 7 天，正式 CI 归档配置为保留 90 天，GitLab 的最新产物保留策略仍适用。
+
+Runner 使用持久化 Shell executor。GitLab 项目的 Developer 可运行普通 MR 作业，受保护的默认分支作业使用不同账号。生产凭据和部署接收目录留在现役环境，VM 只使用 CI 所需的合成夹具。
+
+[rehearse_deployment_vm.sh](rehearse_deployment_vm.sh) 用隔离虚拟机验证安装、升级、故障恢复和回退。默认升级基线为 Server 29 验收过的 `0597622`，使用 `RA_TEST_FROM_REVISION=fe9e662` 可重测旧凭据和缓存迁移。调整基线前先核对现役发布及其配置兼容性。CI 传入从同一提交生成的 `RA_TEST_CANDIDATE_ARCHIVE`，本地可用工作区内容生成候选。OpenCode 版本和摘要来自 [发布锁](../real_agent/opencode.lock.json)。失败时作业日志显示控制台尾部，可从失败产物下载完整来宾日志。
+
+CMake 3.12.4 和 RMC/HighFive 两项需要专项夹具。修改旧工具链时，向 `tests.test_compute_review` 提供官方校验的 `RA_TEST_CMAKE312_BIN`。修改 RMC 加载、嵌套依赖或其挂载时，另外提供本地 RMC Git 对象和隔离 OCI 存储，运行 `tests.test_rmc_highfive`。
 
 完整计算演练另设 `RA_TEST_COMPUTE_DIR`，其中 `engine.tgz` 与 `rootless.tgz` 为相同版本的 Docker Linux/amd64 静态包，`registry/` 放单架构 Docker v2 schema 2 镜像的 manifest 和以 SHA-256 命名的 blob。可用 `skopeo copy --format v2s2` 的 `dir:` 目标生成，然后将 `manifest.json` 更名为 `manifest`。`image` 文件写 `127.0.0.1:5000/lab/compile@sha256:<manifest 摘要>`。镜像应包含 sh、C++、CMake、Make 和 CTest。虚拟机内的 GitLab、模型与镜像服务仅供演练。加上这个输入才会执行 Docker 编译、cgroup 读回、结果保存与重试、MR 清理及回退后复算。[进程中断测试](test_compute_results.py) 另用 SIGKILL 检查批次复制中途和更名后丢失回执的恢复。

@@ -14,42 +14,48 @@ printf 'VM rehearsal evidence: %s\n' "$lab"
 inputs=$lab/inputs
 mkdir -p "$inputs"/{archives,foundation/usr/bin}
 cp "$agent/tests/fixtures/deployment-vm/"{guest.sh,site.py,sample_worker_slice.py} "$inputs/"
-python3 "$agent/tests/site_fixture.py" "$inputs/deployment.toml"
+repo=$(git -C "$agent" rev-parse --show-toplevel)
+baseline=$(git -C "$repo" rev-parse --verify "${RA_TEST_FROM_REVISION:-0597622d4afaef5b8c786099d0ddbe36ec57a32f}^{commit}")
+printf '%s\n' "$baseline" > "$inputs/archives/one.sha"
+git -C "$repo" archive "$baseline" deployment.toml agent/real_agent agent/tools agent/deploy > "$inputs/archives/one.tar"
+if [[ -n ${RA_TEST_CANDIDATE_ARCHIVE:-} ]]; then
+    cp "$RA_TEST_CANDIDATE_ARCHIVE" "$inputs/archives/two.tar"
+fi
+python3 "$agent/tests/fixtures/deployment-vm/archive.py" "$repo" "$inputs/archives"
+tar -xOf "$inputs/archives/one.tar" agent/deploy/worker/real-agent-worker@.service > "$lab/baseline-worker.service"
+legacy_model=0
+if ! grep -Fq '@MODEL_CREDENTIAL@' "$lab/baseline-worker.service"; then
+    legacy_model=1
+fi
 if [[ -n ${RA_TEST_COMPUTE_DIR:-} ]]; then
     mkdir "$inputs/compute"
     cp -r "$RA_TEST_COMPUTE_DIR"/{engine.tgz,rootless.tgz,registry,image} "$inputs/compute/"
     cp "$agent/tests/fixtures/deployment-vm/compute.sh" "$inputs/"
-    PYTHONPATH="$agent/tests" python3 - "$inputs/deployment.toml" "$inputs/compute/image" <<'PYTHON'
-from pathlib import Path
-import sys, tomllib
-from site_fixture import write_profile
-profile, image = map(Path, sys.argv[1:])
-site = tomllib.loads(profile.read_text())
-site["compute"]["image"] = image.read_text().strip()
-site["resources"]["compute"].update(cpus=1, memory_mib=512, pids=96)
-site["resources"]["storage"]["task_mib"] = 128
-write_profile(profile, site)
-PYTHON
 fi
-PYTHONPATH="$agent/tests" python3 - "$inputs/deployment.toml" "$inputs/candidate.toml" <<'PYMODEL'
-import os, sys, tomllib
+PYTHONPATH="$agent/tests" python3 - "$inputs" "$legacy_model" <<'PYTHON'
+import os, sys
 from pathlib import Path
-from site_fixture import write_profile
-old, new = map(Path, sys.argv[1:])
-site = tomllib.loads(old.read_text())
+from site_fixture import fixture_site, write_profile
+
+inputs = Path(sys.argv[1])
+site = fixture_site()
+site["resources"]["worker_policy"]["max_workers"] = 2
 site["agent"]["opencode"]["credential"] = "test-model"
-if os.environ.get("RA_TEST_GITLAB_MCP") == "1":
-    site["gitlab"]["mcp_enabled"] = True
-write_profile(new, site)
-PYMODEL
+site["gitlab"]["mcp_enabled"] = os.environ.get("RA_TEST_GITLAB_MCP") == "1"
+image = inputs / "compute/image"
+if image.is_file():
+    site["compute"]["image"] = image.read_text().strip()
+    site["resources"]["compute"].update(cpus=1, memory_mib=512, pids=96)
+    site["resources"]["storage"]["task_mib"] = 128
+write_profile(inputs / "candidate.toml", site)
+if sys.argv[2] == "1":
+    del site["agent"]["opencode"]["credential"]
+    del site["gitlab"]["mcp_enabled"]
+    site["resources"]["worker_policy"]["provider_max_calls"] = 0
+write_profile(inputs / "deployment.toml", site)
+PYTHON
 guest_hostname=$(python3 -c 'import sys,tomllib;print(tomllib.load(open(sys.argv[1],"rb"))["hostname"])' "$inputs/deployment.toml")
 cp "$RA_TEST_OPENCODE_BIN" "$inputs/opencode"
-repo=$(git -C "$agent" rev-parse --show-toplevel)
-baseline=${RA_TEST_FROM_REVISION:-fe9e662171f81f68d11eaab03c8be51a9c43a077}
-git -C "$repo" rev-parse --verify "$baseline^{commit}" > "$inputs/archives/one.sha"
-git -C "$repo" archive "$baseline" deployment.toml agent/real_agent agent/tools agent/deploy > "$inputs/archives/one.tar"
-# Uncommitted candidates are identified only within this disposable rehearsal.
-python3 "$agent/tests/fixtures/deployment-vm/archive.py" "$repo" "$inputs/archives"
 # Copy only the few programs absent in the minimal cloud image from the Noble Runner.
 # Shared libraries already present in the guest take precedence.
 for program in git curl openssl rg getfacl setfacl newuidmap newgidmap; do
@@ -80,13 +86,16 @@ YAML
 mcopy -i "$lab/seed.img" "$lab/meta-data" "$lab/user-data" ::
 qemu-img create -q -f qcow2 -F qcow2 -b "$(realpath "$RA_TEST_VM_IMAGE")" "$lab/guest.qcow2"
 qemu-img resize -q "$lab/guest.qcow2" 12G
-timeout 600s qemu-system-x86_64 -accel kvm -machine q35 -cpu host -smp 2 -m 2456 \
+console=${RA_TEST_VM_CONSOLE:-$lab/console.log}
+qemu_status=0
+timeout 12m qemu-system-x86_64 -accel kvm -machine q35 -cpu host -smp 2 -m 2456 \
     -nographic -monitor none -no-reboot -nic user,restrict=on,model=virtio-net-pci \
     -drive "file=$lab/guest.qcow2,if=virtio,format=qcow2" \
     -drive "file=$lab/seed.img,if=virtio,format=raw,readonly=on" \
-    -drive "file=$lab/input.ext4,if=virtio,format=raw,readonly=on" </dev/null > "$lab/console.log" 2>&1
-tr -d '\r' < "$lab/console.log" | grep -E '^RA_(REHEARSAL|KEEP)' || true
-if ! grep -q '^RA_REHEARSAL_RESULT=0' "$lab/console.log"; then
-    tr -d '\r' < "$lab/console.log" | sed -n '/OpenSSL 3\./,/RA_REHEARSAL_RESULT/p' | tail -65 >&2
-    exit 1
+    -drive "file=$lab/input.ext4,if=virtio,format=raw,readonly=on" </dev/null > "$console" 2>&1 || qemu_status=$?
+tr -d '\r' < "$console" | grep -E '^RA_(REHEARSAL|KEEP)' || true
+if (( qemu_status != 0 )) || ! grep -Eq '^RA_REHEARSAL_RESULT=0[[:space:]]*$' "$console"; then
+    printf 'Deployment rehearsal failed (QEMU exit %s)\n' "$qemu_status" >&2
+    tail -n 120 "$console" | tr -d '\r' >&2
+    exit "$((qemu_status == 0 ? 1 : qemu_status))"
 fi

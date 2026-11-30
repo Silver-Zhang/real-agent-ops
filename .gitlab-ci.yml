@@ -1,69 +1,128 @@
 workflow:
+  auto_cancel:
+    on_new_commit: interruptible
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      variables:
+        RA_CI_RUNNER_TAG: real-agent-release
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      variables:
+        RA_CI_RUNNER_TAG: real-agent-protected-release
 
-stages: [validate, test, release]
+stages: [test, rehearsal, release]
+
+variables:
+  GIT_STRATEGY: clone
 
 default:
-  tags: [real-agent-release]
+  tags: [$RA_CI_RUNNER_TAG]
   before_script:
     - umask 022
 
-validate:
-  stage: validate
+.runner-vm:
+  resource_group: real-agent-ci-vm
+
+test:
+  extends: .runner-vm
+  stage: test
+  interruptible: true
+  timeout: 20m
+  variables:
+    RUNNER_SCRIPT_TIMEOUT: 18m
+    RUNNER_AFTER_SCRIPT_TIMEOUT: 90s
   script:
     - |
       set -eu
-      for file in agent/tools/*.sh agent/tools/ra-* agent/tools/worker-namespace agent/tests/rehearse_deployment_vm.sh agent/tests/fixtures/deployment-vm/guest.sh; do
+      for file in agent/tools/*.sh agent/tools/ra-* agent/tools/worker-namespace agent/tests/rehearse_deployment_vm.sh agent/tests/fixtures/deployment-vm/*.sh; do
         bash -n "$file"
       done
       python3 -c 'import ast,pathlib; [ast.parse(p.read_bytes(), filename=str(p)) for p in (*pathlib.Path("agent").rglob("*.py"), pathlib.Path("agent/tools/git-credential-agent"))]'
-      python3 -m json.tool agent/deploy/worker/worker.example.json >/dev/null
-    - cd agent && python3 -B -m unittest -v tests.test_deployment tests.test_service_layout tests.test_site_profile
-
-test:
-  stage: test
-  script:
-    - |
-      set -eu
+      for file in agent/deploy/worker/worker.example.json agent/deploy/migrations/*.json; do
+        python3 -m json.tool "$file" >/dev/null
+      done
       test "$(id -u)" -ne 0
       test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
       : "${RA_TEST_OPENCODE_BIN:?configure the locked OpenCode binary path on the disposable Runner}"
       expected=$(python3 -c 'import json; print(json.load(open("agent/real_agent/opencode.lock.json"))["binary_sha256"])')
       printf '%s  %s\n' "$expected" "$RA_TEST_OPENCODE_BIN" | sha256sum -c -
+      scratch="/tmp/ra-ci-oci.$CI_JOB_ID"
+      mkdir -m 700 "$scratch"
+      RA_TEST_OCI_ROOT=$(TMPDIR="$scratch" bash agent/tools/oci_fixture.sh)
       export RA_TEST_OCI_ROOT
-      RA_TEST_OCI_ROOT=$(bash agent/tools/oci_fixture.sh)
-      cleanup() {
-        podman --root "$RA_TEST_OCI_ROOT/store" --runroot "$RA_TEST_OCI_ROOT/run" system reset --force >/dev/null
-        rm -rf -- "$RA_TEST_OCI_ROOT"
-      }
-      trap cleanup EXIT
       cd agent
       python3 -B -m unittest discover -s tests -t . -v
+  after_script:
+    - |
+      set -eu
+      scratch="/tmp/ra-ci-oci.$CI_JOB_ID"
+      for store in "$scratch"/ra-oci.*; do
+        [ -d "$store" ] || continue
+        podman --root "$store/store" --runroot "$store/run" system reset --force >/dev/null || true
+      done
+      if [ -d "$scratch" ]; then
+        podman unshare rm -rf -- "$scratch"
+      fi
 
 release-smoke:
-  stage: test
+  extends: .runner-vm
+  stage: rehearsal
+  interruptible: true
+  timeout: 20m
   variables:
     GIT_DEPTH: "0"
     RA_TEST_GITLAB_MCP: "1"
+    RUNNER_SCRIPT_TIMEOUT: 18m
+    RUNNER_AFTER_SCRIPT_TIMEOUT: 90s
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - .gitlab-ci.yml
+        - .gitattributes
+        - deployment.toml
+        - agent/.gitattributes
+        - agent/real_agent/**/*
+        - agent/tools/**/*
+        - agent/deploy/**/*
+        - agent/tests/rehearse_deployment_vm.sh
+        - agent/tests/site_fixture.py
+        - agent/tests/fixtures/deployment-vm/**/*
   script:
     - |
       set -eu
       : "${RA_TEST_COMPUTE_DIR:?configure the offline compute fixture on the release Runner}"
-      scratch=$(mktemp -d /tmp/ra-smoke.XXXXXXXX)
-      trap 'rm -rf -- "$scratch"' EXIT
-      TMPDIR="$scratch" bash agent/tests/rehearse_deployment_vm.sh
+      scratch="/tmp/ra-ci-smoke.$CI_JOB_ID"
+      mkdir -m 700 "$scratch"
+      mkdir .ci-rehearsal
+      git archive --format=tar --output="$scratch/agent.tar" "$CI_COMMIT_SHA" deployment.toml agent/real_agent agent/tools agent/deploy
+      (cd "$scratch" && sha256sum agent.tar > SHA256SUMS)
+      RA_TEST_CANDIDATE_ARCHIVE="$scratch/agent.tar" RA_TEST_VM_CONSOLE="$CI_PROJECT_DIR/.ci-rehearsal/console.log" \
+        TMPDIR="$scratch" bash agent/tests/rehearse_deployment_vm.sh
+      read -r expected _ < "$scratch/SHA256SUMS"
+      grep -Eq "^RA_REHEARSAL_CANDIDATE_SHA256=$expected[[:space:]]*$" .ci-rehearsal/console.log
+      rm -f .ci-rehearsal/console.log
+      mv "$scratch"/{agent.tar,SHA256SUMS} .ci-rehearsal/
+  after_script:
+    - rm -rf -- "/tmp/ra-ci-smoke.$CI_JOB_ID"
+  artifacts:
+    name: "rehearsal-$CI_COMMIT_SHA"
+    when: always
+    expire_in: 7 days
+    paths: [.ci-rehearsal/]
 
 release-archive:
+  extends: .runner-vm
   stage: release
+  timeout: 5m
+  dependencies: [release-smoke]
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
-    - git archive --format=tar --output=agent.tar "$CI_COMMIT_SHA" deployment.toml agent/real_agent agent/tools agent/deploy
-    - printf '%s\n' "$CI_COMMIT_SHA" > RELEASE_COMMIT
-    - sha256sum agent.tar > SHA256SUMS
+    - mv .ci-rehearsal/{agent.tar,SHA256SUMS} .
+    - sha256sum -c SHA256SUMS
     - test "$(git get-tar-commit-id < agent.tar)" = "$CI_COMMIT_SHA"
+    - printf '%s\n' "$CI_COMMIT_SHA" > RELEASE_COMMIT
   artifacts:
     name: "real-agent-$CI_COMMIT_SHA"
+    expire_in: 90 days
     paths: [agent.tar, SHA256SUMS, RELEASE_COMMIT]
