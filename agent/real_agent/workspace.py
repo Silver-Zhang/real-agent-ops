@@ -194,6 +194,10 @@ class MergeRequestBaseline:
     source_path: str = ""
     source_remote: str = ""
     use_target_mr_ref: bool = False
+    closed: bool = False
+
+    def without_checkout(self, body: str) -> bool:
+        return self.closed or body.splitlines()[:1] == ["workspace: none"]
 
     def __post_init__(self) -> None:
         for name, value in (("project_id", self.project_id), ("iid", self.iid),
@@ -225,7 +229,7 @@ class MergeRequestBaseline:
 
     def request_fields(self):
         data = dict(vars(self))
-        for name in ("source_path", "source_remote", "base_sha", "start_sha", "use_target_mr_ref"):
+        for name in ("source_path", "source_remote", "base_sha", "start_sha", "use_target_mr_ref", "closed"):
             if not data[name]:
                 del data[name]
         return data

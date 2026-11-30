@@ -46,18 +46,20 @@ class Publication:
         return cls(message, paths, title, description)
 
 
-def check_scope(goal, mode, proposal):
-    """Only the assigning comment can grant a branch operation and file list."""
-    first = goal.lstrip().splitlines()[:1]
-    header = f"publish-{mode}: "
-    if not first or not first[0].startswith(header):
-        raise PublicationRefused(f"the assigning comment must begin with {header}and a JSON file list")
-    try:
-        files = json.loads(first[0][len(header):])
-        if not isinstance(files, list) or not set(proposal.files) <= {source_name(name) for name in files}:
-            raise ValueError
-    except (ValueError, TypeError):
-        raise PublicationRefused("selected files are outside the assigning comment's publication scope") from None
+def confirms_publication(body, bot_username):
+    """Recognize an unambiguous standalone approval, never a quoted instruction."""
+    body = re.sub(r"(?<![\w@])@" + re.escape(bot_username) + r"(?![\w.-])", "", body,
+                  flags=re.IGNORECASE)
+    body = body.strip()
+    if "\n" in body:
+        return False
+    text = re.sub(r"\s+", " ", body.strip(" \t,，:：.!。！")).casefold()
+    return bool(re.fullmatch(
+        r"(?:我)?(?:同意|确认|批准)[，, ]*(?:请)?(?:发布|提交|推送)(?:这(?:些|份|次)(?:改动|修改|提案|文件))?"
+        r"|可以[，, ]*(?:直接)?(?:发布|提交|推送)"
+        r"|(?:i )?(?:approve|confirm) (?:this )?(?:publication|push)"
+        r"|yes[, ]+(?:please )?(?:publish|push)(?: these changes)?",
+        text))
 
 
 def _api(client, path, data=None):
@@ -71,7 +73,7 @@ def _api(client, path, data=None):
     return json.loads(raw)
 
 
-def _git_commit(source, directory, proposal, branch, note):
+def _git_commit(source, directory, proposal, branch, note, patch_directory=None):
     """Stage only selected, frozen bytes outside the Worker and shared index."""
     with tempfile.TemporaryDirectory(prefix="publish-", dir=directory) as temporary:
         area = Path(temporary)
@@ -101,7 +103,7 @@ def _git_commit(source, directory, proposal, branch, note):
         base = source.mr.head_sha
         git("read-tree", base)
         includes = ["--include=" + re.sub(r"([\\*?\[\]])", r"\\\1", name) for name in proposal.files]
-        with (directory / "changes.patch").open("rb") as patch:
+        with ((patch_directory or directory) / "changes.patch").open("rb") as patch:
             git("apply", "--cached", "--binary", "--whitespace=nowarn", *includes, "-", stdin=patch)
         changed = set(git("diff", "--cached", "--name-only", "--no-renames", "-z", base).split(b"\0")) - {b""}
         if changed != {os.fsencode(name) for name in proposal.files}:
@@ -169,7 +171,7 @@ def confirm_interrupted(cache, remote, intent, task, baseline):
             "expected": intent["expected"]}
 
 
-def publish(client, source, directory, task, mode, proposal):
+def publish(client, source, directory, task, mode, proposal, *, patch_directory=None):
     """Resolve the current MR and return only confirmed remote effects."""
     mr = source.mr
     if mr.source_project_id != mr.project_id:
@@ -186,7 +188,7 @@ def publish(client, source, directory, task, mode, proposal):
     branch = mr.source_branch if mode == "source" else f"real-agent/note-{note}"
     if mode == "draft" and branch == mr.source_branch:
         raise PublicationRefused("the draft publication branch is already the source branch")
-    commit = _git_commit(source, directory, proposal, branch, note)
+    commit = _git_commit(source, directory, proposal, branch, note, patch_directory)
     result = {"status": "published", "branch": branch, "commit": commit}
     if mode == "draft":
         try:

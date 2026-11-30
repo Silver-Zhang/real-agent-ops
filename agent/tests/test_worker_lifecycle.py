@@ -1,7 +1,7 @@
 """Defensive checks around Worker admission and trusted source evidence."""
 import base64
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -232,10 +232,12 @@ class NegativeWorkerTests(PipelineFixture):
         state = {"base": self.origin.head, "note": 1, "adapter": "opencode"}
         (control / "workspace.json").write_text(json.dumps(state))
         request = self.request(2)
-        request["task"]["body"] = "continue-note: 999\nUnknown prior note"
+        request["prior"] = {"workspace_note": 999, "discussion_notes": []}
+        request["task"]["body"] = "Continue the previous task"
         self.assertEqual(backend.execute(request)["status"], "failed")
         request = self.request(3)
-        request["task"]["body"] = "continue-note: 1\nBaseline-only Job cannot authorize Worker continuation"
+        request["prior"] = {"workspace_note": 1, "discussion_notes": []}
+        request["task"]["body"] = "Continue the previous task"
         self.assertEqual(backend.execute(request)["metadata"]["admission_reason"], "prior_evidence_unverified")
         launcher.start.assert_not_called()
         self.assertEqual((src / "existing").read_text(), "preserve")
@@ -262,7 +264,8 @@ class NegativeWorkerTests(PipelineFixture):
         self.origin.commit({"main.c": "new trusted baseline\n", ".gitattributes": "main.c export-ignore\n"})
         self.origin.push()
         request = self.request(2)
-        request["task"]["body"] = "continue-note: 42\nContinue"
+        request["prior"] = {"workspace_note": 42, "discussion_notes": []}
+        request["task"]["body"] = "Continue the previous task"
         rejected = backend.execute(request)
         self.assertEqual(rejected["metadata"]["admission_reason"], "prior_evidence_unverified")
         self.assertEqual(backend.status(2)["snapshot"]["head_sha"], self.origin.head)
@@ -695,7 +698,8 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
 """
         followup = self.request(2)
         followup["baseline"] = request["baseline"]
-        followup["task"]["body"] = "continue-note: 1\nContinue"
+        followup["prior"] = {"workspace_note": 1, "discussion_notes": []}
+        followup["task"]["body"] = "Continue the previous task"
         result = self.backend.execute(followup)
         self.assertEqual(result["status"], "succeeded", result)
         self.assertEqual(self.backend.artifact(1)["manifest"], artifact["manifest"])
@@ -1006,8 +1010,9 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.assertEqual(self.store.get_task(1).reply_body, reply)
 
         self.unit.start.side_effect = start_worker
+        self.consumer.executor.baseline_resolver = lambda _: replace(self.baseline(), closed=True)
         payload = note_payload(note_id=2, project_id=98, project_path="lab/synthetic", iid=1,
-                               discussion_id="thread", body="workspace: none\n@real-agent Check the discussion")
+                               discussion_id="thread", body="@real-agent Check the merged discussion")
         self.assertEqual(self.ingress.handle_payload(payload)[1]["status"], "queued")
         self.assertTrue(self.consumer.process_one())
         self.assertEqual(self.store.get_task(2).state, "replied")
@@ -1255,6 +1260,7 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.retention_fixture()
         self.unit.uid = os.getuid()
         before = self.origin.branch_head(self.origin.branch)
+        self.backend.task_store = self.store
         transport = RecordingTransport()
         mr = {"iid": 1, "state": "opened", "source_project_id": 98, "target_project_id": 98,
               "sha": before, "source_branch": self.origin.branch}
@@ -1273,13 +1279,10 @@ command = [tool, "-m", "Fix the fixture return value", "--file", "main.c"]
 reply = "Checked the fixture."
 if "先问我" in goal:
     Path("main.c").write_text("int main(void) { return 0; }\n")
-    reply = "May I publish the verified change to the current MR source branch?"
-elif "可以，直接推送" in goal:
-    assert Path("main.c").read_text() == "int main(void) { return 0; }\n"
-    assert any("May I publish" in item["response"] for item in json.loads(prompt)["previous_notes"])
+    reply = "Verified changes."
     for _ in range(2):
         receipt = json.loads(subprocess.check_output(command, text=True))
-        assert receipt == {"status": "pending_verified_workspace", "mode": "source"}
+        assert receipt == {"status": "pending_publication_proposal", "mode": "source"}
     assert Path("main.c").read_text() == "int main(void) { return 0; }\n"
 elif "disabled fixture" in goal:
     refused = subprocess.run(command, capture_output=True, text=True)
@@ -1292,8 +1295,7 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
             ActiveState="inactive", SubState="dead")
         def note(number, body, state="replied"):
             payload = note_payload(note_id=number, project_id=98, project_path="lab/synthetic", iid=1,
-                                   discussion_id="thread", body=('publish-source: ["main.c"]\n' if number == 2 else "")
-                                   + "@real-agent " + body)
+                                   discussion_id="thread", body="@real-agent " + body)
             self.assertEqual(self.ingress.handle_payload(payload)[1]["status"], "queued")
             self.assertTrue(self.consumer.process_one())
             self.assertEqual(self.store.get_task(number).state, state)
@@ -1301,35 +1303,39 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
 
         note(1, "修复后先问我能否推送")
         self.assertEqual(self.origin.branch_head(self.origin.branch), before)
-        self.assertIn("May I publish", json.loads(transport.requests[0]["body"])["body"])
-        confirmation = note(2, "可以，直接推送到本 MR 的源分支。")
+        self.assertIn("待确认源码发布", json.loads(transport.requests[0]["body"])["body"])
+        approval = self.store.get_task(1).reply_note_id + 1
+        proposal_task = self.store.get_task(1)
+        with mock.patch.object(self.backend.gitlab, "discussion", return_value=[
+                {"id": proposal_task.reply_note_id, "body": proposal_task.reply_body}]):
+            confirmation = note(approval, "我同意发布。")
         sha = self.origin.branch_head(self.origin.branch)
         self.assertNotEqual(sha, before)
-        result = self.backend.status(2)["result"]
+        result = self.backend.status(approval)["result"]
         self.assertEqual(result["metadata"]["publication"]["commit"], sha)
         self.assertIn(sha, json.loads(transport.requests[1]["body"])["body"])
         self.assertTrue(transport.requests[1]["url"].endswith("/merge_requests/1/discussions/thread/notes"))
         self.assertEqual(self.ingress.handle_payload(confirmation)[1]["status"], "duplicate")
         self.assertFalse(self.consumer.process_one())
         self.assertEqual(len(transport.requests), 2)
-        self.assertFalse((self.backend.directory(2) / "PUBLICATION-REVIEW.json").exists())
+        self.assertFalse((self.backend.directory(approval) / "PUBLICATION-REVIEW.json").exists())
         # A push succeeded immediately before its receipt was durably committed.
         # Recovery must observe the branch once and release the source-write fence.
-        intent = self.backend.directory(2) / "PUBLICATION-REVIEW.json"
-        intent.write_text(json.dumps({"project": 98, "mr": 1, "note": 2, "branch": self.origin.branch,
+        intent = self.backend.directory(approval) / "PUBLICATION-REVIEW.json"
+        intent.write_text(json.dumps({"project": 98, "mr": 1, "note": approval, "branch": self.origin.branch,
                                       "expected": before, "commit": sha}))
         self.backend.task_store = self.store
-        reply_id = self.store.get_task(2).reply_note_id
+        reply_id = self.store.get_task(approval).reply_note_id
         self.backend.recover()
         self.assertFalse(intent.exists())
-        self.assertEqual(self.backend.status(2)["publication_receipt"]["commit"], sha)
-        self.assertEqual(json.loads(self.store.get_task(2).result_json)["publication"]["expected"], before)
-        self.assertEqual(self.store.get_task(2).reply_note_id, reply_id)
+        self.assertEqual(self.backend.status(approval)["publication_receipt"]["commit"], sha)
+        self.assertEqual(json.loads(self.store.get_task(approval).result_json)["publication"]["expected"], before)
+        self.assertEqual(self.store.get_task(approval).reply_note_id, reply_id)
         self.assertEqual(len(transport.requests), 2)
-        note(3, "Check the new version.")
-        self.assertEqual(self.backend.status(3)["request"]["baseline"]["head_sha"], sha)
+        note(approval + 1, "Check the new version.")
+        self.assertEqual(self.backend.status(approval + 1)["request"]["baseline"]["head_sha"], sha)
         self.consumer.dry_run = True
-        note(4, "dry run disabled fixture", "simulated")
+        note(approval + 2, "dry run disabled fixture", "simulated")
         self.assertEqual(self.origin.branch_head(self.origin.branch), sha)
         self.assertEqual(len(transport.requests), 3)
 
@@ -1704,7 +1710,8 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.unit.paths.side_effect = FileNotFoundError
         self.unit.prepare_first = mock.Mock()
         request = self.request()
-        request["task"]["body"] = "continue-note: 42\nMissing prior task"
+        request["prior"] = {"workspace_note": 42, "discussion_notes": []}
+        request["task"]["body"] = "Continue the previous task"
         refused = self.backend.execute(request)
         self.assertEqual(refused["metadata"]["admission_reason"], "unknown_workspace_ancestry")
         self.unit.prepare_first.assert_not_called()

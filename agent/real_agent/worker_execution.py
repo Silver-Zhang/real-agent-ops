@@ -20,12 +20,11 @@ from pathlib import Path
 
 from . import evidence, worker_objects
 from .agent_backend import IncompleteReply, backend_for
-from .environments import MODES
 from .deployment import SITE, SETTINGS, CONTROL_STATE, checked_worker_directory, mr_path
 from .executor import ExecutionArtifacts, ExecutionResult, ExecutionStatus
 from .local_docker import STANDARD_IMAGE
 from .local_runtime import _write_json
-from .publication import Publication, PublicationRefused, check_scope
+from .publication import Publication, PublicationRefused
 from .runtime_socket import RuntimeClient, RuntimeServer, receive, send
 from .source_limits import check_source_profile
 from .storage import available_storage
@@ -203,7 +202,7 @@ class WorkerExecutor:
     """A note owns a systemd Worker and acquires compute on its first command."""
 
     def __init__(self, baseline, runtime, jobs, launcher, model=None, *, adapters=("opencode",),
-                 default_adapter="opencode", temporary_only=False, compute_image=STANDARD_IMAGE,
+                 default_adapter="opencode", compute_image=STANDARD_IMAGE,
                  compute_limits=None, source_profile="default", dependencies=None, repair_build=False):
         self.baseline, self.runtime, self.jobs = baseline, runtime, Path(jobs)
         self.launcher, self.model = launcher, model
@@ -219,7 +218,6 @@ class WorkerExecutor:
         self.gitlinks = {}
         self.source_profile = source_profile
         check_source_profile(source_profile)
-        self.temporary_only = temporary_only
         if default_adapter not in self.adapters or any(not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name) for name in self.adapters):
             raise ValueError("invalid Worker adapter allowlist")
         self.cancelled = threading.Event()
@@ -243,7 +241,7 @@ class WorkerExecutor:
             raise ValueError("Worker canceled")
         kind = message.pop("kind")
         if self.query_only:
-            return {"error": "workspace: none permits GitLab queries only"}
+            return {"error": "This task has no source checkout"}
         if kind == "install-objects":
             with self.lease_lock:
                 if message or not self.share_pending:
@@ -272,14 +270,13 @@ class WorkerExecutor:
             mode = message.pop("mode", None)
             try:
                 plan = Publication.parse(mode=mode, **message)
-                check_scope(json.loads(task.body)["current_goal"], mode, plan)
             except (PublicationRefused, TypeError) as exc:
                 return {"error": str(exc) if isinstance(exc, PublicationRefused) else "Invalid publication request"}
             with self.lease_lock:
                 if self.publication is not None and self.publication != (mode, plan):
                     return {"error": "A different publication is already registered for this task"}
                 self.publication = (mode, plan)
-            return {"status": "pending_verified_workspace", "mode": mode}
+            return {"status": "pending_publication_proposal", "mode": mode}
         if kind != "compute":
             raise ValueError("Worker capability kind refused")
         action = message.pop("action")
@@ -382,18 +379,12 @@ class WorkerExecutor:
     def policy(self, context, control):
         context_data = json.loads(context.task.body)
         goal = context_data["current_goal"]
-        lines = goal.splitlines()
         if self.query_only:
-            return {"base": self.baseline.mr.head_sha, "goal": "\n".join(lines[1:]),
+            first, _, rest = goal.partition("\n")
+            return {"base": self.baseline.mr.head_sha, "goal": rest if first == "workspace: none" else goal,
                     "adapter": self.default_adapter, "initialize": False, "query_only": True,
                     "previous_notes": context_data.get("previous_notes", [])}, "temporary"
-        header_lines = []
-        prefixes = ("continue-note: ", "compute-mode: ", "agent-adapter: ")
-        while lines and lines[0].startswith(prefixes):
-            header_lines.append(lines.pop(0))
-        headers = dict(line.split(": ", 1) for line in header_lines)
-        if len(headers) != len(header_lines):
-            raise ValueError("ambiguous Worker authorization")
+        predecessor = context_data.get("workspace_predecessor")
         state = control / "workspace.json" if control is not None else None
         rebuild_repo = context_data.get("workspace_reinitialized") == "repo"
         existing = json.loads(state.read_text()) if state is not None and state.exists() and not rebuild_repo else None
@@ -405,7 +396,7 @@ class WorkerExecutor:
             note = existing["note"]
             if type(note) is not int or note <= 0:
                 raise WorkerAdmissionError("slot_or_policy_invalid")
-            if "continue-note" in headers and str(note) != headers["continue-note"]:
+            if predecessor is not None and note != predecessor:
                 reason = "baseline_changed" if existing["base"] != base else "workspace_predecessor_mismatch"
                 raise WorkerAdmissionError(reason)
             previous = self.jobs / f"note-{note}" / "state.json"
@@ -428,8 +419,6 @@ class WorkerExecutor:
                 if (prior.source_project_id, prior.source_branch) != (current.source_project_id, current.source_branch):
                     raise WorkerAdmissionError("baseline_changed")
                 if binding is None:
-                    if "continue-note" in headers:
-                        raise ValueError("explicit continuation requires verified prior evidence")
                     self.verify_current_checkout()
                     adopted = True
                 else:
@@ -449,7 +438,7 @@ class WorkerExecutor:
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
                 raise WorkerAdmissionError("prior_evidence_unverified") from None
             previous_base = prior.head_sha if prior.head_sha != base else None
-        elif "continue-note" in headers:
+        elif predecessor is not None:
             raise WorkerAdmissionError("unknown_workspace_ancestry")
         elif self.src is not None and any(self.src.iterdir()):
             try:
@@ -457,14 +446,7 @@ class WorkerExecutor:
                 adopted = True
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
                 raise WorkerAdmissionError("unknown_workspace_ancestry") from None
-        elif context_data.get("workspace_predecessor"):
-            raise WorkerAdmissionError("unknown_workspace_ancestry")
-        mode = headers.get("compute-mode", "temporary")
-        if mode not in MODES or self.temporary_only and mode != "temporary":
-            raise ValueError("unsupported compute lifecycle")
-        adapter = headers.get("agent-adapter", self.default_adapter)
-        if adapter not in self.adapters:
-            raise WorkerAdmissionError("backend_not_authorized")
+        adapter = self.default_adapter
         session = context_data.get("discussion_session")
         if adopted or not session or session.get("previous_adapter") != adapter or not session.get("session"):
             session = None
@@ -486,7 +468,7 @@ class WorkerExecutor:
             spec["merge_request"] = {"source_project_id": mr.source_project_id, "source_branch": mr.source_branch,
                                      "head_sha": base, "base_sha": mr.base_sha, "start_sha": mr.start_sha,
                                      "target_branch": mr.target_branch}
-        return spec, mode
+        return spec, "temporary"
 
     def verify_current_checkout(self):
         """Validate a quiet checkout against GitLab when older local evidence is incomplete."""
@@ -544,7 +526,7 @@ class WorkerExecutor:
 
     def execute(self, context):
         task = context.task
-        self.query_only = json.loads(task.body)["current_goal"].splitlines()[:1] == ["workspace: none"]
+        self.query_only = self.baseline.mr.without_checkout(json.loads(task.body)["current_goal"])
         self.identity = WorkspaceIdentity(task.project_id, task.noteable_type, task.noteable_iid)
         if self.identity.noteable_type != "MergeRequest":
             return ExecutionResult(status=ExecutionStatus.FAILED, error="Worker currently supports MR workspaces")

@@ -263,7 +263,7 @@ class Site(BaseHTTPRequestHandler):
         delta = {"role": "assistant"}
         reason = "stop"
         publish = "ACCEPT_PUBLICATION" in goal
-        proposed = any("pending_verified_workspace" in str(row.get("content")) for row in messages
+        proposed = any("pending_publication_proposal" in str(row.get("content")) for row in messages
                        if row.get("role") == "tool")
         keep = "ACCEPT_KEEP" in goal
         write = "Create an issue titled " + issue_title in goal

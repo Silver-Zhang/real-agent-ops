@@ -84,7 +84,7 @@ sudo journalctl -u real-agent-control.service -u real-agent-runtime.service --si
 
 GitLab 确认 MR 合并或关闭后，Agent 取消在途任务，确认执行进程停止后自动清理本机检出、OpenCode 会话、执行日志和 `build/`。本机未提交的改动和未推送的提交也随检出删除。历史任务的待复核状态留在任务库，未确认的回复停止重送。Control 保留评论 ID、已确认的回复 ID、发布回执和已交付结果的路径。GitLab 讨论里的提问和回复可继续查阅。日常定时任务补查遗漏事件。
 
-已结束的 MR 清理完成后仍可接受新评论。定期巡检跳过有排队、运行或正在发送回复的 MR，下次巡检再回收临时材料。只需读 GitLab 讨论或 CI 日志时，可在评论首行写 `workspace: none`，省去检出。
+已结束的 MR 可以继续接受新评论，Agent 直接通过 GitLab 工具回答。定期巡检跳过有排队、运行或正在发送回复的 MR，下次巡检再回收临时材料。
 
 启用 `real-agent-retention.timer` 后，systemd 按站点的 `control.retention_calendar` 运行巡检。上线前用不带项目参数的 `--dry-run` 核对全站范围。
 

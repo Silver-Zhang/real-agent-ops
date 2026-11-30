@@ -12,7 +12,7 @@ import os
 import subprocess
 import threading
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from .deployment import SITE
@@ -21,7 +21,7 @@ from . import evidence
 from .gitlab import GitLabError
 from .job_tools import recover_edits
 from .local_runtime import TERMINAL, _write_json
-from .publication import PublicationRefused, check_scope, confirm_interrupted, publish
+from .publication import Publication, PublicationRefused, confirm_interrupted, confirms_publication, publish
 from .storage import TASK_START_RESERVE_BYTES, StorageBudget, StorageExceeded, available_storage
 from .store import Store, Task
 from .worker_baseline import WorkerBaseline
@@ -74,7 +74,7 @@ class TaskManager:
     def __init__(self, root, projects, runtime_client, executor_factory, *, worker_workspace=True, agent_commit=None,
                  max_workers=SITE["resources"]["worker_policy"]["max_workers"],
                  max_timeout=SITE["resources"]["worker_policy"]["executor_timeout_seconds"], launcher=None, gitlab=None,
-                 repo_cache_root=None, task_store=None):
+                 repo_cache_root=None, task_store=None, bot_username=SITE["gitlab"]["bot_username"]):
         self.root, self.projects, self.client, self.factory = Path(root), projects, runtime_client, executor_factory
         self.agent_commit = agent_commit
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -92,6 +92,7 @@ class TaskManager:
         self.max_timeout = max_timeout
         self.launcher, self.gitlab = launcher, gitlab
         self.task_store = task_store
+        self.bot_username = bot_username
         self.blocked_workspaces = set()
         self.poisoned = False
         try:
@@ -265,7 +266,9 @@ class TaskManager:
             raise MaterialsExpired(state)
         try:
             task = state["request"]["task"]
-            if state.get("query_logs") and task["body"].splitlines()[:1] == ["workspace: none"]:
+            if state.get("publication_approval"):
+                return {}, b""
+            if state.get("query_logs"):
                 if state["query_logs"] != query_logs(directory):
                     raise ValueError("query logs changed")
                 return {}, b""
@@ -305,35 +308,81 @@ class TaskManager:
             _write_json(directory / "state.json", state)
             raise ValueError("frozen evidence verification failed") from None
 
-    def finish_publication(self, active, source, directory, task, result, context):
+    def propose_publication(self, state, active, baseline, result, context):
         request = getattr(active.executor, "publication", None)
-        if request is None or task["mode"] != "live" or result.status is not ExecutionStatus.SUCCEEDED:
+        if request is None or active.canceling.is_set():
             return result
-        with self.lock:
-            if active.canceling.is_set() or active.cleanup_uncertain:
-                return result
-            active.publishing = True
-        try:
-            if not result.metadata.get("workspace_verified") or self.gitlab is None:
-                raise PublicationRefused("publication scope or Worker evidence could not be verified")
-            if context.expired():
-                raise PublicationRefused("task deadline reached before publication")
-            check_scope(task["body"], *request)
-            receipt = publish(self.gitlab, source, directory, task, *request)
-        except PublicationRefused as exc:
-            receipt = {"status": "failed", "reason": str(exc)}
-        except (GitLabError, OSError, ValueError, KeyError, subprocess.SubprocessError):
-            receipt = {"status": "failed", "reason": "GitLab publication unavailable; check the task record"}
-        if receipt["status"] == "published":
-            header = f"已推送 `{receipt['branch']}`，提交 `{receipt['commit']}`。"
-            if "draft_mr" in receipt:
-                header += f" [Draft MR]({receipt['draft_mr']})"
-        elif receipt["status"] == "partial":
-            header = f"已推送 `{receipt['branch']}`，提交 `{receipt['commit']}`。Draft MR 创建结果待核对。"
-        else:
-            header = "发布未完成。 " + receipt["reason"]
+        if self.gitlab is None or context.expired() or not result.metadata.get("workspace_verified"):
+            return replace(result, body=result.body + "\n\n源码发布提案未能核验，请重新提出发布请求。")
+        mode, plan = request
+        state["publication_proposal"] = {"mode": mode, **asdict(plan)}
+        destination = (f"更新当前 MR 的源分支 `{baseline.source_branch}`" if mode == "source"
+                       else f"创建指向 `{baseline.source_branch}` 的独立 Draft MR（{plan.title}）")
+        files = "\n".join(f"    {json.dumps(name, ensure_ascii=False)}" for name in plan.files)
+        header = (f"**待确认源码发布**\n\n将{destination}，基线 `{baseline.head_sha}`。\n\n{files}"
+                  f"\n\n核对后，请原发起人在本讨论 @{self.bot_username} 回复同意发布。")
         return replace(result, body=header + "\n\n" + result.body,
-                       metadata={**result.metadata, "publication": receipt})
+                       metadata={**result.metadata, "publication_proposal": True})
+
+    def approve_publication(self, active, baseline, directory, task, state):
+        """Publish only the frozen files disclosed in the last delivered proposal."""
+        status = "failed"
+        receipt = {}
+        try:
+            pending = self.task_store.latest_discussion_reply(task)
+            if (pending is None or pending.author_id != task["author_id"] or pending.state != "replied"
+                    or not json.loads(pending.result_json or "{}").get("publication_proposal")):
+                raise PublicationRefused("本讨论没有由你发起、可确认的最新发布提案。")
+            if not any(note.get("id") == pending.reply_note_id and note.get("body") == pending.reply_body
+                       for note in self.gitlab.discussion(pending)):
+                raise PublicationRefused("原讨论里的发布提案已变化，请重新生成。")
+            original = self.status(pending.note_id)
+            if (baseline.closed or original["request"]["baseline"] != state["request"]["baseline"]
+                    or original.get("evidence_source") != "worker"):
+                raise PublicationRefused("MR 已结束或源分支已变化，请重新生成发布提案。")
+            original_directory = self.directory(pending.note_id)
+            self.verify_artifact(original_directory, original)
+            payload = original["publication_proposal"]
+            mode = payload["mode"]
+            plan = Publication.parse(**{**payload, "files": list(payload["files"])})
+            with self.lock:
+                if active.canceling.is_set():
+                    raise PublicationRefused("本次发布已取消。")
+                if original.get("publication_consumed_by"):
+                    raise PublicationRefused("这份发布提案已经处理，请核对原讨论中的结果。")
+                active.publishing = True
+                original["publication_consumed_by"] = task["note_id"]
+                _write_json(original_directory / "state.json", original)
+                state["publication_approval"] = pending.note_id
+                _write_json(directory / "state.json", state)
+            source = WorkerBaseline(self.repo_cache, self.repo_cache.repo_path(baseline.cache_project_id), baseline)
+            receipt = publish(self.gitlab, source, directory, task, mode, plan, patch_directory=original_directory)
+            status = receipt["status"]
+            body = f"已推送 `{receipt['branch']}`，提交 `{receipt['commit']}`。"
+            if "draft_mr" in receipt:
+                body += f" [Draft MR]({receipt['draft_mr']})"
+            elif status == "partial":
+                body += " Draft MR 创建结果待核对。"
+        except PublicationRefused as exc:
+            body = "发布未完成。 " + str(exc)
+        except (GitLabError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            body = "发布未完成。请核对已保存的发布提案和任务记录。"
+        with self.lock:
+            result = ExecutionResult(body=body, metadata={
+                "history_source": "publication", "evidence_verified": True,
+                "publication": receipt or {"status": status},
+            })
+            # No source checkout was opened for the approval itself.
+            state.update(status="completed", result=encode_result(result))
+            state.setdefault("publication_approval", True)
+            _write_json(directory / "state.json", state)
+            if status in ("published", "partial"):
+                (directory / "PUBLICATION-REVIEW.json").unlink()
+                evidence.sync_directory(directory)
+            elif self.requires_review(directory, completed=True):
+                self.restrict_workspace(active.workspace)
+            del self.active_tasks[task["note_id"]]
+        return state["result"]
 
     def restrict_workspace(self, key):
         if self.repo_cache is None or key is None:
@@ -375,8 +424,7 @@ class TaskManager:
 
     def reinitialize_missing_workspace(self, identity, task, previous_note):
         if (self.task_store is None or self.launcher is None or self.gitlab is None
-                or identity.noteable_type != "MergeRequest"
-                or any(line.startswith("continue-note: ") for line in task["body"].splitlines())):
+                or identity.noteable_type != "MergeRequest"):
             return False
         key = f"{identity.project_id}-mr-{identity.iid}"
         try:
@@ -473,8 +521,11 @@ class TaskManager:
                 state["source_profile"] = profile
             _write_json(directory / "state.json", state)
             active = self.active_tasks[task["note_id"]] = ActiveTask(identity.key)
+        if (self.repo_cache is not None and self.task_store is not None and self.gitlab is not None
+                and task["mode"] == "live" and confirms_publication(task["body"], self.bot_username)):
+            return self.approve_publication(active, baseline, directory, task, state)
         result = ExecutionResult(status=ExecutionStatus.FAILED, error="broker preparation failed")
-        query_only = self.repo_cache is not None and task["body"].splitlines()[:1] == ["workspace: none"]
+        query_only = self.repo_cache is not None and baseline.without_checkout(task["body"])
         admitted = time.monotonic()
         source = self.manager
         workspace = None
@@ -619,7 +670,7 @@ class TaskManager:
                                            "cleanup_blocked": blocked})
                 _write_json(directory / "EVIDENCE-REVIEW.json", {"reason": state["artifact_error"]})
             if self.repo_cache is not None and not blocked and result.status is ExecutionStatus.SUCCEEDED:
-                result = self.finish_publication(active, source, directory, task, result, context)
+                result = self.propose_publication(state, active, baseline, result, context)
             with self.lock:
                 # Cancellation may have failed after execute() returned but
                 # before finalization acquired this lock. Never lose that latch.
@@ -638,9 +689,6 @@ class TaskManager:
                 if workspace_confirmed:
                     active.executor.publish_workspace()
                 _write_json(directory / "state.json", state)
-                if result.metadata.get("publication", {}).get("status") in ("published", "partial"):
-                    (directory / "PUBLICATION-REVIEW.json").unlink()
-                    evidence.sync_directory(directory)
                 if workspace_confirmed and (directory / "WORKSPACE-REVIEW.json").exists():
                     (directory / "WORKSPACE-REVIEW.json").unlink()
                     evidence.sync_directory(directory)

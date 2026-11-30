@@ -554,8 +554,10 @@ printf 'plain response from workspace %s' "$(pwd)"
                  "gcc -fopenmp /workspace/omp.c -o /build/omp && OMP_NUM_THREADS=2 /build/omp && touch /build/passed'"),
         ])
         settings = self.provider_settings(first)
+        adapter = "opencode"
         backend = self.broker(lambda m, r: WorkerExecutor(m, self.client, r, launcher, settings,
-                                                         adapters=("opencode", "fixture-cli")), worker_workspace=True)
+                                                         default_adapter=adapter, adapters=(adapter,)),
+                              worker_workspace=True)
         request = self.request()
         request["timeout"] = 90
         request["task"]["body"] = "Use native tools on this synthetic fixture."
@@ -581,7 +583,8 @@ printf 'plain response from workspace %s' "$(pwd)"
         original_main = changed.read_bytes()
         request = self.request(2)
         request["timeout"] = 90
-        request["task"]["body"] = "agent-adapter: fixture-cli\nContinue this synthetic workspace."
+        adapter = "fixture-cli"
+        request["task"]["body"] = "Continue this synthetic workspace."
         result = backend.execute(request)
         self.assertEqual(result["status"], "succeeded", (result, [
             path.read_text()[-10000:] for path in backend.directory(request["task"]["note_id"]).glob("agent.*")]))

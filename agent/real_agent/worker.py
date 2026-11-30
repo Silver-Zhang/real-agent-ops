@@ -381,8 +381,10 @@ def _with_duration(result: ExecutionResult, elapsed_ms: int) -> ExecutionResult:
 
 def _result_json(result: ExecutionResult) -> str:
     value = result.as_dict()
-    if result.metadata.get("history_source") == "gitlab-query":
-        value["history_source"] = "gitlab-query"
+    if result.metadata.get("history_source") in ("gitlab-query", "publication"):
+        value["history_source"] = result.metadata["history_source"]
+    if result.metadata.get("publication_proposal"):
+        value["publication_proposal"] = result.metadata["publication_proposal"]
     if result.metadata.get("kept_results"):
         value["kept_results"] = result.metadata["kept_results"]
     if "publication" in result.metadata:

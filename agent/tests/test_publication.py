@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 
 from real_agent.gitlab import GitLabClient
-from real_agent.publication import Publication, PublicationRefused, check_scope, confirm_interrupted, publish
+from real_agent.publication import Publication, PublicationRefused, confirm_interrupted, confirms_publication, publish
 from real_agent.worker_baseline import WorkerBaseline
 from real_agent.workspace import GitRepositoryCache, MergeRequestBaseline, WorkspaceIdentity
 from tests.gitsupport import Origin, git
@@ -67,11 +67,11 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.writes, [])
 
     def test_scope_and_recovery_after_a_successful_push_without_receipt(self):
-        plan = Publication.parse(mode="source", message="edit", files=["test[1].py"])
-        for denied in ("post a review", 'publish-source: ["other"]', 'publish-draft: ["test[1].py"]'):
-            with self.assertRaises(PublicationRefused):
-                check_scope(denied, "source", plan)
-        check_scope('publish-source: ["test[1].py"]\n@real-agent publish this file', "source", plan)
+        for denied in ("post a review", "不要发布", "请勿推送", "> 同意发布",
+                       "是否同意发布？", "确认发布，但只推一个文件", "确认发布\n追加其他文件"):
+            self.assertFalse(confirms_publication(denied, "real-agent"), denied)
+        for approval in ("@real-agent 我同意发布。", "可以，直接推送", "I approve this publication"):
+            self.assertTrue(confirms_publication(approval, "real-agent"), approval)
         published = self.run_publish()
         intent = json.loads((self.root / "PUBLICATION-REVIEW.json").read_text())
         def confirmed():
