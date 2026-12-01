@@ -101,4 +101,17 @@ python3 -m real_agent.retention --retry-keep --project 98 --mr 889
 
 结果保存完成后即可回收原文件。保存中断时 Runtime 保留选中的文件并在启动时重试。也可排除磁盘空间或权限问题后执行 `--retry-keep`，成功时返回路径并更新原任务回执。
 
-发布切换与历史发布清理分开安排。常态保留当前版和上一可用版。先核对 `deployment/previous`、`pending`、在用进程、后续构建引用的 Worker RootFS 及运维归档中的保留记录。独立检出和旧任务的源码证据随兼容版保留。共享对象仍有 MR 使用时保持原 pack。最后一个工作区释放后解除这份 pack 的保护，Git 可按正常维护周期重打包。为兼容回退保留的基线引用继续有效。
+独立检出和旧任务的源码证据随兼容版保留。共享对象仍有 MR 使用时保持原 pack。最后一个工作区释放后解除这份 pack 的保护，Git 可按正常维护周期重打包。为兼容回退保留的基线引用继续有效。
+
+### 历史发布清理
+
+部署成功后自动清理 `<release_home>/releases/` 内清单有效、无引用的历史发布。现役版、登记回退点、Worker 底座、已有 Runtime 容器和在用进程引用的发布目录继续保留。出现中断检查点时先完成恢复，再清理。
+
+首次清理或重试时，使用自动部署实际传入的 Worker 底座。对其他仍在使用的发布或构建输入可重复传 `--keep`。下例使用 [部署预览](deployment.md#预览变更) 中的路径。第一条命令只列出处理范围，第二条执行清理。
+
+```bash
+sudo real-agent-deploy prune "$base" --keep "$opencode"
+sudo real-agent-deploy prune "$base" --keep "$opencode" --apply
+```
+
+清理范围限于按完整提交号命名且通过清单检查的发布目录。接收目录、工作区、构建、计算结果和共享 Git 对象按各自流程处理。
