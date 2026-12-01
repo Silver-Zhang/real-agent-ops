@@ -9,7 +9,7 @@ workflow:
       variables:
         RA_CI_RUNNER_TAG: real-agent-protected-release
 
-stages: [test, rehearsal, release]
+stages: [test, rehearsal, release, deploy]
 
 variables:
   GIT_STRATEGY: clone
@@ -126,3 +126,27 @@ release-archive:
     name: "real-agent-$CI_COMMIT_SHA"
     expire_in: 90 days
     paths: [agent.tar, SHA256SUMS, RELEASE_COMMIT]
+
+deploy-production:
+  extends: .runner-vm
+  stage: deploy
+  interruptible: false
+  timeout: 12m
+  environment: production
+  needs:
+    - job: release-archive
+      artifacts: true
+  rules:
+    - if: '$CI_PROJECT_PATH == "thu-real/real-agent-ops" && $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+  script:
+    - |
+      set +x
+      set -eu
+      set -o pipefail
+      sha256sum -c SHA256SUMS
+      test "$(cat RELEASE_COMMIT)" = "$CI_COMMIT_SHA"
+      read -r digest _ < SHA256SUMS
+      {
+        printf '%s\n' apply "$CI_COMMIT_SHA" "$digest" "$CI_JOB_TOKEN"
+        cat agent.tar
+      } | ssh -T -F "$HOME/.ssh/real-agent-deploy.conf" real-agent-production
