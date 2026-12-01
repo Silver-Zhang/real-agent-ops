@@ -51,6 +51,25 @@ def visible_text(reply):
                    if not line.startswith(PROGRESS_PREFIX)).strip("\n")
 
 
+def reply_body(texts, terminal):
+    if terminal.strip():
+        # The terminal may repeat one streamed block or aggregate the last message.
+        for separator in ("", "\n", "\n\n"):
+            end = len(terminal)
+            for index in range(len(texts) - 1, -1, -1):
+                block = texts[index]
+                if not terminal.endswith(block, 0, end):
+                    break
+                end -= len(block)
+                if end == 0:
+                    return "\n\n".join([*texts[:index], terminal])
+                if not terminal.endswith(separator, 0, end):
+                    break
+                end -= len(separator)
+        texts = [*texts, terminal]
+    return "\n\n".join(texts)
+
+
 class ClaudeCodeBackend:
     def __init__(self, model=None, *, gitlab_write=False):
         self.model = model
@@ -129,18 +148,24 @@ class ClaudeCodeBackend:
         allowed = ["Bash", "Read", "Edit", "Write", "Glob", "Grep"]
         token = credentials / "gitlab-mcp-token"
         if token.is_file():
-            env["RA_CLAUDE_GITLAB_TOKEN"] = read_credential(token)
             tools = GITLAB_READ_TOOLS + GITLAB_WRITE_TOOLS if self.gitlab_write else GITLAB_READ_TOOLS
             allowed.extend(f"mcp__gitlab__{tool}" for tool in tools)
             if not self.gitlab_write:
                 argv.extend(["--disallowedTools", ",".join(f"mcp__gitlab__{tool}" for tool in GITLAB_WRITE_TOOLS)])
-            argv.extend(["--mcp-config", json.dumps({"mcpServers": {"gitlab": {
+            server = {
                 "type": "http", "url": os.environ["RA_GITLAB_BASE_URL"] + "/api/v4/mcp",
                 "headers": {
-                    "Authorization": "Bearer ${RA_CLAUDE_GITLAB_TOKEN}",
+                    "Authorization": "Bearer " + read_credential(token),
                     "X-Gitlab-Enabled-Mcp-Server-Tools": ",".join(tools),
                 },
-            }}})])
+            }
+            # The Worker reclaims its private /tmp at task exit. Keep the static
+            # header in a mode-0600 file, outside argv and the Bash environment.
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir="/tmp", suffix=".json", delete=False
+            ) as mcp:
+                json.dump({"mcpServers": {"gitlab": server}}, mcp)
+            argv.extend(["--mcp-config", mcp.name])
         argv.extend(["--allowedTools", ",".join(allowed)])
         if session is not None:
             argv.extend(["--resume", str(self._session_path(session, env))])
@@ -154,22 +179,35 @@ class ClaudeCodeBackend:
             for line in lines:
                 if not line.strip() or line.startswith("RA_WORKER "):
                     continue
-                event = json.loads(line)
-                if not isinstance(event, dict) or result is not None:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    if line.lstrip().startswith("{"):
+                        return "", None
+                    continue
+                if not isinstance(event, dict):
+                    return "", None
+                kind = event.get("type")
+                current = event.get("session_id")
+                if current is None and kind == "rate_limit_event":
+                    continue
+                if result is not None:
                     return "", None
                 if event.get("parent_tool_use_id") is not None:
                     continue
-                current = event.get("session_id")
                 if not cls.valid_session(current) or session not in (None, current):
                     return "", None
                 session = current
-                if event.get("type") == "assistant":
-                    for block in event["message"]["content"]:
+                if kind == "assistant":
+                    content = event["message"]["content"]
+                    if not isinstance(content, list):
+                        return "", None
+                    for block in content:
                         if block.get("type") == "text":
                             text = visible_text(block["text"])
                             if text.strip():
                                 texts.append(text)
-                elif event.get("type") == "result":
+                elif kind == "result":
                     result = event
         if result is None:
             raise IncompleteReply("\n\n".join(texts))
@@ -178,11 +216,7 @@ class ClaudeCodeBackend:
         reply = result.get("result", "")
         if not isinstance(reply, str):
             return "", None
-        reply = visible_text(reply)
-        # In stream-json the terminal result repeats the last text block.
-        if reply.strip() and (not texts or reply != texts[-1]):
-            texts.append(reply)
-        body = "\n\n".join(texts)
+        body = reply_body(texts, visible_text(reply))
         if result.get("stop_reason") not in ("end_turn", "stop_sequence"):
             raise IncompleteReply(body)
         return body, session

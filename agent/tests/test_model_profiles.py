@@ -66,6 +66,28 @@ class OpenCodeModelProfilesTests(unittest.TestCase):
             result = parse_settings(json.dumps(request), self.site)
             self.assertEqual(result["projects"]["42"]["model_profile"], name)
 
+    def test_model_settings_reject_mistyped_values_and_whitespace(self):
+        self.agent["claude_code"] = {
+            "binary": "/opt/fixtures/claude", "endpoint": "https://model.invalid/anthropic",
+            "model": "flash-fixture", "output_tokens": 2048,
+        }
+        for backend in ("opencode", "claude_code"):
+            for key, invalid in (("model", 123), ("model", "a b"), ("endpoint", 123),
+                                 ("endpoint", "https://model.invalid/v1 bad"),
+                                 ("endpoint", "https://model.invalid/v1\n"), ("credential", 123)):
+                with self.subTest(backend=backend, key=key, value=invalid):
+                    candidate = copy.deepcopy(self.site)
+                    candidate["agent"][backend][key] = invalid
+                    with self.assertRaisesRegex(ValueError, "endpoint or model|credential filename"):
+                        values(candidate)
+
+    def test_named_profile_credential_id_must_fit_the_filesystem(self):
+        self.open_code["profiles"]["review"]["credential"] = "k" * (255 - len("opencode-"))
+        values(self.site)
+        self.open_code["profiles"]["review"]["credential"] += "k"
+        with self.assertRaisesRegex(ValueError, "credential filename or identifier is too long"):
+            values(self.site)
+
     def test_claude_credentials_are_loaded_only_when_configured(self):
         self.assertEqual(values(self.site)["CLAUDE_BINARY"], "")
         self.assertNotIn("claude-api-key", model_credential_names(self.agent))

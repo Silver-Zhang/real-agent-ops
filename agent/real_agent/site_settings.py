@@ -32,6 +32,7 @@ PATH_KEYS = (
 )
 BACKEND_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 CREDENTIAL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+CREDENTIAL_NAME_MAX_BYTES = 255
 OPENCODE_EFFORTS = {
     "openai-compatible": ("none", "minimal", "low", "medium", "high", "xhigh", "max"),
     "openai": ("none", "minimal", "low", "medium", "high", "xhigh"),
@@ -287,18 +288,32 @@ def opencode_profiles(agent, timeout):
     return result
 
 
+def validate_model_connection(config, backend):
+    endpoint, model = config["endpoint"], config["model"]
+    if any(not isinstance(value, str) or not value or any(char.isspace() for char in value)
+           for value in (endpoint, model)):
+        raise ValueError(f"invalid {backend} endpoint or model")
+    try:
+        url = urlsplit(endpoint)
+        valid = (url.scheme == "https" and url.hostname and url.username is None
+                 and url.port != 0 and not url.query and not url.fragment)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError(f"invalid {backend} endpoint or model")
+    if "credential" in config:
+        credential = config["credential"]
+        if not isinstance(credential, str) or not CREDENTIAL_NAME.fullmatch(credential):
+            raise ValueError(f"invalid {backend} credential filename")
+
+
 def validate_opencode_model(provider):
-    if "credential" in provider and not CREDENTIAL_NAME.fullmatch(provider["credential"]):
-        raise ValueError("invalid OpenCode credential filename")
-    endpoint = urlsplit(provider["endpoint"])
-    if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
-            or endpoint.port == 0 or endpoint.query or endpoint.fragment or not provider["model"].strip()):
-        raise ValueError("invalid OpenCode provider endpoint or model")
+    validate_model_connection(provider, "OpenCode")
     if (any(type(provider[key]) is not int for key in ("output_tokens", "context_tokens"))
             or not 0 < provider["output_tokens"] <= provider["context_tokens"]):
         raise ValueError("invalid OpenCode model token limits")
     driver = provider.get("provider", "openai-compatible")
-    if driver not in OPENCODE_EFFORTS:
+    if not isinstance(driver, str) or driver not in OPENCODE_EFFORTS:
         raise ValueError("unsupported OpenCode provider")
     if "effort" in provider and provider["effort"] not in OPENCODE_EFFORTS[driver]:
         raise ValueError("unsupported OpenCode effort for the configured provider")
@@ -326,19 +341,17 @@ def validate_agent(agent):
         check_keys("agent.claude_code", claude, ("binary", "endpoint", "model", "output_tokens"),
                    ("credential", "effort"))
         binary = claude["binary"]
-        if (not re.fullmatch(r"(?:/[A-Za-z0-9_.-]+)+", binary)
+        if (not isinstance(binary, str) or not re.fullmatch(r"(?:/[A-Za-z0-9_.-]+)+", binary)
                 or {".", ".."}.intersection(binary.split("/"))):
             raise ValueError("invalid Claude Code binary path")
-        if not CREDENTIAL_NAME.fullmatch(claude.get("credential", "claude-api-key")):
-            raise ValueError("invalid Claude Code credential filename")
-        endpoint = urlsplit(claude["endpoint"])
-        if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
-                or endpoint.port == 0 or endpoint.query or endpoint.fragment or not claude["model"].strip()):
-            raise ValueError("invalid Claude Code endpoint or model")
+        validate_model_connection(claude, "Claude Code")
         if type(claude["output_tokens"]) is not int or claude["output_tokens"] <= 0:
             raise ValueError("invalid Claude Code output token limit")
         if "effort" in claude and claude["effort"] not in ("low", "medium", "high", "xhigh", "max"):
             raise ValueError("invalid Claude Code effort")
+    if any(max(len(name), len(filename)) > CREDENTIAL_NAME_MAX_BYTES
+           for name, filename in model_credential_names(agent).items()):
+        raise ValueError("model credential filename or identifier is too long")
 
 
 # Resource names carry their unit through validation, Docker, and systemd.

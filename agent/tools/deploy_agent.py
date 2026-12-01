@@ -314,6 +314,23 @@ class Deployment:
         self.install_policy(metadata["worker_policy"], metadata["backend_paths"])
         return release
 
+    def check_rollback_backends(self, release, metadata):
+        settings = self.settings()
+        snapshot = release / "deployment.toml"
+        agent = read_site(snapshot)["agent"] if snapshot.is_file() else {}
+        backends = set(metadata["backend_paths"])
+        require(backends <= settings["backends"].keys(),
+                f"restore the recorded Worker backend registrations in {self.worker_settings} before rollback")
+        if "claude_code" in agent and (release / "worker-root/opt/real-agent/claude").is_file():
+            backends.add("claude-code")
+        default = agent.get("backend", settings.get("backend", "opencode"))
+        require(default in backends, f"rollback target {release.name} lacks its default Worker backend {default}")
+        for project, registration in settings["projects"].items():
+            backend = registration.get("backend", default)
+            require(backend in backends,
+                    f"rollback target {release.name} does not support backend {backend} for project {project}; "
+                    f"restore that project's backend in {self.worker_settings} before rollback")
+
     def release_inputs(self, release):
         sources = self.files(release)
         require(all(source.is_file() and not source.is_symlink() for source in sources.values()),
@@ -539,6 +556,7 @@ class Deployment:
                     print("Restored configuration before interrupted initial deployment")
                     return
                 verify_release(wanted)
+                self.check_rollback_backends(wanted, meta)
                 self.quiescent()
                 receipts = self.receipts()
                 self.stop()
@@ -557,6 +575,8 @@ class Deployment:
             verify_release(wanted)
             if target is not None:
                 self.release_inputs(target)
+            else:
+                self.check_rollback_backends(wanted, prior)
             if not self.installed():
                 require(target is not None, "no active installation to roll back")
                 self.bootstrap(target, pending)

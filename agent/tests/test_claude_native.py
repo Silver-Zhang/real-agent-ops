@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -40,10 +41,17 @@ class ClaudeResponseTests(unittest.TestCase):
             output = Path(area) / "response.jsonl"
 
             def parse(*events):
-                output.write_text("".join(json.dumps(event) + "\n" for event in events))
+                output.write_text("".join((event if isinstance(event, str) else json.dumps(event)) + "\n"
+                                          for event in events))
                 return ClaudeCodeBackend.response(output, session)
 
             self.assertEqual(parse(answer, terminal), ("已核对", session))
+            rate_limit = {"type": "rate_limit_event"}
+            self.assertEqual(parse("[notice] fixture", rate_limit, answer, terminal, "notice"), ("已核对", session))
+            self.assertEqual(parse('{"type":', answer, terminal), ("", None))
+            self.assertEqual(parse({"type": "system"}, answer, terminal), ("", None))
+            foreign_session = "11223344-abcd-4def-8000-0123456789ab"
+            self.assertEqual(parse({**rate_limit, "session_id": foreign_session}, answer, terminal), ("", None))
             with self.assertRaises(IncompleteReply) as interrupted:
                 parse(answer)
             self.assertEqual(interrupted.exception.body, "已核对")
@@ -53,6 +61,25 @@ class ClaudeResponseTests(unittest.TestCase):
             self.assertEqual(parse(answer, terminal, answer), ("", None))
             self.assertEqual(parse(answer, terminal, terminal), ("", None))
             self.assertEqual(parse(answer, {**terminal, "session_id": "1" * 36}), ("", None))
+
+    def test_aggregate_terminal_preserves_earlier_paragraph_and_markdown(self):
+        session = "12345678-abcd-4def-8000-0123456789ab"
+        earlier = "先核对结果。"
+        last_blocks = ("已核对。", "```text\nfixture verified\n```")
+        messages = [
+            {"type": "assistant", "session_id": session,
+             "message": {"content": [text_block(block) for block in blocks]}}
+            for blocks in [(earlier,), last_blocks]
+        ]
+        with tempfile.TemporaryDirectory() as area:
+            output = Path(area) / "response.jsonl"
+            for separator in ("\n", "\n\n"):
+                with self.subTest(separator=separator):
+                    final = separator.join(last_blocks)
+                    terminal = {"type": "result", "session_id": session, "result": final,
+                                "subtype": "success", "is_error": False, "stop_reason": "end_turn"}
+                    output.write_text("".join(json.dumps(event) + "\n" for event in [*messages, terminal]))
+                    self.assertEqual(ClaudeCodeBackend.response(output, session), (earlier + "\n\n" + final, session))
 
 
 def loopback_only():
@@ -103,6 +130,7 @@ class NativeClaudeTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {
             "HOME": str(home), "PATH": "/usr/bin:/bin", "CREDENTIALS_DIRECTORY": str(credentials),
             "RA_CLAUDE": str(self.binary), "TMPDIR": str(root),
+            "RA_CLAUDE_GITLAB_TOKEN": "fixture-unused-inherited-mcp-key",
             "ANTHROPIC_API_KEY": "fixture-unused-inherited-key",
             "ANTHROPIC_BASE_URL": "http://127.0.0.1:1",
         }, clear=True))
@@ -123,6 +151,11 @@ class NativeClaudeTests(unittest.TestCase):
         self.assertNotIn(API_KEY, json.dumps(argv))
         self.assertNotIn(MCP_KEY, json.dumps(argv))
         self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertNotIn("RA_CLAUDE_GITLAB_TOKEN", env)
+        self.assertNotIn(MCP_KEY, json.dumps(env))
+        if "--mcp-config" in argv:
+            config = Path(argv[argv.index("--mcp-config") + 1])
+            self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
         timer = shutil.which("time") if self.timings else None
         if timer:
             rss = self.output.with_suffix(".rss")
@@ -211,19 +244,19 @@ class NativeClaudeTests(unittest.TestCase):
     def test_native_tool_loop_preserves_reply_paragraphs(self):
         source = self.workspace / "fixture.txt"
         source.write_text(SOURCE + "\n", encoding="utf-8")
-        first, final = "我会核对夹具。", "已核实。"
+        first, final, detail = "我会核对夹具。", "已核实。", "```text\nfixture verified\n```"
 
         def script(body):
             messages = json.dumps(body["messages"])
             if "tool_result" in messages:
-                return [text_block(final if SOURCE in messages else "read failed")]
+                return [text_block(final), text_block(detail)] if SOURCE in messages else [text_block("read failed")]
             return [text_block(first + "\n<!-- ra-progress --> private progress"),
                     tool_block("Read", {"file_path": str(source)})]
 
         backend, provider = self.start(script)
         result = self.invoke(backend, provider, "Explain the finding, verify the fixture, and finish.")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(backend.response(self.output)[0], first + "\n\n" + final)
+        self.assertEqual(backend.response(self.output)[0], "\n\n".join((first, final, detail)))
 
     def test_native_gitlab_mcp_read_and_write_policy(self):
         from real_agent.agent_backend import GITLAB_READ_TOOLS, GITLAB_WRITE_TOOLS
@@ -231,10 +264,18 @@ class NativeClaudeTests(unittest.TestCase):
         for write, action in ((False, "get_pipeline"), (True, "save_work_item")):
             with self.subTest(write=write):
                 def script(body):
-                    messages = json.dumps(body["messages"])
-                    if "tool_result" in messages:
-                        return [text_block("MCP verified." if "gitlab-fixture-result-" + action in messages
+                    results = [block for message in body["messages"] if isinstance(message["content"], list)
+                               for block in message["content"] if block.get("type") == "tool_result"]
+                    if not results:
+                        return [tool_block("Bash", {
+                            "command": 'test "${RA_CLAUDE_GITLAB_TOKEN+x}" != x && printf fixture-shell-clean',
+                            "description": "Verify the fixture shell has no GitLab token variable",
+                        })]
+                    if len(results) > 1:
+                        return [text_block("MCP verified." if "gitlab-fixture-result-" + action in json.dumps(results[-1])
                                            else "MCP call failed.")]
+                    if results[0].get("is_error") or "fixture-shell-clean" not in json.dumps(results[0]):
+                        return [text_block("Fixture shell inherited a GitLab token variable.")]
                     if any(tool["name"] == "mcp__gitlab__" + action for tool in body.get("tools", ())):
                         return [tool_block("mcp__gitlab__" + action, {"project_id": "496"})]
                     return [text_block("MCP tool missing.")]
@@ -255,6 +296,33 @@ class NativeClaudeTests(unittest.TestCase):
                 provided = {tool["name"] for _, body, _, _ in provider.requests for tool in body.get("tools", ())}
                 self.assertIn("mcp__gitlab__get_pipeline", provided)
                 self.assertEqual("mcp__gitlab__save_work_item" in provided, write)
+
+    def test_native_gitlab_auth_rejection_does_not_replay_write(self):
+        def script(body):
+            results = [block for message in body["messages"] if isinstance(message["content"], list)
+                       for block in message["content"] if block.get("type") == "tool_result"]
+            if results:
+                return [text_block("GitLab rejected the fixture write." if results[-1].get("is_error")
+                                   else "Expected a rejection.")]
+            return [tool_block("mcp__gitlab__save_work_item", {"project_id": "496"})]
+
+        for status in (401, 403):
+            with self.subTest(status=status):
+                backend, provider = self.start(script, gitlab_write=True, mcp=True)
+                mcp = provider.mcp
+
+                def reject(body, allowed):
+                    if body.get("method") == "tools/call":
+                        return status, {"error": "fixture GitLab authorization failure"}
+                    return mcp(body, allowed)
+
+                with mock.patch.object(provider, "mcp", reject):
+                    result = self.invoke(backend, provider, "Try the fixture MCP write once.")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = [body["params"]["name"] for body, _, _ in provider.mcp_requests
+                         if body.get("method") == "tools/call"]
+                self.assertEqual(calls, ["save_work_item"])
+                self.assertEqual(backend.response(self.output)[0], "GitLab rejected the fixture write.")
 
     def test_native_gitlab_mcp_lost_write_response_allows_readback_without_replay(self):
         project = {"project_id": "496"}

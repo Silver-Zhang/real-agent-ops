@@ -1,4 +1,6 @@
+from contextlib import redirect_stdout
 import hashlib
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -10,6 +12,27 @@ from tools import show_config
 
 
 class PublicConfigurationTests(unittest.TestCase):
+    def test_reports_commit_of_the_running_control_release(self):
+        commit = "2" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            release = Path(tmp) / commit
+            release.mkdir()
+            marker = release / "RELEASE_COMMIT"
+            marker.write_text(commit + "\n", encoding="ascii")
+            env = {"RA_SITE_PROFILE": str(release / "deployment.toml"), "RA_EXECUTOR": "worker"}
+            with patch.object(show_config, "RELEASE", release), patch("sys.argv", ["show_config.py"]), \
+                    patch.object(show_config.control, "control_environment", return_value=env) as running, \
+                    patch.object(show_config.control, "read_site"), patch.object(show_config.control.Config, "from_env"), \
+                    patch.object(show_config, "report", return_value={}) as render, redirect_stdout(io.StringIO()) as out:
+                show_config.main()
+                running.assert_called_once_with(release=release)
+                self.assertEqual(json.loads(out.getvalue())["release_commit"], commit)
+                render.reset_mock()
+                marker.write_text("3" * 40 + "\n", encoding="ascii")
+                with self.assertRaises(SystemExit):
+                    show_config.main()
+                render.assert_not_called()
+
     def test_effective_site_registration_and_installed_adapters(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

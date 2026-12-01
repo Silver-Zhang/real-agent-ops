@@ -248,9 +248,11 @@ class Site(BaseHTTPRequestHandler):
         evidence = any(row.get("role") == "tool" and error in row.get("content", "") for row in messages)
         goal = messages[0].get("content", "") if messages and messages[0].get("role") == "user" else ""
         context = {}
+        history = []
         if isinstance(goal, str) and goal.startswith("{"):
             prompt = json.loads(goal)
             goal, context = prompt["current_goal"], prompt.get("gitlab_context", {})
+            history = prompt.get("previous_notes", [])
         goal = str(goal)
         build = "ACCEPT_COMPILE" in goal
         expected = "29" if "ACCEPT_COMPILE_29" in goal else "17"
@@ -272,6 +274,10 @@ class Site(BaseHTTPRequestHandler):
         lost_title = next((title for title in (lost_issue_title, unconfirmed_issue_title) if title in goal), None)
         if "ACCEPT_COMMAND_REPLY" in goal:
             delta["content"] = "Run the fixture command:\n\n```sh\n/workspace/bin/check --version\n```"
+        elif "ACCEPT_CLAUDE_RETURN" in goal and has_tool:
+            assert [item["note_id"] for item in history] == [1509, 1510], history
+            assert "Claude Worker verified" in history[-1]["response"], history
+            delta["content"] = "OpenCode preserved Claude discussion"
         elif "Read the attached input and return it" in goal and has_tool:
             assert input_attachment in goal and context["project_id"] == "496"
             observations = [row["content"] for row in messages if row.get("role") == "tool"]
@@ -405,8 +411,8 @@ class Site(BaseHTTPRequestHandler):
         key = "fixture-claude-key"
         authorized = self.headers.get("x-api-key") == key or self.headers.get("Authorization") == "Bearer " + key
         if not authorized or key.encode() in raw or mcp_token.encode() in raw or payload.get("model") != "claude-sonnet-4-6":
-            error = {"type": "authentication_error", "message": "Invalid Claude fixture request"}
-            return self.reply({"type": "error", "error": error}, 403)
+            auth_error = {"type": "authentication_error", "message": "Invalid Claude fixture request"}
+            return self.reply({"type": "error", "error": auth_error}, 403)
         messages = payload.get("messages", [])
         parts = [part for message in messages for part in message.get("content", []) if isinstance(part, dict)]
         used = {part["name"] for part in parts if part["type"] == "tool_use"}
@@ -416,8 +422,11 @@ class Site(BaseHTTPRequestHandler):
         result = "Claude VM source verified"
         compute = Path("/fixture/compute").is_dir()
         mcp = '"mcp_enabled" = true' in Path("/fixture/candidate.toml").read_text()
-        if "ACCEPT_CLAUDE_WORKER" not in json.dumps(messages):
+        conversation = json.dumps(messages)
+        if "ACCEPT_CLAUDE_WORKER" not in conversation:
             block = text_block("Claude fixture expects the Worker acceptance goal")
+        elif "Verified CI trace: " + error not in conversation:
+            block = text_block("Claude fixture could not verify OpenCode discussion history")
         elif "Read" not in used:
             block = tool_block("Read", {"file_path": source})
         elif "synthetic source" not in observed:

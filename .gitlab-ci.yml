@@ -43,6 +43,7 @@ test:
       test "$(id -u)" -ne 0
       test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
       : "${RA_TEST_OPENCODE_BIN:?configure the locked OpenCode binary path on the disposable Runner}"
+      : "${RA_TEST_CLAUDE_BIN:?configure the locked Claude Code binary path on the disposable Runner}"
       expected=$(python3 -c 'import json; print(json.load(open("agent/real_agent/opencode.lock.json"))["binary_sha256"])')
       printf '%s  %s\n' "$expected" "$RA_TEST_OPENCODE_BIN" | sha256sum -c -
       scratch="/tmp/ra-ci-oci.$CI_JOB_ID"
@@ -50,7 +51,14 @@ test:
       RA_TEST_OCI_ROOT=$(TMPDIR="$scratch" bash agent/tools/oci_fixture.sh)
       export RA_TEST_OCI_ROOT
       cd agent
-      python3 -B -m unittest discover -s tests -t . -v
+      env -u RA_TEST_CLAUDE_BIN python3 -B -m unittest discover -s tests -t . -v
+      bwrap --unshare-all --die-with-parent --clearenv \
+        --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+        --dev /dev --proc /proc --tmpfs /tmp \
+        --ro-bind "$CI_PROJECT_DIR/deployment.toml" /deployment.toml --ro-bind "$CI_PROJECT_DIR/agent" /agent \
+        --ro-bind "$RA_TEST_CLAUDE_BIN" /opt/claude \
+        --setenv PATH /usr/bin:/bin --setenv HOME /tmp --setenv RA_TEST_CLAUDE_BIN /opt/claude \
+        --chdir /agent python3 -B -m unittest -v tests.test_claude_native
   after_script:
     - |
       set -eu
@@ -86,20 +94,23 @@ release-smoke:
         - agent/deploy/**/*
         - agent/tests/rehearse_deployment_vm.sh
         - agent/tests/site_fixture.py
+        - agent/tests/fixtures/claude_provider.py
         - agent/tests/fixtures/deployment-vm/**/*
   script:
     - |
       set -eu
       : "${RA_TEST_COMPUTE_DIR:?configure the offline compute fixture on the release Runner}"
+      : "${RA_TEST_CLAUDE_BIN:?configure the locked Claude Code binary path on the release Runner}"
       scratch="/tmp/ra-ci-smoke.$CI_JOB_ID"
       mkdir -m 700 "$scratch"
       mkdir .ci-rehearsal
       git archive --format=tar --output="$scratch/agent.tar" "$CI_COMMIT_SHA" deployment.toml agent/real_agent agent/tools agent/deploy
       (cd "$scratch" && sha256sum agent.tar > SHA256SUMS)
       RA_TEST_CANDIDATE_ARCHIVE="$scratch/agent.tar" RA_TEST_VM_CONSOLE="$CI_PROJECT_DIR/.ci-rehearsal/console.log" \
-        TMPDIR="$scratch" bash agent/tests/rehearse_deployment_vm.sh
+        RA_TEST_CLAUDE_BIN="$RA_TEST_CLAUDE_BIN" TMPDIR="$scratch" bash agent/tests/rehearse_deployment_vm.sh
       read -r expected _ < "$scratch/SHA256SUMS"
       grep -Eq "^RA_REHEARSAL_CANDIDATE_SHA256=$expected[[:space:]]*$" .ci-rehearsal/console.log
+      grep -Eq '^RA_REHEARSAL_CLAUDE_WORKER=ok[[:space:]]*$' .ci-rehearsal/console.log
       rm -f .ci-rehearsal/console.log
       mv "$scratch"/{agent.tar,SHA256SUMS} .ci-rehearsal/
   after_script:

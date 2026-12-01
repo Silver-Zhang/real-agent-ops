@@ -126,8 +126,12 @@ def main():
         profile = RELEASE / "deployment.toml"
         if env.get("RA_SITE_PROFILE") != str(profile) or env.get("RA_EXECUTOR") != "worker":
             raise ValueError("Control is not using this release snapshot")
+        commit = (RELEASE / "RELEASE_COMMIT").read_text(encoding="ascii").strip()
+        if commit != RELEASE.name or not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise ValueError("active release directory and commit do not match")
         site = control.read_site(profile)
         output = report(profile, site, control.Config.from_env(env))
+        output["release_commit"] = commit
         print(json.dumps(output, ensure_ascii=False, indent=2, sort_keys=True))
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
         # Parser errors can contain the rejected value, including a private URL.

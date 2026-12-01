@@ -147,10 +147,12 @@ check() {
     test -S "$RUNTIME_SOCKET"
     python3 -B "$root/tools/show_config.py" | python3 -I -B -c '
 import json, sys
-release, socket, gitlab_socket = sys.argv[1:]
+release, socket, gitlab_socket, stage = sys.argv[1:]
 raw = sys.stdin.read()
 data = json.loads(raw)
 assert data["profile"] == release + "/deployment.toml"
+if stage == "two":
+    assert data["release_commit"] == release.rsplit("/", 1)[1]
 assert data["effective"]["docker_socket"] == socket
 project = data["projects"]["496"]
 assert project["enabled"] and project["path"] == "lab/fixture" and project["backend"] == "opencode"
@@ -160,7 +162,7 @@ if "claude_code" in data["deployment"]["agent"]:
 # The fixture socket path contains the synthetic token name as a directory component.
 public = raw.replace(gitlab_socket, "")
 assert all(secret not in public for secret in ("fixture-webhook", "fixture-gitlab", "fixture-model", "fixture-claude-key"))
-' "$root" "$DOCKER_SOCKET" "$GITLAB_SOCKET"
+' "$root" "$DOCKER_SOCKET" "$GITLAB_SOCKET" "$1"
     systemctl is-active real-agent-control real-agent-runtime real-agent-worker-launch.socket
     if [[ -f "$root/units/real-agent-worker-reply.socket" ]]; then
         systemctl is-active real-agent-worker-reply.socket
@@ -219,6 +221,9 @@ if note == 117:
 if sys.argv[4] == "claude":
     prompt = "@real-agent ACCEPT_CLAUDE_WORKER"
     expected = "Claude Worker verified"
+if sys.argv[4] == "opencode-return":
+    prompt = "@real-agent ACCEPT_CLAUDE_RETURN"
+    expected = "OpenCode preserved Claude discussion"
 if note in (104, 105):
     prompt += f" NETWORK_PARALLEL_{note}"
     expected += f" ({note})"
@@ -318,6 +323,17 @@ assert json.load(request.urlopen(req,timeout=5))["notes"] == notes
 print(f"RA_REHEARSAL_NOTE={note} reply={reply}", flush=True)
 PY
 }
+select_fixture_backend() {
+    python3 - "$CONFIG_DIR/worker.json" "$1" <<'PY'
+import json, sys
+from pathlib import Path
+
+config = Path(sys.argv[1])
+data = json.loads(config.read_text())
+data["projects"]["496"]["backend"] = sys.argv[2]
+config.write_text(json.dumps(data))
+PY
+}
 # Modern releases use these files. The legacy release reads its model key from control.env.
 install -d -m 0700 "$CONFIG_DIR/credentials"
 (umask 077; printf '%s\n' fixture-direct-key > "$CONFIG_DIR/credentials/test-model")
@@ -391,18 +407,10 @@ bash "$active/tools/prepare.sh" project 496 --traversal-acl
 echo RA_REHEARSAL_UPGRADE=ok
 if [[ -f /fixture/claude ]]; then
     cmp /fixture/claude "$active/worker-root/opt/real-agent/claude"
-    # Select Claude for one synthetic MR, then restore OpenCode for the remaining scenarios.
-    worker_config=$CONFIG_DIR/worker.json
-    cp "$worker_config" /run/ra-fixture-worker-opencode.json
-    python3 - "$worker_config" <<'PY'
-import json, sys
-from pathlib import Path
-
-config = Path(sys.argv[1])
-data = json.loads(config.read_text())
-data["projects"]["496"]["backend"] = "claude-code"
-config.write_text(json.dumps(data))
-PY
+    note 1509 6 normal 1510
+    claude_workspace="$WORKER_WORKSPACES/496/mr-6/repo"
+    runuser -u "$WORKER_USER" -- sh -c 'cd "$1"; printf staged > local.txt; git add local.txt; printf dirty >> local.txt' sh "$claude_workspace"
+    select_fixture_backend claude-code
     systemctl restart real-agent-control
     curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "$HEALTH_URL" >/dev/null
     note 1510 6 claude
@@ -413,9 +421,15 @@ PY
     if [[ -n ${mcp_token:-} ]]; then
         test -f /var/lib/ra-fixture/claude-mcp-observed
     fi
-    cat /run/ra-fixture-worker-opencode.json > "$worker_config"
+    select_fixture_backend opencode
     systemctl restart real-agent-control
     curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "$HEALTH_URL" >/dev/null
+    note 1511 6 opencode-return 1510
+    for task in 1510 1511; do
+        grep -Eq '^RA_WORKER .*"stage":"AGENT_STARTED".*"resumed":false' "$CONTROL_STATE/tasks/jobs/note-$task/agent.stderr.log"
+    done
+    test "$(cat "$claude_workspace/local.txt")" = stageddirty
+    test "$(runuser -u "$WORKER_USER" -- git -C "$claude_workspace" show :local.txt)" = staged
     echo RA_REHEARSAL_CLAUDE_WORKER=ok
 fi
 if [[ -n ${mcp_token:-} ]]; then
@@ -656,8 +670,32 @@ MERGE
     echo RA_REHEARSAL_RETENTION=ok
 fi
 real-agent-deploy dispatch all
+if [[ -f /fixture/claude ]]; then
+    select_fixture_backend claude-code
+    systemctl restart real-agent-control
+    curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "$HEALTH_URL" >/dev/null
+    control_pid=$(systemctl show real-agent-control -p MainPID --value)
+    if real-agent-deploy rollback > /run/claude-rollback.log 2>&1; then
+        echo 'rollback with a project using Claude unexpectedly passed'
+        exit 1
+    fi
+    grep -F "rollback target $first does not support backend claude-code for project 496" /run/claude-rollback.log
+    test "$(systemctl show real-agent-control -p MainPID --value)" = "$control_pid"
+    test "$(systemctl show real-agent-control -p WorkingDirectory --value)" = "$RELEASES/$candidate"
+    curl -fsS "$HEALTH_URL" >/dev/null
+    select_fixture_backend opencode
+    echo RA_REHEARSAL_CLAUDE_ROLLBACK_PREFLIGHT=ok
+fi
 real-agent-deploy rollback
 check one
+if [[ -f /fixture/claude ]]; then
+    printf '%s\n' 'Claude VM source verified' | cmp - "$claude_workspace/README.md"
+    test "$(cat "$claude_workspace/local.txt")" = stageddirty
+    test "$(runuser -u "$WORKER_USER" -- git -C "$claude_workspace" show :local.txt)" = staged
+    if [[ -d /fixture/compute ]]; then
+        cmp "$claude_workspace/README.md" "$RUNTIME_ENVIRONMENTS/496/mr-6/build/claude-result"
+    fi
+fi
 if [[ -d /fixture/compute ]]; then
     test "$(cat "$result")" = 29
     test "$(cat "$retry_result")" = 29
@@ -683,7 +721,7 @@ from uuid import UUID
 
 with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3?mode=ro", uri=True) as db:
     rows = db.execute("SELECT note_id, reply_note_id FROM tasks ORDER BY reply_note_id").fetchall()
-    notes = [101, 1510] if Path("/fixture/claude").is_file() else [101]
+    notes = [101, 1509, 1510, 1511] if Path("/fixture/claude").is_file() else [101]
     def add_parallel(first, second):
         pair = [note for note, _ in rows[len(notes):len(notes) + 2]]
         assert set(pair) == {first, second}, pair
