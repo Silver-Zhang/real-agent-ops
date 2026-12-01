@@ -8,7 +8,7 @@ import signal
 import subprocess
 import time
 
-from .agent_backend import backend_for
+from .agent_backend import backend_for, native_backend
 
 
 WORKER_TIMEOUT_EXIT = 124
@@ -86,8 +86,9 @@ def run_agent(spec, deadline):
                if key in spec}
     remaining(deadline)
     argv, env = backend.launch(session)
-    if name == "opencode" and session and not backend.session_exists(argv[0], session, env, remaining(deadline)):
-        argv = argv[:-2]  # The adapter appends --session and its ID.
+    if (session and native_backend(name, spec.get("model"))
+            and not backend.session_exists(argv[0], session, env, remaining(deadline))):
+        argv, env = backend.launch(None)
         session = None
         context["session_restarted"] = "The native session is missing. Use the available discussion history."
     prompt = json.dumps({**context, "previous_notes": history, "current_goal": spec["goal"]},

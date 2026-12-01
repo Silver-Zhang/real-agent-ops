@@ -2,6 +2,7 @@
 # Create a synthetic OCI image in an isolated local store using installed tools.
 # No registry, production image, software installation or service changes.
 set -euo pipefail
+umask 022
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/ra-oci.XXXXXXXX")
 cleanup_on_failure() {
     local result=$?

@@ -61,6 +61,17 @@ cp -a /usr /opt/ra-base/
 cp -a /bin /sbin /lib /lib64 /opt/ra-base/
 cp -a /etc/ld.so.cache /opt/ra-base/etc/
 install -m 0555 /fixture/opencode /opt/opencode
+baseline_opencode=/opt/opencode
+if [[ -f /fixture/baseline-opencode ]]; then
+    baseline_opencode=/opt/baseline-opencode
+    install -m 0555 /fixture/baseline-opencode "$baseline_opencode"
+fi
+if [[ -f /fixture/claude && ! -f /fixture/fetch-locked-cli ]]; then
+    install -m 0555 /fixture/claude /opt/claude
+fi
+if [[ -f /fixture/baseline-claude ]]; then
+    install -m 0555 /fixture/baseline-claude /opt/baseline-claude
+fi
 gitlab_host=$(python3 -c 'import sys;from urllib.parse import urlsplit;print(urlsplit(sys.argv[1]).hostname)' "$GITLAB_URL")
 printf '%s %s\n' "${GITLAB_NETWORK%/*}" "$gitlab_host" >> /etc/hosts
 openssl req -x509 -nodes -days 2 -newkey rsa:2048 -subj "/CN=$gitlab_host" \
@@ -121,11 +132,41 @@ cp /fixture/archives/* "$RELEASE_HOME/incoming"/
 tar -xOf /fixture/archives/one.tar agent/tools/deploy_agent.py > /usr/local/sbin/real-agent-deploy
 chmod 0555 /usr/local/sbin/real-agent-deploy
 incoming="$RELEASE_HOME/incoming"
+if [[ -f /fixture/fetch-locked-cli ]]; then
+    install -d -m 0700 "$RELEASE_HOME/cli-cache"
+    for cli in opencode claude; do
+        if [[ -f /fixture/$cli ]]; then
+            cli_digest=$(sha256sum "/fixture/$cli" | cut -d ' ' -f 1)
+            install -m 0555 "/fixture/$cli" "$RELEASE_HOME/cli-cache/$cli-$cli_digest"
+        fi
+    done
+fi
+opencode_for() {
+    if [[ $1 == one ]]; then
+        printf '%s\n' "$baseline_opencode"
+    else
+        printf '%s\n' /opt/opencode
+    fi
+}
+run_deploy() {
+    local variant=$1
+    shift
+    if [[ $variant != one && -f /fixture/fetch-locked-cli ]]; then
+        if [[ $1 == plan ]]; then
+            shift
+            real-agent-deploy plan --locked-cli "$@" "$baseline_opencode"
+        else
+            RA_FETCH_LOCKED_CLI=1 real-agent-deploy "$@" "$baseline_opencode"
+        fi
+    else
+        real-agent-deploy "$@" "$(opencode_for "$variant")"
+    fi
+}
 apply() {
     file=$incoming/$1.tar
     read -r commit < "$incoming/$1.sha"
     digest=$(sha256sum "$file" | cut -d ' ' -f 1)
-    real-agent-deploy apply "$file" "$digest" "$commit" /opt/ra-base /opt/opencode
+    run_deploy "$1" apply "$file" "$digest" "$commit" /opt/ra-base
 }
 check() {
     read -r expected < "$incoming/$1.sha"
@@ -133,6 +174,7 @@ check() {
     test "$(systemctl show real-agent-control -p WorkingDirectory --value)" = "$root"
     test "$(systemctl show real-agent-runtime -p WorkingDirectory --value)" = "$root"
     test "$(systemctl show 'real-agent-worker@496-mr\x2d1.service' -p RootDirectory --value)" = "$root/worker-root"
+    cmp "$(opencode_for "$1")" "$root/worker-root/opt/real-agent/opencode"
     cmp <(tar -xOf "$incoming/$1.tar" agent/deploy/worker/Agent.md) "$root/worker-root/opt/real-agent/share/AGENTS.md"
     cmp <(tar -xOf "$incoming/$1.tar" agent/deploy/worker/skills/gitlab-job-diagnosis/SKILL.md) \
         "$root/worker-root/opt/real-agent/share/skills/gitlab-job-diagnosis/SKILL.md"
@@ -144,18 +186,22 @@ check() {
     test -S "$RUNTIME_SOCKET"
     python3 -B "$root/tools/show_config.py" | python3 -I -B -c '
 import json, sys
-release, socket, gitlab_socket = sys.argv[1:]
+release, socket, gitlab_socket, stage = sys.argv[1:]
 raw = sys.stdin.read()
 data = json.loads(raw)
 assert data["profile"] == release + "/deployment.toml"
+if stage == "two":
+    assert data["release_commit"] == release.rsplit("/", 1)[1]
 assert data["effective"]["docker_socket"] == socket
 project = data["projects"]["496"]
 assert project["enabled"] and project["path"] == "lab/fixture" and project["backend"] == "opencode"
 assert data["backends"]["opencode"]["verified"]
+if "claude_code" in data["deployment"]["agent"]:
+    assert data["backends"]["claude-code"]["verified"]
 # The fixture socket path contains the synthetic token name as a directory component.
 public = raw.replace(gitlab_socket, "")
-assert all(secret not in public for secret in ("fixture-webhook", "fixture-gitlab", "fixture-model"))
-' "$root" "$DOCKER_SOCKET" "$GITLAB_SOCKET"
+assert all(secret not in public for secret in ("fixture-webhook", "fixture-gitlab", "fixture-model", "fixture-claude-key"))
+' "$root" "$DOCKER_SOCKET" "$GITLAB_SOCKET" "$1"
     systemctl is-active real-agent-control real-agent-runtime real-agent-worker-launch.socket
     if [[ -f "$root/units/real-agent-worker-reply.socket" ]]; then
         systemctl is-active real-agent-worker-reply.socket
@@ -183,8 +229,12 @@ import json, os, signal, sqlite3, subprocess, sys, time
 from pathlib import Path
 from urllib import request
 note, iid = int(sys.argv[1]), int(sys.argv[3])
+simulated = sys.argv[4] == "dry-run"
 prompt = ("workspace: none\n" if sys.argv[4]=="query" else "") + "@real-agent diagnose the CI trace"
 expected = "fixture compiler failed at step 42"
+if simulated:
+    prompt = "workspace: none\n@real-agent ACCEPT_MCP_DRY_RUN"
+    expected = "Fixture GitLab dry-run credentials verified"
 if note in (114, 115, 116):
     prompt = prompt.replace("diagnose the CI trace", "ACCEPT_MCP_PARALLEL" if note in (115, 116) else "ACCEPT_MCP")
     expected = "fixture project 496 pipeline 10248 success"
@@ -211,6 +261,12 @@ if note == 123:
     expected = "> ```sh\n> /workspace/bin/check --version\n> ```"
 if note == 117:
     prompt += " ACCEPT_REVOKED_MCP"
+if sys.argv[4] == "claude":
+    prompt = "@real-agent ACCEPT_CLAUDE_WORKER"
+    expected = "Claude Worker verified"
+if sys.argv[4] == "opencode-return":
+    prompt = "@real-agent ACCEPT_CLAUDE_RETURN"
+    expected = "OpenCode preserved Claude discussion"
 if note in (104, 105):
     prompt += f" NETWORK_PARALLEL_{note}"
     expected += f" ({note})"
@@ -245,6 +301,13 @@ def send():
     return json.load(request.urlopen(request.Request(url, json.dumps(body).encode(), headers),timeout=10))
 response = send()
 assert response["status"]=="queued", response
+database = Path(os.environ["CONTROL_STATE"]) / "database" / "agent.sqlite3"
+if simulated:
+    # Fix the mode of only this queued fixture note, while dispatch is paused.
+    with sqlite3.connect(database) as db:
+        changed = db.execute("UPDATE tasks SET mode='dry_run' WHERE note_id=? AND state='queued'", (note,))
+        assert changed.rowcount == 1
+    subprocess.run(["real-agent-deploy", "dispatch", "all"], check=True)
 if sys.argv[4] == "crash":
     runtime_state = Path(os.environ["RUNTIME_STATE"]) / f"environments/496-mr-{iid}/environment.json"
     build = Path(os.environ["RUNTIME_ENVIRONMENTS"]) / f"496/mr-{iid}/build"
@@ -281,8 +344,14 @@ if sys.argv[4] == "crash":
     sys.exit(0)
 recovered = False
 for _ in range(90):
-    with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3?mode=ro",uri=True) as db:
-        state,reply,rejected=db.execute("SELECT state,reply_note_id,send_rejected FROM tasks WHERE note_id=?",(note,)).fetchone()
+    with sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True) as db:
+        state,reply,rejected,reply_body=db.execute(
+            "SELECT state,reply_note_id,send_rejected,reply_body FROM tasks WHERE note_id=?", (note,)).fetchone()
+    if simulated and state == "simulated":
+        assert reply is None and expected in reply_body, (reply, reply_body)
+        assert Path("/var/lib/ra-fixture/mcp-dry-run-read").is_file()
+        print("RA_REHEARSAL_MCP_DRY_RUN=ok", flush=True)
+        sys.exit(0)
     if state=="replied" or (sys.argv[4]=="keep-fault" and state=="failed" and reply):
         break
     if state == "failed" or (state == "needs_review" and note not in (114, 118)):
@@ -310,16 +379,35 @@ assert json.load(request.urlopen(req,timeout=5))["notes"] == notes
 print(f"RA_REHEARSAL_NOTE={note} reply={reply}", flush=True)
 PY
 }
+restart_control() {
+    systemctl restart real-agent-control
+    curl -fsS --retry 30 --retry-connrefused --retry-delay 1 --retry-max-time 30 --max-time 2 "$HEALTH_URL" >/dev/null
+}
+select_fixture_backend() {
+    python3 - "$CONFIG_DIR/worker.json" "$1" <<'PY'
+import json, sys
+from pathlib import Path
+
+config = Path(sys.argv[1])
+data = json.loads(config.read_text())
+data["projects"]["496"]["backend"] = sys.argv[2]
+config.write_text(json.dumps(data))
+PY
+}
 # Modern releases use these files. The legacy release reads its model key from control.env.
 install -d -m 0700 "$CONFIG_DIR/credentials"
 (umask 077; printf '%s\n' fixture-direct-key > "$CONFIG_DIR/credentials/test-model")
+if [[ -f /fixture/claude ]]; then
+    (umask 077; printf '%s\n' fixture-claude-key > "$CONFIG_DIR/credentials/test-claude")
+fi
 if grep -q '"mcp_enabled" = true' /fixture/candidate.toml; then
     mcp_token=$CONFIG_DIR/credentials/gitlab-mcp-token
     (umask 077; printf '%s\n' fixture-mcp-credential > "$mcp_token")
+    (umask 077; printf '%s\n' fixture-mcp-dry-run-credential > "$CONFIG_DIR/credentials/gitlab-mcp-dry-run-token")
 fi
 read -r first < "$incoming/one.sha"
 digest=$(sha256sum "$incoming/one.tar" | cut -d ' ' -f 1)
-real-agent-deploy plan "$incoming/one.tar" "$digest" "$first" /opt/ra-base /opt/opencode
+run_deploy one plan "$incoming/one.tar" "$digest" "$first" /opt/ra-base
 test ! -e "$RELEASES"
 apply one
 check one
@@ -337,14 +425,14 @@ read -r candidate < "$incoming/two.sha"
 digest=$(sha256sum "$incoming/two.tar" | cut -d ' ' -f 1)
 printf 'RA_REHEARSAL_CANDIDATE_SHA256=%s\n' "$digest"
 plan_candidate() {
-    real-agent-deploy plan "$incoming/two.tar" "$digest" "$candidate" /opt/ra-base /opt/opencode
+    run_deploy two plan "$incoming/two.tar" "$digest" "$candidate" /opt/ra-base
 }
 chmod 0644 "$CONFIG_DIR/credentials/test-model"
 if plan_candidate > /tmp/model-plan.log 2>&1; then
     echo 'model credential with mode 0644 unexpectedly passed'
     exit 1
 fi
-grep -q 'OpenCode model credential must be' /tmp/model-plan.log
+grep -q 'model credential must be' /tmp/model-plan.log
 chmod 0600 "$CONFIG_DIR/credentials/test-model"
 echo RA_REHEARSAL_MODEL_CREDENTIAL_CHECK=ok
 if [[ -n ${mcp_token:-} ]]; then
@@ -376,8 +464,40 @@ real-agent-deploy dispatch 496
 apply two
 check two
 active=$(systemctl show real-agent-control -p WorkingDirectory --value)
+if [[ -f /fixture/fetch-locked-cli ]]; then
+    if [[ -f /fixture/claude ]]; then
+        test ! -e /opt/claude
+        cmp /fixture/claude "$active/worker-root/opt/real-agent/claude"
+    fi
+    echo RA_REHEARSAL_MANAGED_CLI=ok
+fi
 bash "$active/tools/prepare.sh" project 496 --traversal-acl
 echo RA_REHEARSAL_UPGRADE=ok
+if [[ -f /fixture/claude ]]; then
+    cmp /fixture/claude "$active/worker-root/opt/real-agent/claude"
+    note 1509 6 normal 1510
+    claude_workspace="$WORKER_WORKSPACES/496/mr-6/repo"
+    runuser -u "$WORKER_USER" -- sh -c 'cd "$1"; printf staged > local.txt; git add local.txt; printf dirty >> local.txt' sh "$claude_workspace"
+    select_fixture_backend claude-code
+    restart_control
+    note 1510 6 claude
+    printf '%s\n' 'Claude VM source verified' | cmp - "$WORKER_WORKSPACES/496/mr-6/repo/README.md"
+    if [[ -d /fixture/compute ]]; then
+        printf '%s\n' 'Claude VM source verified' | cmp - "$RUNTIME_ENVIRONMENTS/496/mr-6/build/claude-result"
+    fi
+    if [[ -n ${mcp_token:-} ]]; then
+        test -f /var/lib/ra-fixture/claude-mcp-observed
+    fi
+    select_fixture_backend opencode
+    restart_control
+    note 1511 6 opencode-return 1510
+    for task in 1510 1511; do
+        grep -Eq '^RA_WORKER .*"stage":"AGENT_STARTED".*"resumed":false' "$CONTROL_STATE/tasks/jobs/note-$task/agent.stderr.log"
+    done
+    test "$(cat "$claude_workspace/local.txt")" = stageddirty
+    test "$(runuser -u "$WORKER_USER" -- git -C "$claude_workspace" show :local.txt)" = staged
+    echo RA_REHEARSAL_CLAUDE_WORKER=ok
+fi
 if [[ -n ${mcp_token:-} ]]; then
     systemctl is-active real-agent-worker-reply.socket
     [[ $(systemctl show real-agent-control.service -p LoadCredential --value) != *gitlab-mcp-token* ]]
@@ -429,6 +549,8 @@ CALLS
     grep -Fq 'GitLab MCP save_note returned reply' /tmp/reply-worker.journal
     echo RA_REHEARSAL_MCP_WORKER_DELIVERY=ok
     echo RA_REHEARSAL_MCP_TOKEN_ROTATION=ok
+    real-agent-deploy dispatch pause
+    note 127 2 dry-run
 fi
 real-agent-deploy dispatch pause
 note 102 &
@@ -616,8 +738,35 @@ MERGE
     echo RA_REHEARSAL_RETENTION=ok
 fi
 real-agent-deploy dispatch all
+if [[ -f /fixture/claude && ! -f /fixture/baseline-claude ]]; then
+    select_fixture_backend claude-code
+    restart_control
+    control_pid=$(systemctl show real-agent-control -p MainPID --value)
+    if real-agent-deploy rollback > /run/claude-rollback.log 2>&1; then
+        echo 'rollback with a project using Claude unexpectedly passed'
+        exit 1
+    fi
+    grep -F "rollback target $first does not support backend claude-code for project 496" /run/claude-rollback.log
+    test "$(systemctl show real-agent-control -p MainPID --value)" = "$control_pid"
+    test "$(systemctl show real-agent-control -p WorkingDirectory --value)" = "$RELEASES/$candidate"
+    curl -fsS "$HEALTH_URL" >/dev/null
+    select_fixture_backend opencode
+    echo RA_REHEARSAL_CLAUDE_ROLLBACK_PREFLIGHT=ok
+fi
 real-agent-deploy rollback
 check one
+if [[ -f /fixture/baseline-claude ]]; then
+    cmp /fixture/baseline-claude "$RELEASES/$first/worker-root/opt/real-agent/claude"
+    echo RA_REHEARSAL_CLAUDE_BINARY_ROLLBACK=ok
+fi
+if [[ -f /fixture/claude ]]; then
+    printf '%s\n' 'Claude VM source verified' | cmp - "$claude_workspace/README.md"
+    test "$(cat "$claude_workspace/local.txt")" = stageddirty
+    test "$(runuser -u "$WORKER_USER" -- git -C "$claude_workspace" show :local.txt)" = staged
+    if [[ -d /fixture/compute ]]; then
+        cmp "$claude_workspace/README.md" "$RUNTIME_ENVIRONMENTS/496/mr-6/build/claude-result"
+    fi
+fi
 if [[ -d /fixture/compute ]]; then
     test "$(cat "$result")" = 29
     test "$(cat "$retry_result")" = 29
@@ -639,16 +788,18 @@ fi
 python3 -B - <<'PY'
 import json, os, sqlite3
 from pathlib import Path
+from uuid import UUID
 
 with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3?mode=ro", uri=True) as db:
-    rows = db.execute("SELECT note_id, reply_note_id FROM tasks ORDER BY reply_note_id").fetchall()
-    notes = [101]
+    rows = db.execute("SELECT note_id, reply_note_id FROM tasks WHERE note_id != 127 ORDER BY reply_note_id").fetchall()
+    notes = [101, 1509, 1510, 1511] if Path("/fixture/claude").is_file() else [101]
     def add_parallel(first, second):
         pair = [note for note, _ in rows[len(notes):len(notes) + 2]]
         assert set(pair) == {first, second}, pair
         notes.extend(pair)
 
     if Path("/var/lib/ra-fixture/mcp-token-rotated").exists():
+        assert db.execute("SELECT state, reply_note_id FROM tasks WHERE note_id=127").fetchone() == ("simulated", None)
         notes.extend([114, 118, 117])
         add_parallel(115, 116)
         notes.extend([119, 120, 121, 122, 125, 123, 126])
@@ -661,6 +812,12 @@ with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3
         for n in (111, 112):
             receipt = json.loads(db.execute("SELECT result_json FROM tasks WHERE note_id=?", (n,)).fetchone()[0])
             assert receipt["kept_results"] == [f"results/496/mr-3/note-{n}/tally.csv"], receipt
+    if Path("/fixture/claude").is_file():
+        state = Path(os.environ["CONTROL_STATE"]) / "tasks/jobs/note-1510/state.json"
+        result = json.loads(state.read_text())["result"]
+        assert result["metadata"]["adapter"] == "claude-code", result
+        session = result["executor_session_id"]
+        assert str(UUID(session)) == session
     assert rows == [(note, 1000 + i) for i, note in enumerate(notes + [103])], rows
 PY
 if [[ -n ${mcp_token:-} ]]; then echo RA_REHEARSAL_MCP_ROLLBACK=ok; fi

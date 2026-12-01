@@ -2,15 +2,42 @@
 
 在 Agent 部署主机使用已审查的完整提交安装或升级 Agent。首次安装需先准备账号、配置和 Worker 底座。升级现有服务可从发布包开始。 [准备发布包](#准备发布包)
 
+## 版本标识
+
+以 Git 的完整提交号标识 REAL Agent 版本。同一个提交写入 CI 产物的 `RELEASE_COMMIT`、宿主发布目录名和运行中的配置报告。功能分支提交、合并后 `main` 的提交、Server 29 现役提交分别核对。Agent 回帖中的 MR 基线提交标识该轮使用的业务源码。
+
+从 Agent 主机读取运行版本和已安装的后端。
+
+```bash
+release=$(systemctl show real-agent-control.service -p WorkingDirectory --value)
+sudo python3 -B "$release/tools/show_config.py"
+```
+
+报告中的 `release_commit` 是当前 Control 发布提交，`backends` 显示 CLI 的锁定版本与摘要。旧版可通过 `cat "$release/RELEASE_COMMIT"` 核对发布提交。CLI 升级更改对应锁文件，以同一候选归档验收和切换。站点配置一并随发布生成快照，准备好模型配置和凭据后再首次暂存该提交。 [后端版本锁与配置](agent-configuration.md#升级-cli-和增加后端)
+
 ## Server 29 自动发布
 
 项目的 `main` 仅通过 MR 更新，并要求流水线成功。默认分支的受保护 Runner 通过回归和演练后，把同一流水线的 `release-archive` 交给 `deploy-production`。部署作业和 CI VM 上的测试串行执行。
 
 管理员把 `agent/tools/deploy_from_ci.py` 安装为宿主的 `/usr/local/sbin/real-agent-ci-deploy`，由 root 管理。Runner 的发布账号使用独立 SSH 密钥和已核验的宿主公钥，在 `~/.ssh/real-agent-deploy.conf` 中配置 `real-agent-production`。管理员在宿主为该密钥设置固定命令和 `restrict`，并只允许专用账号用 `sudo` 运行这条固定命令。固定参数依次为项目的 HTTPS Git 地址、已校验的 Worker 底座和独立存放的 OpenCode 二进制。
 
-首次验收从发布账号发送 `plan`、完整提交号、归档 SHA-256、空行，再追加 `agent.tar` 原始内容。预检只读取现役状态。正式作业以 `apply` 和短期 CI 作业令牌替换动作与空行。宿主使用令牌从 GitLab 核对当前 `main` 和归档内容，执行原有预检和切换。宿主有在途任务时限时等待。切换失败的恢复、健康和回执检查沿用部署工具。
+首次验收从发布账号发送 `plan`、完整提交号、归档 SHA-256、空行，再追加 `agent.tar` 原始内容。预检只读取现役状态，允许正式部署按锁下载的 CLI 尚未安装。正式作业以 `apply` 和短期 CI 作业令牌替换动作与空行。宿主使用令牌从 GitLab 核对当前 `main` 和归档内容，执行原有预检和切换。宿主有在途任务时限时等待。切换失败的恢复、健康和回执检查沿用部署工具。
 
-宿主部署工具或固定底座有变更时，管理员先核对并更新这些输入，再重试对应的发布作业。发布链接和运行版本可在 GitLab 的 production 环境记录中核对。
+宿主部署工具或固定底座有变更时，管理员在合并前从已审查的候选核对并更新这些输入，保留能启动当前版本的配置。如果发布作业因宿主工具不一致而停止，更新输入后核对 `main`，再重试对应提交的流水线。发布链接和运行版本可在 GitLab 的 production 环境记录中核对。
+
+## 定期检查 CLI 版本
+
+在项目的「构建 → 流水线计划」中为受保护的默认分支添加每周一次的计划。该计划由受保护 Runner 执行版本检查。有更新时，同一 CLI 和版本只创建一个 MR。关闭该 MR 可跳过这个版本，等后续版本发布。
+
+为 `cli-updates` 环境配置受保护、遮蔽的 `RA_CLI_UPDATE_TOKEN`。使用本项目 Developer 角色、`api` 范围的项目访问令牌，供检查作业创建分支提交和 MR。维护者按项目规则合并。计划所有者需有目标保护分支的合并权限。 [GitLab 定时流水线](https://docs.gitlab.com/ci/pipelines/schedules/) · [项目访问令牌](https://docs.gitlab.com/user/project/settings/project_access_tokens/)
+
+检查作业从官方 npm 注册表读取 OpenCode 和 Claude Code 的 `latest`，只接受正式版本号和高于当前锁的版本。它核对发布件完整性，提取 Linux x64 的单个可执行文件并计算 SHA-256。有更新才走正常 MR 回归和演练。正式发布时，宿主在验证当前 `main` 和归档后，按同一锁文件把二进制准备到 root 管理的 `<release_home>/cli-cache`，再安装到新发布目录。既有发布保留自己的可执行文件，回退时可以直接使用。
+
+启用前可从受保护 Runner 环境运行一次只读检查。它访问上游，输出版本差异并在指定缓存里准备候选。
+
+```bash
+python3 -B agent/tools/update_cli.py --dry-run --cache /path/to/cli-cache
+```
 
 ## 首次安装
 
@@ -21,7 +48,7 @@
 
 原先使用 JSON 或环境变量的主机，先将实际授权范围、模拟模式、模型端点和限额逐项核对到 TOML。历史授权列表与新配置同时存在且不一致时，Control 会拒绝启动。升级前按 `agent.opencode.credential` 在 `<paths.config_dir>/credentials/` 备好模型密钥。保留原版本所需的认证材料供回退。旧 `provider_max_calls = 0` 可直接升级，使用过非零次数上限的站点需先确认取消该上限并移除该项。[模型与密钥](agent-configuration.md#管理模型与密钥)
 
-部署预览会核对发布所需的 OpenCode 模型凭据。启用 GitLab MCP 时，还会检查站点专用的细粒度令牌，并列出发布包中的回帖 socket 和服务。验收选用已知项目中的一条流水线，确认 Agent 通过官方 MCP 读到 GitLab 返回的状态。[GitLab MCP 配置](agent-configuration.md#mcp)
+部署预览会核对已配置后端的模型凭据，并检查 Claude Code 二进制路径。启用 GitLab MCP 时，还会检查站点专用的细粒度令牌，并列出发布包中的回帖 socket 和服务。验收选用已知项目中的一条流水线，确认 Agent 通过官方 MCP 读到 GitLab 返回的状态。 [GitLab MCP 配置](agent-configuration.md#mcp)
 
 ## 准备发布包
 
@@ -109,5 +136,7 @@ sudo real-agent-deploy rollback
 ```
 
 正常回退读取 `<release_home>/deployment/previous/`。切换中断时优先使用 `pending/`。单独核对恢复到的提交，再按同一验收流程查服务和新评论。过程中继续使用当前任务库、回复回执、工作区和 build。已交付的 `results/` 独立保留。有结果正在保存时，先完成重试再切换。
+
+项目已选用 Claude Code 时，回退前核对目标发布支持的 Worker 后端。如果目标旧版只支持 OpenCode，工具会在停止服务前给出目标提交和需要处理的项目。把提示项目在 `worker.json` 中的 `backend` 恢复为目标版本支持的值，再重试回退。保留其他项目登记，回退后按恢复到的提交检查服务和任务回执。
 
 若回退点已清理，先在隔离环境验证候选旧版能读取当前数据库与证据，再按完整发布流程恢复兼容版本。旧 SQLite 副本可能缺少新增回执，直接覆盖会造成状态回退或重复回复。

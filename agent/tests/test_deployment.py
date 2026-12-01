@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -118,6 +119,32 @@ class DeploymentTests(unittest.TestCase):
         self.health.return_value.__enter__.return_value.status = 200
         self.addCleanup(health.stop)
 
+    def test_ci_plan_allows_missing_cli_seeds_without_staging(self):
+        args = SimpleNamespace(action="plan", locked_cli=False, archive=self.root / "release.tar", sha256="a" * 64,
+                               commit=self.new.name, worker_base=self.root / "base",
+                               opencode=self.root / "missing-opencode")
+        claude = {"binary": str(self.root / "missing-claude")}
+        with mock.patch.object(deploy.os, "geteuid", return_value=0), \
+             mock.patch.object(deploy, "parse_args", return_value=args), \
+             mock.patch.object(deploy, "Deployment", return_value=self.host), \
+             mock.patch.object(deploy, "read_site", return_value=self.host.site), \
+             mock.patch.object(deploy, "verify_archive"), \
+             mock.patch.object(deploy, "archive_worker_layout", return_value=(set(), False)), \
+             mock.patch.object(deploy, "check_credential"), \
+             mock.patch.object(deploy, "stage") as stage, \
+             mock.patch.dict(self.host.site["agent"], {"claude_code": claude}):
+            with mock.patch.dict(deploy.os.environ, {"RA_FETCH_LOCKED_CLI": "1"}, clear=True):
+                with self.assertRaisesRegex(deploy.DeploymentError, "configured CLI input"):
+                    deploy.main()
+            args.locked_cli = True
+            with mock.patch.dict(deploy.os.environ, {}, clear=True):
+                deploy.main()
+                args.opencode.mkdir()
+                with self.assertRaisesRegex(deploy.DeploymentError, "configured CLI input"):
+                    deploy.main()
+            stage.assert_not_called()
+        self.assertEqual(self.host.current(), self.old)
+
     def test_apply_and_rollback_restore_policy_preserving_new_projects(self):
         new_site = {**fixture_site(), "control_url": "http://127.0.0.1:18222"}
         write_profile(self.new / "deployment.toml", new_site)
@@ -207,10 +234,56 @@ class DeploymentTests(unittest.TestCase):
         pending = self.host.state / "pending"
         pending.mkdir()
         self.host.checkpoint(pending, self.old)
+        settings = self.host.settings()
+        settings["projects"]["496"]["backend"] = "claude-code"
+        self.host.worker_settings.write_text(json.dumps(settings))
+        with self.assertRaisesRegex(deploy.DeploymentError, "does not support backend claude-code for project 496"):
+            self.host.switch()
+        self.assertTrue(pending.exists())
+        self.assertFalse(any(action[0] == "stop" for action in self.host.actions))
+        del settings["projects"]["496"]["backend"]
+        self.host.worker_settings.write_text(json.dumps(settings))
         (self.host.systemd / deploy.CONTROL).unlink()
         self.host.switch()
         self.assertEqual(self.host.current(), self.old)
         self.assertFalse(pending.exists())
+
+    def test_rollback_checks_project_backend_before_stopping_services(self):
+        site = fixture_site()
+        site["agent"]["claude_code"] = {"binary": "/opt/claude", "endpoint": "https://models.example.test",
+                                        "model": "fixture", "output_tokens": 2048}
+        write_profile(self.new / "deployment.toml", site)
+        (self.new / "worker-root/opt/real-agent/claude").touch()
+        self.host.switch(self.new)
+        settings = self.host.settings()
+        settings["projects"]["496"]["backend"] = "claude-code"
+        settings["projects"]["441"] = {"path": "test/another-project", "backend": "opencode"}
+        self.host.worker_settings.write_text(json.dumps(settings))
+        self.host.actions.clear()
+        checkpoint = self.host.state / "previous/state.json"
+        previous = checkpoint.read_bytes()
+        with self.assertRaisesRegex(deploy.DeploymentError,
+                                   f"{self.old.name} does not support backend claude-code for project 496"):
+            self.host.switch()
+        self.assertFalse(any(action[0] == "stop" for action in self.host.actions))
+        self.assertTrue(self.host.active(deploy.CONTROL))
+        self.assertEqual(self.host.current(), self.new)
+        self.assertEqual(self.host.settings(), settings)
+        self.assertEqual(checkpoint.read_bytes(), previous)
+        self.assertFalse((self.host.state / "pending").exists())
+        del settings["projects"]["496"]["backend"]
+        self.host.worker_settings.write_text(json.dumps(settings))
+        self.host.switch()
+        self.assertEqual(self.host.current(), self.old)
+        self.assertEqual(self.host.receipts(), {(4, 5)})
+        self.assertEqual(self.host.settings()["projects"], settings["projects"])
+        # The new release remains a usable rollback point for a Claude project.
+        settings = self.host.settings()
+        settings["projects"]["496"]["backend"] = "claude-code"
+        self.host.worker_settings.write_text(json.dumps(settings))
+        self.host.switch()
+        self.assertEqual(self.host.current(), self.new)
+        self.assertEqual(self.host.settings()["projects"], settings["projects"])
 
     def test_first_start_failure_stops_reply_socket_before_removing_units(self):
         for destination in self.host.files(self.old):

@@ -81,9 +81,11 @@ if __name__ == "__main__":
         helper = Path(__file__).resolve().parents[1] / "real_agent/site_settings.py"
     trusted(helper)
     sys.path.insert(0, str(helper.parent))
-    from site_settings import GITLAB_MCP_CREDENTIAL, PROFILE as SITE_PROFILE, read_profile, values
+    from site_settings import (GITLAB_MCP_CREDENTIAL, GITLAB_MCP_DRY_RUN_CREDENTIAL, PROFILE as SITE_PROFILE,
+                               model_credential_names, read_profile, values)
 else:
-    from real_agent.site_settings import GITLAB_MCP_CREDENTIAL, PROFILE as SITE_PROFILE, read_profile, values
+    from real_agent.site_settings import (GITLAB_MCP_CREDENTIAL, GITLAB_MCP_DRY_RUN_CREDENTIAL,
+                                          PROFILE as SITE_PROFILE, model_credential_names, read_profile, values)
 
 
 def read_site(path):
@@ -314,6 +316,23 @@ class Deployment:
         self.install_policy(metadata["worker_policy"], metadata["backend_paths"])
         return release
 
+    def check_rollback_backends(self, release, metadata):
+        settings = self.settings()
+        snapshot = release / "deployment.toml"
+        agent = read_site(snapshot)["agent"] if snapshot.is_file() else {}
+        backends = set(metadata["backend_paths"])
+        require(backends <= settings["backends"].keys(),
+                f"restore the recorded Worker backend registrations in {self.worker_settings} before rollback")
+        if "claude_code" in agent and (release / "worker-root/opt/real-agent/claude").is_file():
+            backends.add("claude-code")
+        default = agent.get("backend", settings.get("backend", "opencode"))
+        require(default in backends, f"rollback target {release.name} lacks its default Worker backend {default}")
+        for project, registration in settings["projects"].items():
+            backend = registration.get("backend", default)
+            require(backend in backends,
+                    f"rollback target {release.name} does not support backend {backend} for project {project}; "
+                    f"restore that project's backend in {self.worker_settings} before rollback")
+
     def release_inputs(self, release):
         sources = self.files(release)
         require(all(source.is_file() and not source.is_symlink() for source in sources.values()),
@@ -539,6 +558,7 @@ class Deployment:
                     print("Restored configuration before interrupted initial deployment")
                     return
                 verify_release(wanted)
+                self.check_rollback_backends(wanted, meta)
                 self.quiescent()
                 receipts = self.receipts()
                 self.stop()
@@ -557,6 +577,8 @@ class Deployment:
             verify_release(wanted)
             if target is not None:
                 self.release_inputs(target)
+            else:
+                self.check_rollback_backends(wanted, prior)
             if not self.installed():
                 require(target is not None, "no active installation to roll back")
                 self.bootstrap(target, pending)
@@ -670,6 +692,8 @@ def parse_args():
     actions = parser.add_subparsers(dest="action", required=True)
     for name in ("plan", "apply"):
         action = actions.add_parser(name)
+        if name == "plan":
+            action.add_argument("--locked-cli", action="store_true", help="preview a release that resolves locked CLI inputs")
         action.add_argument("archive", type=Path)
         action.add_argument("sha256")
         action.add_argument("commit")
@@ -694,12 +718,20 @@ def main():
     verify_archive(args.archive, args.sha256, args.commit)
     unit_names, direct_model = archive_worker_layout(args.archive)
     if direct_model:
-        model = values(host.site, SITE_PROFILE)["MODEL_CREDENTIAL"]
-        check_credential(Path(model), "OpenCode model credential")
+        for filename in model_credential_names(host.site["agent"]).values():
+            check_credential(host.config / "credentials" / filename, "model credential")
     if host.site["gitlab"].get("mcp_enabled"):
         check_credential(host.config / GITLAB_MCP_CREDENTIAL, "GitLab MCP credential")
+    if host.site["gitlab"].get("mcp_dry_run_enabled"):
+        check_credential(host.config / GITLAB_MCP_DRY_RUN_CREDENTIAL, "GitLab MCP dry-run credential")
     trusted(args.worker_base)
-    trusted(args.opencode)
+    locked_cli = args.locked_cli if args.action == "plan" else os.environ.get("RA_FETCH_LOCKED_CLI") == "1"
+    binaries = [args.opencode]
+    if "claude_code" in host.site["agent"]:
+        binaries.append(Path(host.site["agent"]["claude_code"]["binary"]))
+    for binary in binaries:
+        if not locked_cli or binary.exists() or binary.is_symlink():
+            require(trusted(binary).is_file(), "configured CLI input is not a file")
     current = host.current().name if host.installed() else "fresh installation"
     print(f"Current {current}; requested {args.commit}")
     for destination in host.files(host.releases / args.commit, unit_names=unit_names):

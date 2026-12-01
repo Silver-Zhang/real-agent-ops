@@ -36,6 +36,26 @@ model = "deepseek-flash"                  # 提供方公布的模型标识
 credential = "model-api-key"              # 配置目录下 credentials/ 中的密钥文件名
 context_tokens = 1048576                  # 模型支持的上下文长度（token）
 output_tokens = 393216                    # 单次回复的输出上限（token）
+# provider = "openai-compatible"          # 可选 openai-compatible、openai、anthropic
+# effort = "high"                          # 按对应 provider 和上游模型的支持设置
+# default_profile = "review"               # 可选站点默认，省略时使用本节配置
+
+# [agent.opencode.profiles.review]
+# provider = "anthropic"
+# endpoint = "https://api.anthropic.com/v1"
+# model = "claude-sonnet-4-6"
+# credential = "review-api-key"
+# context_tokens = 200000
+# output_tokens = 16384
+# effort = "high"
+
+# [agent.claude_code]
+# binary = "/data/real-agent-compute/build-inputs/claude-2.1.333"
+# endpoint = "https://api.deepseek.com/anthropic"
+# model = "deepseek-flash"
+# credential = "claude-api-key"
+# output_tokens = 32768
+# effort = "high"
 
 [compute]
 # 从本机已批准的计算镜像取 RepoDigest；替换镜像时同时核对仓库和摘要。
@@ -80,7 +100,7 @@ max_lease_seconds = 0        # 省略 seconds 时使用此值；临时共享环�
 [resources.worker_policy]
 max_workers = 2              # 不同 MR 最多同时处理两项任务；同一 MR 依次处理
 executor_timeout_seconds = 0 # 单个任务的总时限；0 表示不设总时限
-provider_timeout_seconds = 0 # 每个模型请求的时限；0 表示不设请求时限
+provider_timeout_seconds = 0 # 每个模型请求的时限；0 使用 CLI 和服务商默认设置
 
 # 下列 systemd 预算由主机管理员分配。cpu_percent 的 100 表示一个逻辑 CPU，
 # memory_mib 为单元的内存上限，tasks 为单元允许的线程和进程总数。

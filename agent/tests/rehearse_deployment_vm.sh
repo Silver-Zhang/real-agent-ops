@@ -5,10 +5,7 @@ agent=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 : "${RA_TEST_VM_IMAGE:?Path to the verified Ubuntu 24.04 minimal cloud image}"
 : "${RA_TEST_VM_IMAGE_SHA256:?SHA256 of the approved VM image}"
 : "${RA_TEST_OPENCODE_BIN:?Path to the locked OpenCode binary}"
-expected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["binary_sha256"])' \
-    "$agent/real_agent/opencode.lock.json")
-printf '%s  %s\n' "$RA_TEST_VM_IMAGE_SHA256" "$RA_TEST_VM_IMAGE" \
-    "$expected" "$RA_TEST_OPENCODE_BIN" | sha256sum -c -
+printf '%s  %s\n' "$RA_TEST_VM_IMAGE_SHA256" "$RA_TEST_VM_IMAGE" | sha256sum -c -
 lab=$(mktemp -d "${TMPDIR:-/tmp}/real-agent-deploy-vm.XXXXXXXX")
 printf 'VM rehearsal evidence: %s\n' "$lab"
 inputs=$lab/inputs
@@ -22,6 +19,46 @@ if [[ -n ${RA_TEST_CANDIDATE_ARCHIVE:-} ]]; then
     cp "$RA_TEST_CANDIDATE_ARCHIVE" "$inputs/archives/two.tar"
 fi
 python3 "$agent/tests/fixtures/deployment-vm/archive.py" "$repo" "$inputs/archives"
+archive_lock() {
+    tar -xOf "$inputs/archives/$1.tar" "agent/real_agent/$2.lock.json"
+}
+binary_sha() {
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["binary_sha256"])'
+}
+expected=$(archive_lock two opencode | binary_sha)
+printf '%s  %s\n' "$expected" "$RA_TEST_OPENCODE_BIN" | sha256sum -c -
+archive_lock one opencode > "$lab/baseline-opencode.lock.json"
+baseline_sha=$(binary_sha < "$lab/baseline-opencode.lock.json")
+if [[ $baseline_sha != "$expected" ]]; then
+    baseline_binary=${RA_TEST_BASE_OPENCODE_BIN:-}
+    if [[ -z $baseline_binary ]]; then
+        : "${RA_TEST_CLI_CACHE:?set RA_TEST_BASE_OPENCODE_BIN to the locked baseline binary, or configure RA_TEST_CLI_CACHE}"
+        baseline_binary=$(python3 -I -B "$agent/tools/cli_assets.py" ensure opencode \
+            "$lab/baseline-opencode.lock.json" "$RA_TEST_CLI_CACHE")
+    fi
+    printf '%s  %s\n' "$baseline_sha" "$baseline_binary" | sha256sum -c -
+    cp "$baseline_binary" "$inputs/baseline-opencode"
+fi
+if [[ ${RA_TEST_FETCH_LOCKED_CLI:-0} == 1 ]]; then
+    touch "$inputs/fetch-locked-cli"
+fi
+if [[ -n ${RA_TEST_CLAUDE_BIN:-} ]]; then
+    expected=$(archive_lock two claude | binary_sha)
+    printf '%s  %s\n' "$expected" "$RA_TEST_CLAUDE_BIN" | sha256sum -c -
+    cp "$RA_TEST_CLAUDE_BIN" "$inputs/claude"
+    cp "$agent/tests/fixtures/claude_provider.py" "$inputs/"
+    if archive_lock one claude > "$lab/baseline-claude.lock.json" 2>/dev/null; then
+        baseline_sha=$(binary_sha < "$lab/baseline-claude.lock.json")
+        baseline_binary=$RA_TEST_CLAUDE_BIN
+        if [[ $baseline_sha != "$expected" ]]; then
+            : "${RA_TEST_CLI_CACHE:?configure RA_TEST_CLI_CACHE for the baseline Claude Code binary}"
+            baseline_binary=$(python3 -I -B "$agent/tools/cli_assets.py" ensure claude \
+                "$lab/baseline-claude.lock.json" "$RA_TEST_CLI_CACHE")
+        fi
+        printf '%s  %s\n' "$baseline_sha" "$baseline_binary" | sha256sum -c -
+        cp "$baseline_binary" "$inputs/baseline-claude"
+    fi
+fi
 tar -xOf "$inputs/archives/one.tar" agent/deploy/worker/real-agent-worker@.service > "$lab/baseline-worker.service"
 legacy_model=0
 if ! grep -Fq '@MODEL_CREDENTIAL@' "$lab/baseline-worker.service"; then
@@ -42,12 +79,24 @@ site = fixture_site()
 site["resources"]["worker_policy"]["max_workers"] = 2
 site["agent"]["opencode"]["credential"] = "test-model"
 site["gitlab"]["mcp_enabled"] = os.environ.get("RA_TEST_GITLAB_MCP") == "1"
+if site["gitlab"]["mcp_enabled"]:
+    site["gitlab"]["mcp_dry_run_enabled"] = True
 image = inputs / "compute/image"
 if image.is_file():
     site["compute"]["image"] = image.read_text().strip()
     site["resources"]["compute"].update(cpus=1, memory_mib=512, pids=96)
     site["resources"]["storage"]["task_mib"] = 128
+if (inputs / "claude").is_file():
+    site["agent"]["claude_code"] = {
+        "binary": "/opt/claude", "credential": "test-claude",
+        "endpoint": site["gitlab"]["url"], "model": "claude-sonnet-4-6", "output_tokens": 2048,
+    }
 write_profile(inputs / "candidate.toml", site)
+site["gitlab"].pop("mcp_dry_run_enabled", None)
+if (inputs / "baseline-claude").is_file():
+    site["agent"]["claude_code"]["binary"] = "/opt/baseline-claude"
+else:
+    site["agent"].pop("claude_code", None)
 if sys.argv[2] == "1":
     del site["agent"]["opencode"]["credential"]
     del site["gitlab"]["mcp_enabled"]
@@ -68,7 +117,14 @@ for program in git curl openssl rg getfacl setfacl newuidmap newgidmap; do
 done
 mkdir -p "$inputs/foundation/usr/lib"
 cp -a /usr/lib/git-core "$inputs/foundation/usr/lib/"
-truncate -s 768M "$lab/input.ext4"
+input_size=768M
+if [[ -f "$inputs/claude" ]]; then input_size=1152M; fi
+truncate -s "$input_size" "$lab/input.ext4"
+for baseline_binary in "$inputs"/baseline-{opencode,claude}; do
+    if [[ -f "$baseline_binary" ]]; then
+        truncate -s "+$(stat -c %s "$baseline_binary")" "$lab/input.ext4"
+    fi
+done
 mkfs.ext4 -q -d "$inputs" "$lab/input.ext4"
 truncate -s 4M "$lab/seed.img"
 mkfs.vfat -n CIDATA "$lab/seed.img" >/dev/null

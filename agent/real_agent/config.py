@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import Iterable, Mapping
 
 from .deployment import SITE, SETTINGS
-from .site_settings import PROFILE, read_profile, values
+from .site_settings import PROFILE, opencode_profiles, read_profile, values
 
 DEFAULT_ALLOWED_SOURCES = tuple(SETTINGS["ALLOWED_SOURCES"].split(","))
 
@@ -163,7 +163,7 @@ class Config:
 
     @classmethod
     def from_site(cls, env, secret):
-        from .control_worker import read_settings
+        from .control_worker import WORKER_ROOT, read_settings
 
         profile = Path(env.get("RA_SITE_PROFILE", PROFILE))
         site = read_profile(profile) if profile != PROFILE else SITE
@@ -192,13 +192,20 @@ class Config:
                         if not projects or pid in projects or item["path"] in projects)
         policy = site["resources"]["worker_policy"]
         settings = {**settings, "backend": site["agent"]["backend"]}
-        backends = settings.get("backends", {})
+        backends = dict(settings.get("backends", {}))
         if "opencode" in backends:
-            backend = backends["opencode"]
-            model = dict(site["agent"]["opencode"])
-            model.pop("credential", None)
+            profiles = opencode_profiles(site["agent"], policy["provider_timeout_seconds"])
+            selected = site["agent"]["opencode"].get("default_profile", "default")
+            backends["opencode"] = {
+                **backends["opencode"], "model": profiles[selected], "model_profiles": profiles,
+            }
+        if "claude_code" in site["agent"]:
+            model = {key: value for key, value in site["agent"]["claude_code"].items()
+                     if key not in ("binary", "credential")}
             model["timeout"] = policy["provider_timeout_seconds"]
-            settings["backends"] = {**backends, "opencode": {**backend, "model": model}}
+            backends["claude-code"] = {"type": "claude-code", "binary": str(WORKER_ROOT / "opt/real-agent/claude"),
+                                       "model": model}
+        settings["backends"] = backends
 
         return cls(
             webhook_secret=secret, gitlab_token=_get(env, "RA_GITLAB_TOKEN"),

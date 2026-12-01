@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 DEFAULT_PROFILE = Path("/etc/real-agent-platform/deployment.toml")
 GITLAB_MCP_CREDENTIAL = Path("credentials/gitlab-mcp-token")
+GITLAB_MCP_DRY_RUN_CREDENTIAL = Path("credentials/gitlab-mcp-dry-run-token")
 
 
 def default_profile():
@@ -30,6 +31,16 @@ PATH_KEYS = (
     "runtime_run", "launcher_socket", "gitlab_socket", "gitlab_ca",
     "gitlab_header", "legacy_control_home",
 )
+BACKEND_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+CREDENTIAL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+CREDENTIAL_NAME_MAX_BYTES = 255
+OPENCODE_EFFORTS = {
+    "openai-compatible": ("none", "minimal", "low", "medium", "high", "xhigh", "max"),
+    "openai": ("none", "minimal", "low", "medium", "high", "xhigh"),
+    "anthropic": ("low", "medium", "high", "max"),
+}
+OPENCODE_MODEL_FIELDS = ("endpoint", "model", "context_tokens", "output_tokens")
+OPENCODE_OPTIONS = ("credential", "provider", "effort")
 
 
 def check_keys(section, data, required, optional=()):
@@ -151,7 +162,8 @@ def values(site, path=PROFILE, commit=None):
     }.items():
         result[key] = str(value)
     check_keys("gitlab", gitlab, ("url", "proxy_ip", "allowed_sources", "bot_username",
-                              "git_author_name", "git_author_email"), ("bot_user_id", "mcp_enabled"))
+                              "git_author_name", "git_author_email"),
+               ("bot_user_id", "mcp_enabled", "mcp_dry_run_enabled"))
     url = gitlab["url"].rstrip("/")
     parsed = urlsplit(url)
     if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
@@ -176,7 +188,11 @@ def values(site, path=PROFILE, commit=None):
     mcp_enabled = gitlab.get("mcp_enabled", False)
     if type(mcp_enabled) is not bool:
         raise ValueError("gitlab.mcp_enabled must be a boolean")
+    dry_run_mcp = gitlab.get("mcp_dry_run_enabled", False)
+    if type(dry_run_mcp) is not bool or (dry_run_mcp and not mcp_enabled):
+        raise ValueError("gitlab.mcp_dry_run_enabled requires MCP to be enabled")
     result["GITLAB_MCP_UNIT"] = ""
+    result["GITLAB_MCP_DRY_RUN_UNIT"] = ""
     result["GITLAB_MCP_REPLY_SOCKET"] = result["LAUNCHER_SOCKET"] + ".reply"
     result["GITLAB_MCP_REPLY_DEPENDENCY"] = ""
     if mcp_enabled:
@@ -185,6 +201,9 @@ def values(site, path=PROFILE, commit=None):
         result["GITLAB_MCP_REPLY_DEPENDENCY"] = (
             "Requires=real-agent-worker-reply.socket\nAfter=real-agent-worker-reply.socket"
         )
+    if dry_run_mcp:
+        token = Path(result["CONFIG_DIR"]) / GITLAB_MCP_DRY_RUN_CREDENTIAL
+        result["GITLAB_MCP_DRY_RUN_UNIT"] = f"LoadCredential=gitlab-mcp-dry-run-token:{token}"
     result["GITLAB_UPSTREAM"] = f"{ip}:{parsed.port or 443}"
     result["GITLAB_NETWORK"] = f"{ip}/32"
     result["ALLOWED_SOURCES"] = ",".join(str(ipaddress.ip_network(net)) for net in sources)
@@ -201,8 +220,14 @@ def values(site, path=PROFILE, commit=None):
     result["GITLAB_HTTP_TIMEOUT"] = str(site["control"]["http_timeout_seconds"])
     result["GITLAB_MCP_REPLY_TIMEOUT"] = str(4 * site["control"]["http_timeout_seconds"] + 15)
     validate_agent(site["agent"])
-    name = site["agent"]["opencode"].get("credential", "model-api-key")
-    result["MODEL_CREDENTIAL"] = str(Path(result["CONFIG_DIR"]) / "credentials" / name)
+    credentials = Path(result["CONFIG_DIR"]) / "credentials"
+    model_credentials = model_credential_names(site["agent"])
+    result["MODEL_CREDENTIAL"] = str(credentials / model_credentials["model-api-key"])
+    result["MODEL_CREDENTIAL_UNITS"] = "\n".join(
+        f"LoadCredential={alias}:{credentials / filename}"
+        for alias, filename in model_credentials.items() if alias != "model-api-key"
+    )
+    result["CLAUDE_BINARY"] = site["agent"].get("claude_code", {}).get("binary", "")
     result["RETENTION_CALENDAR"] = site["control"]["retention_calendar"]
     budgets = resource_values(site["resources"])
     if result.keys() & budgets.keys():
@@ -244,22 +269,98 @@ def validate_control(control):
         raise ValueError("invalid retention calendar")
 
 
-def validate_agent(agent):
-    check_keys("agent", agent, ("backend", "opencode"))
-    if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", agent["backend"]):
-        raise ValueError("invalid default backend name")
-    provider = agent["opencode"]
-    check_keys("agent.opencode", provider, ("endpoint", "model", "context_tokens", "output_tokens"),
-               ("credential",))
-    if "credential" in provider and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", provider["credential"]):
-        raise ValueError("invalid agent.opencode.credential")
-    endpoint = urlsplit(provider["endpoint"])
-    if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
-            or endpoint.query or endpoint.fragment or not provider["model"].strip()):
-        raise ValueError("invalid OpenCode provider endpoint or model")
+def model_credential_names(agent):
+    config = agent["opencode"]
+    base = config.get("credential", "model-api-key")
+    credentials = {"model-api-key": base}
+    for profile in config.get("profiles", {}).values():
+        filename = profile.get("credential", base)
+        if filename != base:
+            credentials[f"opencode-{filename}"] = filename
+    if "claude_code" in agent:
+        credentials["claude-api-key"] = agent["claude_code"].get("credential", "claude-api-key")
+    return credentials
+
+
+def opencode_profiles(agent, timeout):
+    config = agent["opencode"]
+    base = {key: config[key] for key in (*OPENCODE_MODEL_FIELDS, "provider", "effort") if key in config}
+    credential = config.get("credential", "model-api-key")
+    result = {"default": {**base, "timeout": timeout}}
+    for name, overrides in config.get("profiles", {}).items():
+        model = {**{key: value for key, value in base.items() if key != "effort"}, **overrides,
+                 "profile": name, "timeout": timeout}
+        filename = model.pop("credential", credential)
+        if filename != credential:
+            model["credential_id"] = f"opencode-{filename}"
+        result[name] = model
+    return result
+
+
+def validate_model_connection(config, backend):
+    endpoint, model = config["endpoint"], config["model"]
+    if any(not isinstance(value, str) or not value or any(char.isspace() for char in value)
+           for value in (endpoint, model)):
+        raise ValueError(f"invalid {backend} endpoint or model")
+    try:
+        url = urlsplit(endpoint)
+        valid = (url.scheme == "https" and url.hostname and url.username is None
+                 and url.port != 0 and not url.query and not url.fragment)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError(f"invalid {backend} endpoint or model")
+    if "credential" in config:
+        credential = config["credential"]
+        if not isinstance(credential, str) or not CREDENTIAL_NAME.fullmatch(credential):
+            raise ValueError(f"invalid {backend} credential filename")
+
+
+def validate_opencode_model(provider):
+    validate_model_connection(provider, "OpenCode")
     if (any(type(provider[key]) is not int for key in ("output_tokens", "context_tokens"))
             or not 0 < provider["output_tokens"] <= provider["context_tokens"]):
         raise ValueError("invalid OpenCode model token limits")
+    driver = provider.get("provider", "openai-compatible")
+    if not isinstance(driver, str) or driver not in OPENCODE_EFFORTS:
+        raise ValueError("unsupported OpenCode provider")
+    if "effort" in provider and provider["effort"] not in OPENCODE_EFFORTS[driver]:
+        raise ValueError("unsupported OpenCode effort for the configured provider")
+
+
+def validate_agent(agent):
+    check_keys("agent", agent, ("backend", "opencode"), ("claude_code",))
+    if not BACKEND_NAME.fullmatch(agent["backend"]):
+        raise ValueError("invalid default backend name")
+    config = agent["opencode"]
+    check_keys("agent.opencode", config, OPENCODE_MODEL_FIELDS, (*OPENCODE_OPTIONS, "profiles", "default_profile"))
+    validate_opencode_model(config)
+    profiles = config.get("profiles", {})
+    if not isinstance(profiles, dict):
+        raise ValueError("agent.opencode.profiles must be a table")
+    for name, overrides in profiles.items():
+        if name == "default" or not BACKEND_NAME.fullmatch(name):
+            raise ValueError("invalid OpenCode profile name")
+        check_keys(f"agent.opencode.profiles.{name}", overrides, (), (*OPENCODE_MODEL_FIELDS, *OPENCODE_OPTIONS))
+        validate_opencode_model({**{key: value for key, value in config.items() if key != "effort"}, **overrides})
+    if config.get("default_profile", "default") not in ("default", *profiles):
+        raise ValueError("unknown OpenCode default_profile")
+    if "claude_code" in agent:
+        claude = agent["claude_code"]
+        check_keys("agent.claude_code", claude, ("binary", "endpoint", "model", "output_tokens"),
+                   ("credential", "effort"))
+        binary = claude["binary"]
+        if (not isinstance(binary, str) or not re.fullmatch(r"(?:/[A-Za-z0-9_.-]+)+", binary)
+                or {".", ".."}.intersection(binary.split("/"))):
+            raise ValueError("invalid Claude Code binary path")
+        validate_model_connection(claude, "Claude Code")
+        if type(claude["output_tokens"]) is not int or claude["output_tokens"] <= 0:
+            raise ValueError("invalid Claude Code output token limit")
+        if "effort" in claude and claude["effort"] not in ("low", "medium", "high", "xhigh", "max"):
+            raise ValueError("invalid Claude Code effort")
+    if any(max(len(name), len(filename)) > CREDENTIAL_NAME_MAX_BYTES
+           for name, filename in model_credential_names(agent).items()):
+        raise ValueError("model credential filename or identifier is too long")
 
 
 # Resource names carry their unit through validation, Docker, and systemd.

@@ -2,6 +2,11 @@ workflow:
   auto_cancel:
     on_new_commit: interruptible
   rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+      variables:
+        RA_CI_RUNNER_TAG: real-agent-protected-release
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       variables:
         RA_CI_RUNNER_TAG: real-agent-release
@@ -22,6 +27,37 @@ default:
 .runner-vm:
   resource_group: real-agent-ci-vm
 
+.cli-assets:
+  script: &prepare-cli-assets |
+    set -eu
+    test "$(id -u)" -ne 0
+    RA_TEST_CLI_CACHE="$HOME/.cache/real-agent-ci/cli"
+    prepare_cli() {
+      local tool=$1 existing=$2
+      local -a prefer=()
+      if [[ -n $existing ]]; then
+        prefer=(--prefer "$existing")
+      fi
+      python3 -I -B agent/tools/cli_assets.py ensure "$tool" "agent/real_agent/$tool.lock.json" \
+        "$RA_TEST_CLI_CACHE" "${prefer[@]}"
+    }
+    RA_TEST_OPENCODE_BIN=$(prepare_cli opencode "${RA_TEST_OPENCODE_BIN:-}")
+    RA_TEST_CLAUDE_BIN=$(prepare_cli claude "${RA_TEST_CLAUDE_BIN:-}")
+    export RA_TEST_OPENCODE_BIN RA_TEST_CLAUDE_BIN RA_TEST_CLI_CACHE
+
+cli-version-check:
+  extends: .runner-vm
+  stage: test
+  interruptible: true
+  timeout: 10m
+  environment:
+    name: cli-updates
+    action: verify
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+  script:
+    - python3 -B agent/tools/update_cli.py --cache "$HOME/.cache/real-agent-ci/cli"
+
 test:
   extends: .runner-vm
   stage: test
@@ -30,7 +66,12 @@ test:
   variables:
     RUNNER_SCRIPT_TIMEOUT: 18m
     RUNNER_AFTER_SCRIPT_TIMEOUT: 90s
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
+    - when: on_success
   script:
+    - *prepare-cli-assets
     - |
       set -eu
       for file in agent/tools/*.sh agent/tools/ra-* agent/tools/worker-namespace agent/tests/rehearse_deployment_vm.sh agent/tests/fixtures/deployment-vm/*.sh; do
@@ -40,17 +81,21 @@ test:
       for file in agent/deploy/worker/worker.example.json agent/deploy/migrations/*.json; do
         python3 -m json.tool "$file" >/dev/null
       done
-      test "$(id -u)" -ne 0
       test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
-      : "${RA_TEST_OPENCODE_BIN:?configure the locked OpenCode binary path on the disposable Runner}"
-      expected=$(python3 -c 'import json; print(json.load(open("agent/real_agent/opencode.lock.json"))["binary_sha256"])')
-      printf '%s  %s\n' "$expected" "$RA_TEST_OPENCODE_BIN" | sha256sum -c -
       scratch="/tmp/ra-ci-oci.$CI_JOB_ID"
       mkdir -m 700 "$scratch"
       RA_TEST_OCI_ROOT=$(TMPDIR="$scratch" bash agent/tools/oci_fixture.sh)
       export RA_TEST_OCI_ROOT
       cd agent
-      python3 -B -m unittest discover -s tests -t . -v
+      env -u RA_TEST_CLAUDE_BIN python3 -B -m unittest discover -s tests -t . -v
+      podman --root "$RA_TEST_OCI_ROOT/store" --runroot "$RA_TEST_OCI_ROOT/run" run \
+        --rm --pull=never --network=none --no-hosts --http-proxy=false --read-only \
+        --cap-drop=all --security-opt=no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,exec,mode=1777 \
+        --volume /usr:/usr:ro --volume "$CI_PROJECT_DIR/deployment.toml:/deployment.toml:ro" \
+        --volume "$CI_PROJECT_DIR/agent:/agent:ro" --volume "$RA_TEST_CLAUDE_BIN:/opt/claude:ro" \
+        --env PATH=/usr/bin:/bin --env HOME=/tmp --env RA_TEST_CLAUDE_BIN=/opt/claude \
+        --workdir /agent --entrypoint /usr/bin/python3 ra-worker-synthetic:local \
+        -B -m unittest -v tests.test_claude_native
   after_script:
     - |
       set -eu
@@ -71,9 +116,12 @@ release-smoke:
   variables:
     GIT_DEPTH: "0"
     RA_TEST_GITLAB_MCP: "1"
+    RA_TEST_FETCH_LOCKED_CLI: "1"
     RUNNER_SCRIPT_TIMEOUT: 18m
     RUNNER_AFTER_SCRIPT_TIMEOUT: 90s
   rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       changes:
@@ -86,8 +134,10 @@ release-smoke:
         - agent/deploy/**/*
         - agent/tests/rehearse_deployment_vm.sh
         - agent/tests/site_fixture.py
+        - agent/tests/fixtures/claude_provider.py
         - agent/tests/fixtures/deployment-vm/**/*
   script:
+    - *prepare-cli-assets
     - |
       set -eu
       : "${RA_TEST_COMPUTE_DIR:?configure the offline compute fixture on the release Runner}"
@@ -96,10 +146,20 @@ release-smoke:
       mkdir .ci-rehearsal
       git archive --format=tar --output="$scratch/agent.tar" "$CI_COMMIT_SHA" deployment.toml agent/real_agent agent/tools agent/deploy
       (cd "$scratch" && sha256sum agent.tar > SHA256SUMS)
+      baseline=${CI_MERGE_REQUEST_DIFF_BASE_SHA:-${CI_COMMIT_BEFORE_SHA:-}}
+      if [[ -n $baseline ]] && git cat-file -e "$baseline^{commit}" 2>/dev/null; then
+        case "$(git diff --name-only "$baseline" "$CI_COMMIT_SHA")" in
+          agent/real_agent/opencode.lock.json|agent/real_agent/claude.lock.json)
+            export RA_TEST_FROM_REVISION="$baseline"
+            ;;
+        esac
+      fi
       RA_TEST_CANDIDATE_ARCHIVE="$scratch/agent.tar" RA_TEST_VM_CONSOLE="$CI_PROJECT_DIR/.ci-rehearsal/console.log" \
         TMPDIR="$scratch" bash agent/tests/rehearse_deployment_vm.sh
       read -r expected _ < "$scratch/SHA256SUMS"
       grep -Eq "^RA_REHEARSAL_CANDIDATE_SHA256=$expected[[:space:]]*$" .ci-rehearsal/console.log
+      grep -Eq '^RA_REHEARSAL_CLAUDE_WORKER=ok[[:space:]]*$' .ci-rehearsal/console.log
+      grep -Eq '^RA_REHEARSAL_MANAGED_CLI=ok[[:space:]]*$' .ci-rehearsal/console.log
       rm -f .ci-rehearsal/console.log
       mv "$scratch"/{agent.tar,SHA256SUMS} .ci-rehearsal/
   after_script:
@@ -116,6 +176,8 @@ release-archive:
   timeout: 5m
   dependencies: [release-smoke]
   rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
     - mv .ci-rehearsal/{agent.tar,SHA256SUMS} .

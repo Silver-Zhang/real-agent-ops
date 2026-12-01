@@ -98,14 +98,14 @@ def check_host_tools(archive, mode):
                 raise ValueError(f"administrator update required for {installed.name}")
 
 
-def apply(repo, commit, env, args):
+def apply(repo, commit, git_env, args, deploy_env):
     deadline = time.monotonic() + IDLE_TIMEOUT
     while True:
         tip = subprocess.check_output(["git", "ls-remote", "--refs", repo, "refs/heads/main"],
-                                      env=env, text=True, timeout=30).split()
+                                      env=git_env, text=True, timeout=30).split()
         if tip != [commit, "refs/heads/main"]:
             raise ValueError("requested commit is no longer main")
-        outcome = subprocess.run([DEPLOY, "apply", *args], stdout=subprocess.PIPE,
+        outcome = subprocess.run([DEPLOY, "apply", *args], env=deploy_env, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, text=True)
         print(outcome.stdout, end="", flush=True)
         if outcome.returncode == 0:
@@ -128,14 +128,17 @@ def main(repo, worker_base, opencode):
         scratch = Path(area)
         archive = scratch / "agent.tar"
         mode, commit, digest, token = receive(sys.stdin.buffer, archive)
+        deploy_env = dict(os.environ)
+        deploy_env.pop("RA_FETCH_LOCKED_CLI", None)
         if mode == "apply":
-            env = git_environment(token)
-            verify_main(repo, scratch, commit, digest, env)
+            git_env = git_environment(token)
+            verify_main(repo, scratch, commit, digest, git_env)
         check_host_tools(archive, mode)
         args = [archive, digest, commit, worker_base, opencode]
-        subprocess.run([DEPLOY, "plan", *args], check=True)
+        subprocess.run([DEPLOY, "plan", "--locked-cli", *args], env=deploy_env, check=True)
         if mode == "apply":
-            apply(repo, commit, env, args)
+            deploy_env = {**deploy_env, "RA_FETCH_LOCKED_CLI": "1"}
+            apply(repo, commit, git_env, args, deploy_env)
             print(f"RA_DEPLOYED_COMMIT={commit}")
         else:
             print(f"RA_DEPLOYMENT_PLAN={commit}")

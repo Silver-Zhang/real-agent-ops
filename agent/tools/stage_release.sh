@@ -7,10 +7,15 @@ die() { echo "$*" >&2; exit 1; }
 archive=$(realpath -e -- "$1")
 digest=$2 commit=$3
 base=$(realpath -e -- "$4")
-binary=$(realpath -e -- "$5")
+binary=$5
 [[ $(id -u) == 0 && $commit =~ ^[0-9a-f]{40}$ && $digest =~ ^[[:xdigit:]]{64}$ ]] || die "root and full checksums required"
 [[ $base != / && -d $base/usr && ! -L $base/usr && -d $base/etc && ! -L $base/etc ]] || die "supply a dedicated, approved Worker system root"
-for p in "$archive" "$base" "$binary"; do
+inputs=("$archive" "$base")
+if [[ ${RA_FETCH_LOCKED_CLI:-} != 1 || -e $binary || -L $binary ]]; then
+    binary=$(realpath -e -- "$binary")
+    inputs+=("$binary")
+fi
+for p in "${inputs[@]}"; do
     while [[ $p != / ]]; do
         mode=$(stat -c %a -- "$p")
         [[ $(stat -c %u -- "$p") == 0 ]] && (( (8#$mode & 022) == 0 )) || die "untrusted staging input"

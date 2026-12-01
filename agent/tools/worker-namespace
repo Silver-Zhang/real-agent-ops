@@ -9,10 +9,16 @@ done
 
 # The request is written by the supervisor and mounted read-only. An empty
 # bind hides the real MR tree even from a CLI that ignores its instructions.
-query=$(/usr/bin/setpriv --reuid="$RA_WORKER_UID" --regid="$RA_WORKER_GID" --clear-groups /usr/bin/python3 -I -c 'import json; print(int(json.load(open("/control/request.json")).get("query_only") is True))')
+policy=$(/usr/bin/setpriv --reuid="$RA_WORKER_UID" --regid="$RA_WORKER_GID" --clear-groups /usr/bin/python3 -I -c '
+import json
+with open("/control/request.json") as request:
+    spec = json.load(request)
+print("query" if spec.get("query_only") is True else "workspace",
+      "live" if spec.get("task_mode") == "live" else "dry-run", sep=":")
+')
 exec /usr/bin/unshare --mount --pid --fork --kill-child --propagation private /bin/sh -ec '
     /usr/bin/mount -n -t proc -o ro,nosuid,nodev,noexec,subset=pid proc /proc
-    if [ "$3" = 1 ]; then
+    if [ "$3" = query ]; then
         scratch=$(/usr/bin/mktemp -d /tmp/ra-query.XXXXXXXX)
         for path in /workspace /build /home/agent; do
             leaf="$scratch/${path##*/}"
@@ -22,7 +28,23 @@ exec /usr/bin/unshare --mount --pid --fork --kill-child --propagation private /b
         done
         cd /workspace
     fi
+    if [ "$4" = dry-run ] && [ -n "${CREDENTIALS_DIRECTORY:-}" ]; then
+        # Mask live GitLab credentials in this private namespace before the
+        # Runner or any agent code starts. A missing read-only token leaves
+        # the MCP path as a non-regular file, which both backends ignore.
+        credentials=$CREDENTIALS_DIRECTORY
+        if [ -e "$credentials/gitlab-api-header" ]; then
+            /usr/bin/mount --bind /dev/null "$credentials/gitlab-api-header"
+        fi
+        if [ -e "$credentials/gitlab-mcp-token" ]; then
+            token=/dev/null
+            if [ -f "$credentials/gitlab-mcp-dry-run-token" ]; then
+                token=$credentials/gitlab-mcp-dry-run-token
+            fi
+            /usr/bin/mount --bind "$token" "$credentials/gitlab-mcp-token"
+        fi
+    fi
     exec /usr/bin/setpriv --reuid="$1" --regid="$2" \
         --clear-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
         /usr/bin/python3 -B -s -P -m real_agent.worker_runner
-' bootstrap "$RA_WORKER_UID" "$RA_WORKER_GID" "$query"
+' bootstrap "$RA_WORKER_UID" "$RA_WORKER_GID" "${policy%:*}" "${policy#*:}"

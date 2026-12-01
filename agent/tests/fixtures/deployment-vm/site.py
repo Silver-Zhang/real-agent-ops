@@ -1,4 +1,4 @@
-"""HTTPS fixtures for GitLab and the OpenAI-compatible provider in the VM."""
+"""HTTPS fixtures for GitLab and model providers in the VM."""
 from urllib.parse import urlsplit
 from email.parser import BytesParser
 from email.policy import default
@@ -29,6 +29,7 @@ unconfirmed_issue_title = issue_title + " with unconfirmed result"
 work_item_calls = Path("/var/lib/ra-fixture/mcp-work-item-calls")
 mcp_token = "fixture-mcp-credential"
 mcp_token_next = "fixture-mcp-credential-new"
+mcp_token_dry_run = "fixture-mcp-dry-run-credential"
 input_attachment = "/uploads/" + "1" * 32 + "/input.txt"
 reply_attachment = "/uploads/" + "2" * 32 + "/result.txt"
 attachment_url = "/api/v4/projects/496"
@@ -103,10 +104,13 @@ class Site(BaseHTTPRequestHandler):
             uploaded_attachment.write_bytes(part.get_payload(decode=True))
             return self.reply({"markdown": f"[result.txt]({reply_attachment})"}, 201)
         payload = json.loads(raw)
+        if urlsplit(self.path).path == "/v1/messages" and Path("/fixture/claude").is_file():
+            return self.claude_message(payload, raw)
         if self.path == "/api/v4/mcp":
             authorization = self.headers.get("Authorization")
-            if authorization not in ("Bearer " + mcp_token, "Bearer " + mcp_token_next):
+            if authorization not in ("Bearer " + mcp_token, "Bearer " + mcp_token_next, "Bearer " + mcp_token_dry_run):
                 return self.reply({}, 401)
+            dry_run = authorization == "Bearer " + mcp_token_dry_run
             if "id" not in payload:
                 self.send_response(202)
                 self.end_headers()
@@ -136,16 +140,22 @@ class Site(BaseHTTPRequestHandler):
                           "list_work_items": {key: {"type": "string"} for key in ("project_id", "search")},
                           "save_work_item": {key: {"type": "string"} for key in ("project_id", "type_name", "title")},
                           "save_note": {"body": {"type": "string"}}}
+                if dry_run:
+                    fields = {name: schema for name, schema in fields.items() if not name.startswith("save_")}
                 result = {"tools": [{"name": name, "inputSchema": {
                     "type": "object", "properties": {"id": {"type": "string"}, **properties},
                 }} for name, properties in fields.items()]}
             elif method == "tools/call":
                 name, args = (payload["params"][key] for key in ("name", "arguments"))
+                if dry_run and name.startswith("save_"):
+                    return self.reply({}, 403)
                 if name == "get_pipeline":
-                    if Path("/var/lib/ra-fixture/mcp-token-rotated").exists() and authorization != "Bearer " + mcp_token_next:
+                    if not dry_run and Path("/var/lib/ra-fixture/mcp-token-rotated").exists() and authorization != "Bearer " + mcp_token_next:
                         return self.reply({}, 401)
                     if args != {"id": "lab/fixture", "pipeline_id": 10248}:
                         return self.reply({}, 400)
+                    if dry_run:
+                        Path("/var/lib/ra-fixture/mcp-dry-run-read").touch()
                     result = {"content": [{"type": "text", "text": "fixture project 496 pipeline 10248 success"}]}
                 elif name == "get_job":
                     if args != {"id": "lab/fixture", "job_id": 90729, "include": ["log"]}:
@@ -246,9 +256,11 @@ class Site(BaseHTTPRequestHandler):
         evidence = any(row.get("role") == "tool" and error in row.get("content", "") for row in messages)
         goal = messages[0].get("content", "") if messages and messages[0].get("role") == "user" else ""
         context = {}
+        history = []
         if isinstance(goal, str) and goal.startswith("{"):
             prompt = json.loads(goal)
             goal, context = prompt["current_goal"], prompt.get("gitlab_context", {})
+            history = prompt.get("previous_notes", [])
         goal = str(goal)
         build = "ACCEPT_COMPILE" in goal
         expected = "29" if "ACCEPT_COMPILE_29" in goal else "17"
@@ -270,6 +282,10 @@ class Site(BaseHTTPRequestHandler):
         lost_title = next((title for title in (lost_issue_title, unconfirmed_issue_title) if title in goal), None)
         if "ACCEPT_COMMAND_REPLY" in goal:
             delta["content"] = "Run the fixture command:\n\n```sh\n/workspace/bin/check --version\n```"
+        elif "ACCEPT_CLAUDE_RETURN" in goal and has_tool:
+            assert [item["note_id"] for item in history] == [1509, 1510], history
+            assert "Claude Worker verified" in history[-1]["response"], history
+            delta["content"] = "OpenCode preserved Claude discussion"
         elif "Read the attached input and return it" in goal and has_tool:
             assert input_attachment in goal and context["project_id"] == "496"
             observations = [row["content"] for row in messages if row.get("role") == "tool"]
@@ -314,6 +330,25 @@ class Site(BaseHTTPRequestHandler):
                 reason = "tool_calls"
                 delta["tool_calls"] = [{"index": 0, "id": f"fixture-review-{len(messages)}", "type": "function",
                                         "function": {"name": "gitlab_get_merge_request", "arguments": json.dumps(args)}}]
+        elif "ACCEPT_MCP_DRY_RUN" in goal and has_tool:
+            names = {tool["function"]["name"] for tool in payload["tools"]}
+            observations = [row["content"] for row in messages if row.get("role") == "tool"]
+            assert "gitlab_get_pipeline" in names and not any(name.startswith("gitlab_save_") for name in names), names
+            if len(observations) >= 2:
+                assert "fixture legacy header masked" in observations[-1], observations
+                delta["content"] = "Fixture GitLab dry-run credentials verified"
+            else:
+                if observations:
+                    assert "fixture project 496 pipeline 10248 success" in observations[-1], observations
+                    name, args = "bash", {
+                        "command": 'test -c "$CREDENTIALS_DIRECTORY/gitlab-api-header" && printf "fixture legacy header masked"',
+                        "description": "Verify the live HTTP credential is masked",
+                    }
+                else:
+                    name, args = "gitlab_get_pipeline", {"id": "lab/fixture", "pipeline_id": 10248}
+                reason = "tool_calls"
+                delta["tool_calls"] = [{"index": 0, "id": f"fixture-mcp-dry-run-{len(observations)}", "type": "function",
+                                        "function": {"name": name, "arguments": json.dumps(args)}}]
         elif ("ACCEPT_MCP" in goal or write) and has_tool:
             names = {tool["function"]["name"] for tool in payload["tools"]}
             observations = [row["content"] for row in messages if row.get("role") == "tool"]
@@ -396,6 +431,62 @@ class Site(BaseHTTPRequestHandler):
                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}]
         self.reply("".join("data: " + json.dumps(row) + "\n\n" for row in chunks) + "data: [DONE]\n\n",
                    content="text/event-stream")
+
+    def claude_message(self, payload, raw):
+        from claude_provider import message_stream, text_block, tool_block
+
+        key = "fixture-claude-key"
+        authorized = self.headers.get("x-api-key") == key or self.headers.get("Authorization") == "Bearer " + key
+        if not authorized or key.encode() in raw or mcp_token.encode() in raw or payload.get("model") != "claude-sonnet-4-6":
+            auth_error = {"type": "authentication_error", "message": "Invalid Claude fixture request"}
+            return self.reply({"type": "error", "error": auth_error}, 403)
+        messages = payload.get("messages", [])
+        parts = [part for message in messages for part in message.get("content", []) if isinstance(part, dict)]
+        used = {part["name"] for part in parts if part["type"] == "tool_use"}
+        observed = json.dumps([part for part in parts if part["type"] == "tool_result"])
+        tools = {tool["name"] for tool in payload.get("tools", [])}
+        source = "/workspace/README.md"
+        result = "Claude VM source verified"
+        compute = Path("/fixture/compute").is_dir()
+        mcp = '"mcp_enabled" = true' in Path("/fixture/candidate.toml").read_text()
+        conversation = json.dumps(messages)
+        if "ACCEPT_CLAUDE_WORKER" not in conversation:
+            block = text_block("Claude fixture expects the Worker acceptance goal")
+        elif "Verified CI trace: " + error not in conversation:
+            block = text_block("Claude fixture could not verify OpenCode discussion history")
+        elif "Read" not in used:
+            block = tool_block("Read", {"file_path": source})
+        elif "synthetic source" not in observed:
+            block = text_block("Claude fixture could not verify the source read")
+        elif "Edit" not in used:
+            block = tool_block("Edit", {"file_path": source, "old_string": "synthetic source", "new_string": result})
+        elif compute and "Bash" not in used:
+            block = tool_block("Bash", {
+                "command": "ra-compute run /bin/sh -ec 'cat /workspace/README.md > /build/claude-result; cat /build/claude-result'",
+                "description": "Verify the edited fixture in shared compute",
+            })
+        elif compute and result not in observed:
+            block = text_block("Claude fixture did not observe the shared compute result")
+        elif mcp and "mcp__gitlab__get_pipeline" not in used:
+            if "mcp__gitlab__get_pipeline" not in tools:
+                block = text_block("Claude fixture did not receive the GitLab MCP read tool")
+            else:
+                block = tool_block("mcp__gitlab__get_pipeline", {"id": "lab/fixture", "pipeline_id": 10248})
+        elif mcp and "fixture project 496 pipeline 10248 success" not in observed:
+            block = text_block("Claude fixture did not observe the GitLab MCP result")
+        else:
+            if mcp:
+                Path("/var/lib/ra-fixture/claude-mcp-observed").touch()
+            block = text_block("Claude Worker verified")
+        message = {
+            "id": f"msg_fixture_claude_{len(used)}", "type": "message", "role": "assistant",
+            "model": payload["model"], "content": [block], "stop_sequence": None,
+            "stop_reason": "tool_use" if block["type"] == "tool_use" else "end_turn",
+            "usage": {"input_tokens": 17, "output_tokens": 11},
+        }
+        if payload.get("stream"):
+            return self.reply(message_stream(message), content="text/event-stream")
+        return self.reply(message)
 
 
 def docker_socket():

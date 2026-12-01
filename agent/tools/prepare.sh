@@ -40,20 +40,43 @@ ensure_dir() {
     fi
 }
 
+resolve_cli() {
+    local tool=$1 cache=$2 seed=$3 mode
+    local preferred=()
+    if [[ -e $seed || -L $seed ]]; then
+        trusted_ancestry "$(dirname -- "$seed")"
+        [[ -f $seed && ! -L $seed && $(stat -c %u -- "$seed") == 0 ]] || fail "untrusted CLI input: $seed"
+        mode=$(stat -c %a -- "$seed")
+        (( (8#$mode & 022) == 0 )) || fail "writable CLI input: $seed"
+        preferred=(--prefer "$seed")
+    fi
+    python3 -I -B "$agent/tools/cli_assets.py" ensure "$tool" \
+        "$agent/real_agent/$tool.lock.json" "$cache" "${preferred[@]}"
+}
+
 prepare_rootfs() {
-    local root=$1 binary=$2
+    local root=$1 binary=$2 claude=$CLAUDE_BINARY
     local expected
-    expected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["binary_sha256"])' \
-        "$agent/real_agent/opencode.lock.json")
     trusted_ancestry "$root/opt"
     [[ $root != / && $root != "$RELEASES/"* ]] ||
         fail "use an offline staging rootfs outside the release tree"
+    [[ ! -e $root/opt/real-agent && ! -L $root/opt/real-agent ]] || fail "existing Worker payload"
+    if [[ ${RA_FETCH_LOCKED_CLI:-} == 1 ]]; then
+        local cache=$RELEASE_HOME/cli-cache
+        trusted_ancestry "$RELEASE_HOME"
+        ensure_dir "$cache" 0 0 0700
+        binary=$(resolve_cli opencode "$cache" "$binary")
+        if [[ -n $claude ]]; then
+            claude=$(resolve_cli claude "$cache" "$claude")
+        fi
+    fi
+    expected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["binary_sha256"])' \
+        "$agent/real_agent/opencode.lock.json")
     [[ -f $binary && $(sha256sum < "$binary" | cut -d ' ' -f 1) == "$expected" ]] ||
         fail "OpenCode checksum does not match the release lock"
-    [[ ! -e $root/opt/real-agent && ! -L $root/opt/real-agent ]] || fail "existing Worker payload"
     install -d -o 0 -g 0 -m 0755 -- "$root/opt/real-agent/bin" "$root/opt/real-agent/lib/real_agent"
     local file name worker_config=$agent/deploy/worker
-    for file in __init__.py worker_runner.py agent_backend.py sandbox_client.py compute_terminal.py gitlab.py worker_reply.py attachments.py; do
+    for file in __init__.py worker_runner.py agent_backend.py claude_backend.py sandbox_client.py compute_terminal.py gitlab.py worker_reply.py attachments.py; do
         install -o 0 -g 0 -m 0444 -- "$agent/real_agent/$file" "$root/opt/real-agent/lib/real_agent/$file"
     done
     install -d -o 0 -g 0 -m 0755 -- "$root/opt/real-agent/share/skills"
@@ -68,6 +91,15 @@ prepare_rootfs() {
         find "$root/opt/real-agent/share/skills" -type f ! -perm /111 -exec chmod 0444 {} +
     fi
     install -o 0 -g 0 -m 0555 -- "$binary" "$root/opt/real-agent/opencode"
+    if [[ -n $claude ]]; then
+        trusted_ancestry "$(dirname -- "$claude")"
+        expected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["binary_sha256"])' \
+            "$agent/real_agent/claude.lock.json")
+        [[ -f $claude && ! -L $claude && $(stat -c %u -- "$claude") == 0 \
+            && $(sha256sum < "$claude" | cut -d ' ' -f 1) == "$expected" ]] || \
+            fail "Claude Code binary does not match the release lock"
+        install -o 0 -g 0 -m 0555 -- "$claude" "$root/opt/real-agent/claude"
+    fi
     install -o 0 -g 0 -m 0555 -- "$agent/tools/ra-attachment" "$root/opt/real-agent/bin/ra-attachment"
     install -o 0 -g 0 -m 0555 -- "$agent/tools/ra-compute" "$root/opt/real-agent/bin/ra-compute"
     install -o 0 -g 0 -m 0555 -- "$agent/tools/ra-publish" "$root/opt/real-agent/bin/ra-publish"
@@ -138,6 +170,7 @@ prepare_rootfs() {
         rg --version
         /usr/bin/python3 -B -s -P -c "import http.server, ssl, socket, termios, real_agent.worker_runner"
         /opt/real-agent/opencode --version
+        if test -x /opt/real-agent/claude; then /opt/real-agent/claude --version; fi
         ra-attachment --help
         ra-compute --help
         ra-publish --help

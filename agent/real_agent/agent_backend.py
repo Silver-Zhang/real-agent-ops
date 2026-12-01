@@ -50,14 +50,24 @@ class OpenCodeBackend:
         settings = self.model
         model = {"id": settings["model"], "name": settings["model"],
                  "limit": {"context": settings["context_tokens"], "output": settings["output_tokens"]}}
-        options = {"baseURL": settings["endpoint"], "apiKey": "{file:{env:CREDENTIALS_DIRECTORY}/model-api-key}",
+        driver = settings.get("provider", "openai-compatible")
+        profile = settings.get("profile")
+        provider = f"ra-{profile}" if profile else "broker"
+        model_id = f"{provider}/model"
+        credential_id = settings.get("credential_id", "model-api-key")
+        options = {"baseURL": settings["endpoint"], "apiKey": "{file:{env:CREDENTIALS_DIRECTORY}/" + credential_id + "}",
                    "timeout": settings["timeout"] * 1000 or False, "headerTimeout": False, "chunkTimeout": False}
-        # Preserve the provider/model alias used in existing native sessions.
+        effort = settings.get("effort")
+        if effort is not None:
+            variant = ({"effort": effort, "thinking": {"type": "adaptive", "display": "summarized"}}
+                       if driver == "anthropic" else {"reasoningEffort": effort})
+            model["variants"] = {effort: variant}
+        # Keep the legacy alias for existing default sessions.
         config = {
-            "model": "broker/model", "small_model": "broker/model", "autoupdate": False,
+            "model": model_id, "small_model": model_id, "autoupdate": False,
             "share": "disabled", "snapshot": False,
             "permission": {"*": "allow", "external_directory": {"*": "deny", "/tmp/ra-attachment-*/*": "allow"}},
-            "provider": {"broker": {"npm": "@ai-sdk/openai-compatible", "name": "Site model",
+            "provider": {provider: {"npm": f"@ai-sdk/{driver}", "name": "Site model",
                                     "options": options, "models": {"model": model}}},
         }
         credentials = os.environ.get("CREDENTIALS_DIRECTORY")
@@ -79,7 +89,9 @@ class OpenCodeBackend:
         skills = [str(path) for path in (SHARED / "skills", workspace / ".opencode/skills") if path.is_dir()]
         config.update(instructions=instructions, skills={"paths": skills})
         argv = [os.environ.get("RA_OPENCODE", "/opt/real-agent/opencode"), "run", "--pure",
-                "--format", "json", "--model", "broker/model"]
+                "--format", "json", "--model", model_id]
+        if effort is not None:
+            argv.extend(["--variant", effort])
         if session is not None:
             if not self.valid_session(session):
                 raise ValueError("invalid native session identity")
@@ -91,6 +103,9 @@ class OpenCodeBackend:
                "OPENCODE_DISABLE_MODELS_FETCH": "true", "OPENCODE_DISABLE_AUTOUPDATE": "true",
                "OPENCODE_DISABLE_PROJECT_CONFIG": "true"}
         env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] = str(settings["output_tokens"])
+        if profile:
+            data_home = Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+            env["XDG_DATA_HOME"] = str(data_home / "real-agent/models" / profile)
         return argv, env
 
     @staticmethod
@@ -174,9 +189,16 @@ class TextCommandBackend:
         return path.read_bytes().decode().rstrip("\r\n"), None
 
 
+def native_backend(name, model=None):
+    return name == "opencode" or (name == "claude-code" and model is not None)
+
+
 def backend_for(name, model=None, *, gitlab_write=False):
     if name == "opencode":
         return OpenCodeBackend(model, gitlab_write=gitlab_write)
+    if native_backend(name, model):
+        from .claude_backend import ClaudeCodeBackend
+        return ClaudeCodeBackend(model, gitlab_write=gitlab_write)
     if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
         raise ValueError("invalid backend name")
     return TextCommandBackend(name)

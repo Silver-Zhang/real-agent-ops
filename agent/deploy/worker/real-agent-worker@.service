@@ -18,9 +18,11 @@ BindReadOnlyPaths=@CONTROL_STATE@/channels/%I:/control:norbind
 BindReadOnlyPaths=@RUNTIME_ENVIRONMENTS@/%I/build:/build:norbind
 BindReadOnlyPaths=/etc/hosts /etc/resolv.conf /etc/ssl/certs/ca-certificates.crt
 LoadCredential=model-api-key:@MODEL_CREDENTIAL@
+@MODEL_CREDENTIAL_UNITS@
 LoadCredential=gitlab-api-header:@GITLAB_HEADER@
 LoadCredential=gitlab-ca-bundle:@GITLAB_CA@
 @GITLAB_MCP_UNIT@
+@GITLAB_MCP_DRY_RUN_UNIT@
 Environment=NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
 WorkingDirectory=/workspace
 Environment=HOME=/home/agent
