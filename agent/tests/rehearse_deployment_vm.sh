@@ -22,6 +22,13 @@ if [[ -n ${RA_TEST_CANDIDATE_ARCHIVE:-} ]]; then
     cp "$RA_TEST_CANDIDATE_ARCHIVE" "$inputs/archives/two.tar"
 fi
 python3 "$agent/tests/fixtures/deployment-vm/archive.py" "$repo" "$inputs/archives"
+if [[ -n ${RA_TEST_CLAUDE_BIN:-} ]]; then
+    expected=$(tar -xOf "$inputs/archives/two.tar" agent/real_agent/claude.lock.json |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["binary_sha256"])')
+    printf '%s  %s\n' "$expected" "$RA_TEST_CLAUDE_BIN" | sha256sum -c -
+    cp "$RA_TEST_CLAUDE_BIN" "$inputs/claude"
+    cp "$agent/tests/fixtures/claude_provider.py" "$inputs/"
+fi
 tar -xOf "$inputs/archives/one.tar" agent/deploy/worker/real-agent-worker@.service > "$lab/baseline-worker.service"
 legacy_model=0
 if ! grep -Fq '@MODEL_CREDENTIAL@' "$lab/baseline-worker.service"; then
@@ -47,7 +54,13 @@ if image.is_file():
     site["compute"]["image"] = image.read_text().strip()
     site["resources"]["compute"].update(cpus=1, memory_mib=512, pids=96)
     site["resources"]["storage"]["task_mib"] = 128
+if (inputs / "claude").is_file():
+    site["agent"]["claude_code"] = {
+        "binary": "/opt/claude", "credential": "test-claude",
+        "endpoint": site["gitlab"]["url"], "model": "claude-sonnet-4-6", "output_tokens": 2048,
+    }
 write_profile(inputs / "candidate.toml", site)
+site["agent"].pop("claude_code", None)
 if sys.argv[2] == "1":
     del site["agent"]["opencode"]["credential"]
     del site["gitlab"]["mcp_enabled"]
@@ -68,7 +81,9 @@ for program in git curl openssl rg getfacl setfacl newuidmap newgidmap; do
 done
 mkdir -p "$inputs/foundation/usr/lib"
 cp -a /usr/lib/git-core "$inputs/foundation/usr/lib/"
-truncate -s 768M "$lab/input.ext4"
+input_size=768M
+if [[ -f "$inputs/claude" ]]; then input_size=1152M; fi
+truncate -s "$input_size" "$lab/input.ext4"
 mkfs.ext4 -q -d "$inputs" "$lab/input.ext4"
 truncate -s 4M "$lab/seed.img"
 mkfs.vfat -n CIDATA "$lab/seed.img" >/dev/null

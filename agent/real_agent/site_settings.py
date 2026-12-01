@@ -217,6 +217,7 @@ def values(site, path=PROFILE, commit=None):
         f"LoadCredential={alias}:{credentials / filename}"
         for alias, filename in model_credentials.items() if alias != "model-api-key"
     )
+    result["CLAUDE_BINARY"] = site["agent"].get("claude_code", {}).get("binary", "")
     result["RETENTION_CALENDAR"] = site["control"]["retention_calendar"]
     budgets = resource_values(site["resources"])
     if result.keys() & budgets.keys():
@@ -266,6 +267,8 @@ def model_credential_names(agent):
         filename = profile.get("credential", base)
         if filename != base:
             credentials[f"opencode-{filename}"] = filename
+    if "claude_code" in agent:
+        credentials["claude-api-key"] = agent["claude_code"].get("credential", "claude-api-key")
     return credentials
 
 
@@ -289,7 +292,7 @@ def validate_opencode_model(provider):
         raise ValueError("invalid OpenCode credential filename")
     endpoint = urlsplit(provider["endpoint"])
     if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
-            or endpoint.query or endpoint.fragment or not provider["model"].strip()):
+            or endpoint.port == 0 or endpoint.query or endpoint.fragment or not provider["model"].strip()):
         raise ValueError("invalid OpenCode provider endpoint or model")
     if (any(type(provider[key]) is not int for key in ("output_tokens", "context_tokens"))
             or not 0 < provider["output_tokens"] <= provider["context_tokens"]):
@@ -302,7 +305,7 @@ def validate_opencode_model(provider):
 
 
 def validate_agent(agent):
-    check_keys("agent", agent, ("backend", "opencode"))
+    check_keys("agent", agent, ("backend", "opencode"), ("claude_code",))
     if not BACKEND_NAME.fullmatch(agent["backend"]):
         raise ValueError("invalid default backend name")
     config = agent["opencode"]
@@ -318,6 +321,24 @@ def validate_agent(agent):
         validate_opencode_model({**{key: value for key, value in config.items() if key != "effort"}, **overrides})
     if config.get("default_profile", "default") not in ("default", *profiles):
         raise ValueError("unknown OpenCode default_profile")
+    if "claude_code" in agent:
+        claude = agent["claude_code"]
+        check_keys("agent.claude_code", claude, ("binary", "endpoint", "model", "output_tokens"),
+                   ("credential", "effort"))
+        binary = claude["binary"]
+        if (not re.fullmatch(r"(?:/[A-Za-z0-9_.-]+)+", binary)
+                or {".", ".."}.intersection(binary.split("/"))):
+            raise ValueError("invalid Claude Code binary path")
+        if not CREDENTIAL_NAME.fullmatch(claude.get("credential", "claude-api-key")):
+            raise ValueError("invalid Claude Code credential filename")
+        endpoint = urlsplit(claude["endpoint"])
+        if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
+                or endpoint.port == 0 or endpoint.query or endpoint.fragment or not claude["model"].strip()):
+            raise ValueError("invalid Claude Code endpoint or model")
+        if type(claude["output_tokens"]) is not int or claude["output_tokens"] <= 0:
+            raise ValueError("invalid Claude Code output token limit")
+        if "effort" in claude and claude["effort"] not in ("low", "medium", "high", "xhigh", "max"):
+            raise ValueError("invalid Claude Code effort")
 
 
 # Resource names carry their unit through validation, Docker, and systemd.

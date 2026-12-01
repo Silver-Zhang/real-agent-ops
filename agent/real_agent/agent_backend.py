@@ -189,9 +189,16 @@ class TextCommandBackend:
         return path.read_bytes().decode().rstrip("\r\n"), None
 
 
+def native_backend(name, model=None):
+    return name == "opencode" or (name == "claude-code" and model is not None)
+
+
 def backend_for(name, model=None, *, gitlab_write=False):
     if name == "opencode":
         return OpenCodeBackend(model, gitlab_write=gitlab_write)
+    if native_backend(name, model):
+        from .claude_backend import ClaudeCodeBackend
+        return ClaudeCodeBackend(model, gitlab_write=gitlab_write)
     if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
         raise ValueError("invalid backend name")
     return TextCommandBackend(name)

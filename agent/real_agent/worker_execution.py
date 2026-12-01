@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 from . import evidence, worker_objects
-from .agent_backend import IncompleteReply, backend_for
+from .agent_backend import IncompleteReply, backend_for, native_backend
 from .deployment import SITE, SETTINGS, CONTROL_STATE, checked_worker_directory, mr_path
 from .executor import ExecutionArtifacts, ExecutionResult, ExecutionStatus
 from .local_docker import STANDARD_IMAGE
@@ -554,10 +554,11 @@ class WorkerExecutor:
             info = source.stat()
             self.source_identity = (info.st_dev, info.st_ino)
             spec, mode = self.policy(context, control)
-            if spec["adapter"] == "opencode":
+            native = native_backend(spec["adapter"], self.model)
+            if native:
                 spec["model"] = self.model
                 spec["gitlab_write"] = task.mode == "live"
-            if spec["adapter"] == "opencode" and task.noteable_type == "MergeRequest":
+            if native and task.noteable_type == "MergeRequest":
                 spec["gitlab_context"] = {
                     "project_id": str(task.project_id), "merge_request_iid": task.noteable_iid,
                     "discussion_id": task.discussion_id, "note_id": task.note_id,
@@ -611,7 +612,7 @@ class WorkerExecutor:
             (control / "request.json").chmod(0o640)
             for path in (stdout_path, stderr_path):
                 evidence.durable_bytes(path, b"")
-            backend = backend_for(spec["adapter"])
+            backend = backend_for(spec["adapter"], spec.get("model"))
             server = WorkerChannel(control / "job.sock", lambda message: self.channel_request(message, task),
                                    self.launcher.uid)
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .1})
@@ -678,7 +679,7 @@ class WorkerExecutor:
                 previous = spec.get("continuation") or {}
                 expected = previous.get("session") if previous.get("previous_adapter") == spec["adapter"] else None
                 try:
-                    if expected and spec["adapter"] == "opencode":
+                    if expected and native:
                         with stderr_path.open() as stream:
                             for line in stream:
                                 if line.startswith("RA_WORKER "):
@@ -693,7 +694,7 @@ class WorkerExecutor:
                 except (OSError, ValueError, AttributeError, KeyError, TypeError):
                     body, session = "", None
                 if reply_incomplete or not body.strip():
-                    reply_incomplete = spec["adapter"] == "opencode"
+                    reply_incomplete = native
                     status, error = ExecutionStatus.FAILED, "CLI did not record a complete response"
             if self.stopped:
                 for path, target in ((stdout_path, "agent.stdout.log"), (stderr_path, "agent.stderr.log")):

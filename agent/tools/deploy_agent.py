@@ -700,6 +700,9 @@ def main():
         check_credential(host.config / GITLAB_MCP_CREDENTIAL, "GitLab MCP credential")
     trusted(args.worker_base)
     trusted(args.opencode)
+    if "claude_code" in host.site["agent"]:
+        binary = trusted(Path(host.site["agent"]["claude_code"]["binary"]))
+        require(binary.is_file(), "configured Claude Code binary is missing")
     current = host.current().name if host.installed() else "fresh installation"
     print(f"Current {current}; requested {args.commit}")
     for destination in host.files(host.releases / args.commit, unit_names=unit_names):

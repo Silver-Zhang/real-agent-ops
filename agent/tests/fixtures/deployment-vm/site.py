@@ -1,4 +1,4 @@
-"""HTTPS fixtures for GitLab and the OpenAI-compatible provider in the VM."""
+"""HTTPS fixtures for GitLab and model providers in the VM."""
 from urllib.parse import urlsplit
 from email.parser import BytesParser
 from email.policy import default
@@ -103,6 +103,8 @@ class Site(BaseHTTPRequestHandler):
             uploaded_attachment.write_bytes(part.get_payload(decode=True))
             return self.reply({"markdown": f"[result.txt]({reply_attachment})"}, 201)
         payload = json.loads(raw)
+        if urlsplit(self.path).path == "/v1/messages" and Path("/fixture/claude").is_file():
+            return self.claude_message(payload, raw)
         if self.path == "/api/v4/mcp":
             authorization = self.headers.get("Authorization")
             if authorization not in ("Bearer " + mcp_token, "Bearer " + mcp_token_next):
@@ -396,6 +398,59 @@ class Site(BaseHTTPRequestHandler):
                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}]
         self.reply("".join("data: " + json.dumps(row) + "\n\n" for row in chunks) + "data: [DONE]\n\n",
                    content="text/event-stream")
+
+    def claude_message(self, payload, raw):
+        from claude_provider import message_stream, text_block, tool_block
+
+        key = "fixture-claude-key"
+        authorized = self.headers.get("x-api-key") == key or self.headers.get("Authorization") == "Bearer " + key
+        if not authorized or key.encode() in raw or mcp_token.encode() in raw or payload.get("model") != "claude-sonnet-4-6":
+            error = {"type": "authentication_error", "message": "Invalid Claude fixture request"}
+            return self.reply({"type": "error", "error": error}, 403)
+        messages = payload.get("messages", [])
+        parts = [part for message in messages for part in message.get("content", []) if isinstance(part, dict)]
+        used = {part["name"] for part in parts if part["type"] == "tool_use"}
+        observed = json.dumps([part for part in parts if part["type"] == "tool_result"])
+        tools = {tool["name"] for tool in payload.get("tools", [])}
+        source = "/workspace/README.md"
+        result = "Claude VM source verified"
+        compute = Path("/fixture/compute").is_dir()
+        mcp = '"mcp_enabled" = true' in Path("/fixture/candidate.toml").read_text()
+        if "ACCEPT_CLAUDE_WORKER" not in json.dumps(messages):
+            block = text_block("Claude fixture expects the Worker acceptance goal")
+        elif "Read" not in used:
+            block = tool_block("Read", {"file_path": source})
+        elif "synthetic source" not in observed:
+            block = text_block("Claude fixture could not verify the source read")
+        elif "Edit" not in used:
+            block = tool_block("Edit", {"file_path": source, "old_string": "synthetic source", "new_string": result})
+        elif compute and "Bash" not in used:
+            block = tool_block("Bash", {
+                "command": "ra-compute run /bin/sh -ec 'cat /workspace/README.md > /build/claude-result; cat /build/claude-result'",
+                "description": "Verify the edited fixture in shared compute",
+            })
+        elif compute and result not in observed:
+            block = text_block("Claude fixture did not observe the shared compute result")
+        elif mcp and "mcp__gitlab__get_pipeline" not in used:
+            if "mcp__gitlab__get_pipeline" not in tools:
+                block = text_block("Claude fixture did not receive the GitLab MCP read tool")
+            else:
+                block = tool_block("mcp__gitlab__get_pipeline", {"id": "lab/fixture", "pipeline_id": 10248})
+        elif mcp and "fixture project 496 pipeline 10248 success" not in observed:
+            block = text_block("Claude fixture did not observe the GitLab MCP result")
+        else:
+            if mcp:
+                Path("/var/lib/ra-fixture/claude-mcp-observed").touch()
+            block = text_block("Claude Worker verified")
+        message = {
+            "id": f"msg_fixture_claude_{len(used)}", "type": "message", "role": "assistant",
+            "model": payload["model"], "content": [block], "stop_sequence": None,
+            "stop_reason": "tool_use" if block["type"] == "tool_use" else "end_turn",
+            "usage": {"input_tokens": 17, "output_tokens": 11},
+        }
+        if payload.get("stream"):
+            return self.reply(message_stream(message), content="text/event-stream")
+        return self.reply(message)
 
 
 def docker_socket():

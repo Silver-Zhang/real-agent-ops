@@ -9,7 +9,7 @@
 | GitLab 请求和任务入口 | [test_gitlab.py](test_gitlab.py)、[test_events.py](test_events.py)、[test_mentions.py](test_mentions.py)、[test_ingress.py](test_ingress.py)、[test_end_to_end.py](test_end_to_end.py) |
 | 项目管理和发布 | [test_project_onboarding.py](test_project_onboarding.py)、[test_publication.py](test_publication.py)、[test_publish_task.py](test_publish_task.py) |
 | 调度、回执和历史状态 | [test_executor.py](test_executor.py)、[test_store.py](test_store.py)、[test_worker.py](test_worker.py)、[test_worker_lifecycle.py](test_worker_lifecycle.py) |
-| 模型后端和 Worker 隔离 | [test_opencode.py](test_opencode.py)、[test_worker_provider.py](test_worker_provider.py)、[test_worker_oci.py](test_worker_oci.py)、[test_worker_systemd.py](test_worker_systemd.py) |
+| 模型后端和 Worker 隔离 | [test_opencode.py](test_opencode.py)、[test_worker_provider.py](test_worker_provider.py)、[test_model_profiles.py](test_model_profiles.py)、[test_claude_native.py](test_claude_native.py)、[test_worker_oci.py](test_worker_oci.py)、[test_worker_systemd.py](test_worker_systemd.py) |
 | Git 工作区、证据与恢复 | [test_workspace.py](test_workspace.py)、[test_workspace_safety.py](test_workspace_safety.py)、[test_gitlink_evidence.py](test_gitlink_evidence.py)、[test_evidence_recovery.py](test_evidence_recovery.py)、[test_shared_archives.py](test_shared_archives.py) |
 | 计算、依赖和存储 | [test_local_runtime.py](test_local_runtime.py)、[test_compute_environments.py](test_compute_environments.py)、[test_compute_dependencies.py](test_compute_dependencies.py)、[test_compute_review.py](test_compute_review.py)、[test_storage.py](test_storage.py)、[test_remote.py](test_remote.py)、[test_rmc_highfive.py](test_rmc_highfive.py) |
 | 部署、配置与兼容 | [test_site_profile.py](test_site_profile.py)、[test_deployment.py](test_deployment.py)、[test_service_layout.py](test_service_layout.py)、[test_startup.py](test_startup.py)、[test_product_config.py](test_product_config.py)、[test_data_cutover.py](test_data_cutover.py)、[test_legacy_control.py](test_legacy_control.py) |
@@ -28,6 +28,18 @@ python3 -B -m unittest discover -s tests -t . -v
 
 第一个命令验证发布切换、回退和服务路径。完整回归会报告需要专用 OpenCode、OCI 或 CMake 夹具的跳过项。
 
+## 原生模型后端
+
+设置 `RA_TEST_OPENCODE_BIN` 为符合 [OpenCode 发布锁](../real_agent/opencode.lock.json) 的二进制绝对路径，可运行 `tests.test_worker_provider` 验证 provider 请求协议、模型、推理强度和凭据选择。Claude Code 的原生用例使用 [Claude Code 发布锁](../real_agent/claude.lock.json) 中的二进制和回环网络。例如，从 `agent/` 运行以下命令并将路径换成已校验的二进制。
+
+```bash
+RA_TEST_CLAUDE_BIN=/absolute/path/to/claude RA_TEST_CLAUDE_TIMINGS=1 \
+  bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
+  python3 -B -m unittest -v tests.test_claude_native
+```
+
+用例核对流式终态、Markdown、文件工具、原生续接、MCP 读写与鉴权错误。计时模式输出首次模型请求、CLI 总耗时和可用的峰值 RSS。受控模型服务走回环网络，测量用于比较 CLI 开销。
+
 ## GitLab CI
 
 Server 29 的专用 CI VM 上，MR 使用 `real-agent-release`，默认分支使用 `real-agent-protected-release`。两个 Runner 分属独立的普通系统账号，各自使用独立 HOME 和工作目录。默认分支的 Runner 在 GitLab 标记为受保护，只接带标签的作业。作业共用一个 GitLab `resource_group`，避免占满同一台 VM。
@@ -39,6 +51,8 @@ Server 29 的专用 CI VM 上，MR 使用 `real-agent-release`，默认分支使
 Runner 使用持久化 Shell executor。GitLab 项目的 Developer 可运行普通 MR 作业，受保护的默认分支作业使用不同账号。生产凭据和部署接收目录留在现役环境，VM 只使用 CI 所需的合成夹具。
 
 [rehearse_deployment_vm.sh](rehearse_deployment_vm.sh) 用隔离虚拟机验证安装、升级、故障恢复和回退。默认升级基线为 Server 29 验收过的 `0597622`，使用 `RA_TEST_FROM_REVISION=fe9e662` 可重测旧凭据和缓存迁移。调整基线前先核对现役发布及其配置兼容性。CI 传入从同一提交生成的 `RA_TEST_CANDIDATE_ARCHIVE`，本地可用工作区内容生成候选。OpenCode 版本和摘要来自 [发布锁](../real_agent/opencode.lock.json)。失败时作业日志显示控制台尾部，可从失败产物下载完整来宾日志。
+
+将 `RA_TEST_CLAUDE_BIN` 指向同一固定版本，可让部署演练另外装入并启动 Claude Code Worker。演练使用合成的 Anthropic Messages 服务和 GitLab MCP，验证源码操作、回帖和站点切换。完整计算夹具也启用 Claude 的编译结果检查。
 
 CMake 3.12.4 和 RMC/HighFive 两项需要专项夹具。修改旧工具链时，向 `tests.test_compute_review` 提供官方校验的 `RA_TEST_CMAKE312_BIN`。修改 RMC 加载、嵌套依赖或其挂载时，另外提供本地 RMC Git 对象和隔离 OCI 存储，运行 `tests.test_rmc_highfive`。
 

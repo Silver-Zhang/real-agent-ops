@@ -50,8 +50,17 @@ def public_identifier(value):
 def report(profile, site, config):
     layout = values(site, profile)  # Strict public TOML schema, including nested keys.
     site = deepcopy(site)
-    model = site["agent"]["opencode"]
-    model.update(endpoint=origin(model["endpoint"]), model=public_identifier(model["model"]))
+    agent = site["agent"]
+    opencode = agent["opencode"]
+    models = [opencode, *opencode.get("profiles", {}).values()]
+    if "claude_code" in agent:
+        models.append(agent["claude_code"])
+    for model in models:
+        if "endpoint" in model:
+            model["endpoint"] = origin(model["endpoint"])
+        if "model" in model:
+            model["model"] = public_identifier(model["model"])
+        model.pop("credential", None)
     site["control"]["allowed_projects"] = [public_identifier(p) for p in site["control"]["allowed_projects"]]
     images = {site["compute"]["image"], *site["compute"].get("allowed_images", [])}
     compute_defaults = compute_overrides(site["resources"]["compute"])
@@ -60,13 +69,14 @@ def report(profile, site, config):
     for pid, item in settings["projects"].items():
         compute = item.get("compute", {})
         image = compute.get("image", site["compute"]["image"])
+        backend = item.get("backend", settings["backend"])
         projects[pid] = {
             "path": public_identifier(item["path"]), "remote_origin": origin(item["remote"]),
             "enabled": pid in config.allowed_projects, "merge_requests": item.get("merge_requests"),
             "allow_forks": item.get("allow_forks", False),
             "allow_developer_members": item.get("allow_developer_members", False),
             "source_profile": item.get("source_profile", "default"),
-            "backend": public_identifier(item.get("backend", settings["backend"])),
+            "backend": public_identifier(backend),
             "timeout_seconds": item.get("timeout_seconds", config.executor_timeout_seconds),
             "compute": {**compute_defaults, **compute_overrides(compute),
                         "image": image if image in images else None},
@@ -74,6 +84,9 @@ def report(profile, site, config):
             "submodule_origins": [{"source": origin(url), "mirror": origin(mirror)}
                                  for url, mirror in item.get("submodule_remotes", {}).items()],
         }
+        if backend == "opencode":
+            selected = item.get("model_profile", opencode.get("default_profile", "default"))
+            projects[pid]["model_profile"] = public_identifier(selected)
 
     backends = {}
     for name, entry in settings["backends"].items():
@@ -84,6 +97,9 @@ def report(profile, site, config):
             installed = {"verified": True, "binary": entry["binary"]}
             if name == "opencode":
                 installed.update(version=OPENCODE_VERSION, sha256=OPENCODE_SHA256)
+            elif name == "claude-code" and entry.get("type") == "claude-code":
+                lock = json.loads((RELEASE / "real_agent/claude.lock.json").read_text(encoding="utf-8"))
+                installed.update(version=lock["version"], sha256=lock["binary_sha256"])
             else:
                 installed["sha256"] = entry["sha256"]
         except (KeyError, TypeError, ValueError, OSError, control.ConfigError):

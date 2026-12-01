@@ -49,6 +49,8 @@ class OpenCodeModelProfilesTests(unittest.TestCase):
             {"credential": "../../wrong"},
             {"provider": "anthropic", "effort": "minimal"},
             {"endpoint": "http://wrong.invalid/v1"},
+            {"endpoint": "https://wrong.invalid:65536/v1"},
+            {"endpoint": "https://wrong.invalid:0/v1"},
             {"output_tokens": False},
         )
         for overrides in invalid:
@@ -63,3 +65,25 @@ class OpenCodeModelProfilesTests(unittest.TestCase):
             request = {"projects": {"42": {**project, "model_profile": name}}}
             result = parse_settings(json.dumps(request), self.site)
             self.assertEqual(result["projects"]["42"]["model_profile"], name)
+
+    def test_claude_credentials_are_loaded_only_when_configured(self):
+        self.assertEqual(values(self.site)["CLAUDE_BINARY"], "")
+        self.assertNotIn("claude-api-key", model_credential_names(self.agent))
+        self.agent["claude_code"] = {
+            "binary": "/opt/fixtures/claude", "endpoint": "https://model.invalid/anthropic",
+            "model": "flash-fixture", "credential": "messages-key", "output_tokens": 2048, "effort": "high",
+        }
+        layout = values(self.site)
+        self.assertEqual(layout["CLAUDE_BINARY"], "/opt/fixtures/claude")
+        self.assertEqual(model_credential_names(self.agent)["claude-api-key"], "messages-key")
+        self.assertIn("LoadCredential=claude-api-key:", layout["MODEL_CREDENTIAL_UNITS"])
+        endpoint = self.agent["claude_code"]["endpoint"]
+        for invalid in ("https://model.invalid:bad", "https://model.invalid:0"):
+            self.agent["claude_code"]["endpoint"] = invalid
+            with self.assertRaises(ValueError):
+                values(self.site)
+        self.agent["claude_code"]["endpoint"] = endpoint
+        for binary in ("./claude", "/opt/../claude"):
+            self.agent["claude_code"]["binary"] = binary
+            with self.assertRaises(ValueError):
+                values(self.site)

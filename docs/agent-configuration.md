@@ -8,7 +8,7 @@
 | 项目指令 | 对应业务仓库根目录的 `AGENTS.md` | Worker 读取当前 MR 的 `/workspace/AGENTS.md` |
 | 公共 Skills | [agent/deploy/worker/skills/](../agent/deploy/worker/skills/) 中各目录的 `SKILL.md` | 安装到 `/opt/real-agent/share/skills/` |
 | 项目 Skills | 对应业务仓库的 `.opencode/skills/<名称>/SKILL.md` | Worker 从当前 MR 的 `/workspace/.opencode/skills/` 加载 |
-| 后端与模型 | `deployment.toml` 的 `agent` 段 | Control 按项目选择后端，Worker 用站点参数启动 OpenCode |
+| 后端与模型 | `deployment.toml` 的 `agent` 段 | Control 按项目选择后端和模型配置，Worker 启动对应的 CLI |
 | 资源、站点与凭据 | 根目录的 `deployment.toml` | 发布时渲染服务单元；凭据取自受限文件 |
 
 本仓库根目录的 [AGENTS.md](../AGENTS.md) 用于开发和维护本仓库。更新线上 Worker 的公共指令或 Skills 时，修改对应源码后，随 Worker RootFS 重新构建并发布。项目指令和 Skills 跟随 GitLab 核实的 MR 工作区加载。OpenCode 的启动配置由 Worker 生成，项目的可执行 OpenCode 配置和插件加载处于禁用状态。 [RootFS 构建脚本](../agent/tools/prepare.sh) · [OpenCode 后端](../agent/real_agent/agent_backend.py)
@@ -21,13 +21,13 @@ Worker 从只读任务文件取得管理员选定的配置，OpenCode 直接通�
 
 管理员将模型密钥保存在 `<paths.config_dir>/credentials/` 下。目录权限为 `0700`，文件为 `root:root 0600`。`credential` 填文件名，默认 `model-api-key`，命名配置可复用站点密钥或使用独立文件。systemd 在每次启动分析 Worker 时载入已配置的模型凭据，OpenCode 使用所选配置对应的凭据。轮换同名文件后，下一个启动的 Worker 自动使用新密钥。
 
-模型请求时限与整项任务时限分别由 `resources.worker_policy.provider_timeout_seconds` 和 `executor_timeout_seconds` 配置，均可用 `0` 表示不限时。
+模型请求时限与整项任务时限分别由 `resources.worker_policy.provider_timeout_seconds` 和 `executor_timeout_seconds` 配置。设为 `0` 时，平台不另外限制相应时长，CLI 或模型服务仍可能有自己的请求时限。
 
 ## Agent 可用的工具
 
 | 工具 | 用途 |
 | --- | --- |
-| OpenCode 内置工具 | 在隔离的 Worker 中读取和修改当前 MR 的源码 |
+| CLI 内置工具 | 在隔离的 Worker 中读取和修改当前 MR 的源码 |
 | [ra-compute](../agent/tools/ra-compute) | 在项目计算容器内执行编译和测试，复用该 MR 的 `/build` |
 | GitLab MCP `get_merge_request` | 分页读取当前 MR 的评论，按讨论 ID 找到对应评审线程 |
 | [ra-publish](../agent/tools/ra-publish) | 将已授权的文件更新交给 Control 核验和发布 |
@@ -42,7 +42,7 @@ Worker 使用 GitLab Markdown Uploads API 收发附件，复用 `gitlab-mcp-toke
 
 ## MCP
 
-在站点 `deployment.toml` 中设置 `gitlab.mcp_enabled = true` 后，OpenCode 直接连接 `<gitlab.url>/api/v4/mcp`。该配置默认关闭。Control 负责接单和回执，Worker 执行 GitLab MCP 调用，Runtime 负责计算。
+在站点 `deployment.toml` 中设置 `gitlab.mcp_enabled = true` 后，OpenCode 和 Claude Code 都直接连接 `<gitlab.url>/api/v4/mcp`。该配置默认关闭。Control 负责接单和回执，Worker 执行 GitLab MCP 调用，Runtime 负责计算。
 
 使用站点的 GitLab Agent 账号创建细粒度个人访问令牌，添加用户级 `MCP tool → Execute`。管理员将令牌保存为 `<paths.config_dir>/credentials/gitlab-mcp-token`，文件由 root 所有，权限为 `0600`。systemd 启动分析 Worker 和回帖 Worker 时加载凭据。轮换时在同目录原子替换文件，下一次启动的 Worker 使用新令牌。核对读工具和回帖都可用后，再撤销旧令牌。 [GitLab MCP 认证](https://docs.gitlab.com/user/model_context_protocol/mcp_server/#authentication)
 
@@ -62,10 +62,20 @@ GitLab 拒绝 MCP 访问时，Job 日志仍可通过原有 HTTPS 查询。如果
 
 Control 登记最终回复后，通过本机 socket 启动一个回帖 Worker。这个 Worker 使用与分析 Worker 相同的账号和 RootFS，校验令牌身份后直接调用官方 `save_note`，再把回复 ID 交回 Control。Control 保存回执和去重标记，回执丢失时通过 REST 核对原讨论。Issue 回帖和代码发布沿用已有流程。GitLab 按 `@real-agent` 在目标项目中的权限校验 MCP 调用。 [19.5.8 MCP 工具定义](https://gitlab.com/gitlab-org/gitlab/-/blob/v19.5.8-ee/app/services/mcp/tools/notes/save_note_service.rb)
 
-## 升级 OpenCode 和增加后端
+## Claude Code
+
+在 `deployment.toml` 增加 `[agent.claude_code]`，填写 `binary`、`endpoint`、`model`、`output_tokens` 和可选的 `effort`。`binary` 指向管理员准备的固定版本 Linux 二进制。部署时核对 [Claude Code 锁文件](../agent/real_agent/claude.lock.json) 中的 SHA-256，再装入 Worker RootFS。Claude Code 连接 Anthropic Messages 兼容接口。例如 DeepSeek Flash 使用 `https://api.deepseek.com/anthropic` 和 `deepseek-flash`。[DeepSeek 接入文档](https://api-docs.deepseek.com/guides/anthropic_api/)
+
+模型凭据使用与 OpenCode 相同的受限目录。Claude Code 的默认文件名为 `claude-api-key`，可用 `credential` 改成站点已有的文件名。CLI 使用固定的 `apiKeyHelper` 读取本次 systemd 凭据。输出 token 仍受目标模型和 Claude Code 的上限约束。普通任务的评论用法不变。
+
+在 `[agent]` 中设置 `backend = "claude-code"` 会选择站点默认后端。在 `worker.json` 单个项目条目中填写同样的 `backend` 可单独切换。切换后，Agent 使用已核验的讨论历史继续任务，后续按原讨论恢复该后端的原生会话。Claude 的模型或服务地址发生变化时也从已核验的讨论历史接续。两个 CLI 都使用相同的 MR 工作区、计算、附件、发布确认和回帖入口。
+
+Claude Code 使用非交互模式启动。Worker 显式加载公共指令，列出公共和项目 Skills 供 Claude 通过 Read 读取。项目内的 Claude Code hooks 和本地设置处于禁用状态。 [Claude Code CLI](https://code.claude.com/docs/en/headless)
+
+## 升级 CLI 和增加后端
 
 OpenCode 版本、下载地址和摘要由 [opencode.lock.json](../agent/real_agent/opencode.lock.json) 固定。升级时在同一变更中更新锁文件，按新锁准备构建输入和 Runner 的测试二进制，再验证任务运行、会话续接、工具和 Skills 的加载。
 
-当前发布脚本安装 OpenCode。其他 CLI 需要先随候选 Worker RootFS 打包，再在 `worker.json` 登记。能从标准输入接收任务、向标准输出写纯文本的程序可复用 `text-command` 适配器，二进制安装在 `/opt/real-agent/adapters/<名称>`，登记时填写 SHA-256。需要原生会话或专用工具协议的 CLI，应在 Worker 适配层实现并验收。各后端共用项目的计算镜像、资源限制和 Runtime。 [后端适配层](../agent/real_agent/agent_backend.py) · [部署验收](deployment.md#验收)
+发布脚本安装 OpenCode，并按站点配置安装 Claude Code。其他 CLI 需要先随候选 Worker RootFS 打包，再在 `worker.json` 登记。能从标准输入接收任务、向标准输出写纯文本的程序可复用 `text-command` 适配器，二进制安装在 `/opt/real-agent/adapters/<名称>`，登记时填写 SHA-256。各后端共用项目的计算镜像、资源限制和 Runtime。 [后端适配层](../agent/real_agent/agent_backend.py) · [部署验收](deployment.md#验收)
 
 [项目接入与配置](projects.md) · [资源与时限](configuration-reference.md) · [脚本索引](../agent/tools/README.md)

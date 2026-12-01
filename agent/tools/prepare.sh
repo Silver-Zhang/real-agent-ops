@@ -53,7 +53,7 @@ prepare_rootfs() {
     [[ ! -e $root/opt/real-agent && ! -L $root/opt/real-agent ]] || fail "existing Worker payload"
     install -d -o 0 -g 0 -m 0755 -- "$root/opt/real-agent/bin" "$root/opt/real-agent/lib/real_agent"
     local file name worker_config=$agent/deploy/worker
-    for file in __init__.py worker_runner.py agent_backend.py sandbox_client.py compute_terminal.py gitlab.py worker_reply.py attachments.py; do
+    for file in __init__.py worker_runner.py agent_backend.py claude_backend.py sandbox_client.py compute_terminal.py gitlab.py worker_reply.py attachments.py; do
         install -o 0 -g 0 -m 0444 -- "$agent/real_agent/$file" "$root/opt/real-agent/lib/real_agent/$file"
     done
     install -d -o 0 -g 0 -m 0755 -- "$root/opt/real-agent/share/skills"
@@ -68,6 +68,15 @@ prepare_rootfs() {
         find "$root/opt/real-agent/share/skills" -type f ! -perm /111 -exec chmod 0444 {} +
     fi
     install -o 0 -g 0 -m 0555 -- "$binary" "$root/opt/real-agent/opencode"
+    if [[ -n $CLAUDE_BINARY ]]; then
+        trusted_ancestry "$(dirname -- "$CLAUDE_BINARY")"
+        expected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["binary_sha256"])' \
+            "$agent/real_agent/claude.lock.json")
+        [[ -f $CLAUDE_BINARY && ! -L $CLAUDE_BINARY && $(stat -c %u -- "$CLAUDE_BINARY") == 0 \
+            && $(sha256sum < "$CLAUDE_BINARY" | cut -d ' ' -f 1) == "$expected" ]] || \
+            fail "Claude Code binary does not match the release lock"
+        install -o 0 -g 0 -m 0555 -- "$CLAUDE_BINARY" "$root/opt/real-agent/claude"
+    fi
     install -o 0 -g 0 -m 0555 -- "$agent/tools/ra-attachment" "$root/opt/real-agent/bin/ra-attachment"
     install -o 0 -g 0 -m 0555 -- "$agent/tools/ra-compute" "$root/opt/real-agent/bin/ra-compute"
     install -o 0 -g 0 -m 0555 -- "$agent/tools/ra-publish" "$root/opt/real-agent/bin/ra-publish"
@@ -138,6 +147,7 @@ prepare_rootfs() {
         rg --version
         /usr/bin/python3 -B -s -P -c "import http.server, ssl, socket, termios, real_agent.worker_runner"
         /opt/real-agent/opencode --version
+        if test -x /opt/real-agent/claude; then /opt/real-agent/claude --version; fi
         ra-attachment --help
         ra-compute --help
         ra-publish --help

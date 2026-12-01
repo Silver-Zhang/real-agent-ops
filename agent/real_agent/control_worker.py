@@ -38,6 +38,9 @@ def verify_backend(name, entry):
     if name == "opencode":
         guest = Path("opt/real-agent/opencode")
         digest = OPENCODE_SHA256
+    elif name == "claude-code" and entry.get("type") == "claude-code":
+        guest = Path("opt/real-agent/claude")
+        digest = json.loads(Path(__file__).with_name("claude.lock.json").read_text())["binary_sha256"]
     elif entry.get("type") == "text-command":
         guest = Path("opt/real-agent/adapters") / name
         digest = entry.get("sha256")

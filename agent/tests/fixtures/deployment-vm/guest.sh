@@ -61,6 +61,9 @@ cp -a /usr /opt/ra-base/
 cp -a /bin /sbin /lib /lib64 /opt/ra-base/
 cp -a /etc/ld.so.cache /opt/ra-base/etc/
 install -m 0555 /fixture/opencode /opt/opencode
+if [[ -f /fixture/claude ]]; then
+    install -m 0555 /fixture/claude /opt/claude
+fi
 gitlab_host=$(python3 -c 'import sys;from urllib.parse import urlsplit;print(urlsplit(sys.argv[1]).hostname)' "$GITLAB_URL")
 printf '%s %s\n' "${GITLAB_NETWORK%/*}" "$gitlab_host" >> /etc/hosts
 openssl req -x509 -nodes -days 2 -newkey rsa:2048 -subj "/CN=$gitlab_host" \
@@ -152,9 +155,11 @@ assert data["effective"]["docker_socket"] == socket
 project = data["projects"]["496"]
 assert project["enabled"] and project["path"] == "lab/fixture" and project["backend"] == "opencode"
 assert data["backends"]["opencode"]["verified"]
+if "claude_code" in data["deployment"]["agent"]:
+    assert data["backends"]["claude-code"]["verified"]
 # The fixture socket path contains the synthetic token name as a directory component.
 public = raw.replace(gitlab_socket, "")
-assert all(secret not in public for secret in ("fixture-webhook", "fixture-gitlab", "fixture-model"))
+assert all(secret not in public for secret in ("fixture-webhook", "fixture-gitlab", "fixture-model", "fixture-claude-key"))
 ' "$root" "$DOCKER_SOCKET" "$GITLAB_SOCKET"
     systemctl is-active real-agent-control real-agent-runtime real-agent-worker-launch.socket
     if [[ -f "$root/units/real-agent-worker-reply.socket" ]]; then
@@ -211,6 +216,9 @@ if note == 123:
     expected = "> ```sh\n> /workspace/bin/check --version\n> ```"
 if note == 117:
     prompt += " ACCEPT_REVOKED_MCP"
+if sys.argv[4] == "claude":
+    prompt = "@real-agent ACCEPT_CLAUDE_WORKER"
+    expected = "Claude Worker verified"
 if note in (104, 105):
     prompt += f" NETWORK_PARALLEL_{note}"
     expected += f" ({note})"
@@ -313,6 +321,9 @@ PY
 # Modern releases use these files. The legacy release reads its model key from control.env.
 install -d -m 0700 "$CONFIG_DIR/credentials"
 (umask 077; printf '%s\n' fixture-direct-key > "$CONFIG_DIR/credentials/test-model")
+if [[ -f /fixture/claude ]]; then
+    (umask 077; printf '%s\n' fixture-claude-key > "$CONFIG_DIR/credentials/test-claude")
+fi
 if grep -q '"mcp_enabled" = true' /fixture/candidate.toml; then
     mcp_token=$CONFIG_DIR/credentials/gitlab-mcp-token
     (umask 077; printf '%s\n' fixture-mcp-credential > "$mcp_token")
@@ -344,7 +355,7 @@ if plan_candidate > /tmp/model-plan.log 2>&1; then
     echo 'model credential with mode 0644 unexpectedly passed'
     exit 1
 fi
-grep -q 'OpenCode model credential must be' /tmp/model-plan.log
+grep -q 'model credential must be' /tmp/model-plan.log
 chmod 0600 "$CONFIG_DIR/credentials/test-model"
 echo RA_REHEARSAL_MODEL_CREDENTIAL_CHECK=ok
 if [[ -n ${mcp_token:-} ]]; then
@@ -378,6 +389,35 @@ check two
 active=$(systemctl show real-agent-control -p WorkingDirectory --value)
 bash "$active/tools/prepare.sh" project 496 --traversal-acl
 echo RA_REHEARSAL_UPGRADE=ok
+if [[ -f /fixture/claude ]]; then
+    cmp /fixture/claude "$active/worker-root/opt/real-agent/claude"
+    # Select Claude for one synthetic MR, then restore OpenCode for the remaining scenarios.
+    worker_config=$CONFIG_DIR/worker.json
+    cp "$worker_config" /run/ra-fixture-worker-opencode.json
+    python3 - "$worker_config" <<'PY'
+import json, sys
+from pathlib import Path
+
+config = Path(sys.argv[1])
+data = json.loads(config.read_text())
+data["projects"]["496"]["backend"] = "claude-code"
+config.write_text(json.dumps(data))
+PY
+    systemctl restart real-agent-control
+    curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "$HEALTH_URL" >/dev/null
+    note 1510 6 claude
+    printf '%s\n' 'Claude VM source verified' | cmp - "$WORKER_WORKSPACES/496/mr-6/repo/README.md"
+    if [[ -d /fixture/compute ]]; then
+        printf '%s\n' 'Claude VM source verified' | cmp - "$RUNTIME_ENVIRONMENTS/496/mr-6/build/claude-result"
+    fi
+    if [[ -n ${mcp_token:-} ]]; then
+        test -f /var/lib/ra-fixture/claude-mcp-observed
+    fi
+    cat /run/ra-fixture-worker-opencode.json > "$worker_config"
+    systemctl restart real-agent-control
+    curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "$HEALTH_URL" >/dev/null
+    echo RA_REHEARSAL_CLAUDE_WORKER=ok
+fi
 if [[ -n ${mcp_token:-} ]]; then
     systemctl is-active real-agent-worker-reply.socket
     [[ $(systemctl show real-agent-control.service -p LoadCredential --value) != *gitlab-mcp-token* ]]
@@ -639,10 +679,11 @@ fi
 python3 -B - <<'PY'
 import json, os, sqlite3
 from pathlib import Path
+from uuid import UUID
 
 with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3?mode=ro", uri=True) as db:
     rows = db.execute("SELECT note_id, reply_note_id FROM tasks ORDER BY reply_note_id").fetchall()
-    notes = [101]
+    notes = [101, 1510] if Path("/fixture/claude").is_file() else [101]
     def add_parallel(first, second):
         pair = [note for note, _ in rows[len(notes):len(notes) + 2]]
         assert set(pair) == {first, second}, pair
@@ -661,6 +702,12 @@ with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3
         for n in (111, 112):
             receipt = json.loads(db.execute("SELECT result_json FROM tasks WHERE note_id=?", (n,)).fetchone()[0])
             assert receipt["kept_results"] == [f"results/496/mr-3/note-{n}/tally.csv"], receipt
+    if Path("/fixture/claude").is_file():
+        state = Path(os.environ["CONTROL_STATE"]) / "tasks/jobs/note-1510/state.json"
+        result = json.loads(state.read_text())["result"]
+        assert result["metadata"]["adapter"] == "claude-code", result
+        session = result["executor_session_id"]
+        assert str(UUID(session)) == session
     assert rows == [(note, 1000 + i) for i, note in enumerate(notes + [103])], rows
 PY
 if [[ -n ${mcp_token:-} ]]; then echo RA_REHEARSAL_MCP_ROLLBACK=ok; fi
