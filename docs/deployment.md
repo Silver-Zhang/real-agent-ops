@@ -2,6 +2,16 @@
 
 在 Agent 部署主机使用已审查的完整提交安装或升级 Agent。首次安装需先准备账号、配置和 Worker 底座。升级现有服务可从发布包开始。 [准备发布包](#准备发布包)
 
+## Server 29 自动发布
+
+项目的 `main` 仅通过 MR 更新，并要求流水线成功。默认分支的受保护 Runner 通过回归和演练后，把同一流水线的 `release-archive` 交给 `deploy-production`。部署作业和 CI VM 上的测试串行执行。
+
+管理员把 `agent/tools/deploy_from_ci.py` 安装为宿主的 `/usr/local/sbin/real-agent-ci-deploy`，由 root 管理。Runner 的发布账号使用独立 SSH 密钥和已核验的宿主公钥，在 `~/.ssh/real-agent-deploy.conf` 中配置 `real-agent-production`。管理员在宿主为该密钥设置固定命令和 `restrict`，并只允许专用账号用 `sudo` 运行这条固定命令。固定参数依次为项目的 HTTPS Git 地址、已校验的 Worker 底座和独立存放的 OpenCode 二进制。
+
+首次验收从发布账号发送 `plan`、完整提交号、归档 SHA-256、空行，再追加 `agent.tar` 原始内容。预检只读取现役状态。正式作业以 `apply` 和短期 CI 作业令牌替换动作与空行。宿主使用令牌从 GitLab 核对当前 `main` 和归档内容，执行原有预检和切换。宿主有在途任务时限时等待。切换失败的恢复、健康和回执检查沿用部署工具。
+
+宿主部署工具或固定底座有变更时，管理员先核对并更新这些输入，再重试对应的发布作业。发布链接和运行版本可在 GitLab 的 production 环境记录中核对。
+
 ## 首次安装
 
 1. 按站点 `deployment.toml` 核对 Control、Worker、Runtime 的用户、组及 UID/GID，并检查 RPC、Workspace 组。Runtime 账号应能使用自己的 Rootless Docker。已有数据或旧服务的主机先识别这些数据的所有者和消费者。 [账户、服务和路径](architecture.md)
