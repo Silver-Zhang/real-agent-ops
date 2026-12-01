@@ -28,12 +28,14 @@ exec /usr/bin/unshare --mount --pid --fork --kill-child --propagation private /b
         done
         cd /workspace
     fi
-    if [ "$4" = dry-run ]; then
+    if [ "$4" = dry-run ] && [ -n "${CREDENTIALS_DIRECTORY:-}" ]; then
         # Mask live GitLab credentials in this private namespace before the
         # Runner or any agent code starts. A missing read-only token leaves
         # the MCP path as a non-regular file, which both backends ignore.
-        credentials=${CREDENTIALS_DIRECTORY:?}
-        /usr/bin/mount --bind /dev/null "$credentials/gitlab-api-header"
+        credentials=$CREDENTIALS_DIRECTORY
+        if [ -e "$credentials/gitlab-api-header" ]; then
+            /usr/bin/mount --bind /dev/null "$credentials/gitlab-api-header"
+        fi
         if [ -e "$credentials/gitlab-mcp-token" ]; then
             token=/dev/null
             if [ -f "$credentials/gitlab-mcp-dry-run-token" ]; then
