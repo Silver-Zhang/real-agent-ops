@@ -379,6 +379,10 @@ assert json.load(request.urlopen(req,timeout=5))["notes"] == notes
 print(f"RA_REHEARSAL_NOTE={note} reply={reply}", flush=True)
 PY
 }
+restart_control() {
+    systemctl restart real-agent-control
+    curl -fsS --retry 30 --retry-connrefused --retry-delay 1 --retry-max-time 30 --max-time 2 "$HEALTH_URL" >/dev/null
+}
 select_fixture_backend() {
     python3 - "$CONFIG_DIR/worker.json" "$1" <<'PY'
 import json, sys
@@ -475,8 +479,7 @@ if [[ -f /fixture/claude ]]; then
     claude_workspace="$WORKER_WORKSPACES/496/mr-6/repo"
     runuser -u "$WORKER_USER" -- sh -c 'cd "$1"; printf staged > local.txt; git add local.txt; printf dirty >> local.txt' sh "$claude_workspace"
     select_fixture_backend claude-code
-    systemctl restart real-agent-control
-    curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "$HEALTH_URL" >/dev/null
+    restart_control
     note 1510 6 claude
     printf '%s\n' 'Claude VM source verified' | cmp - "$WORKER_WORKSPACES/496/mr-6/repo/README.md"
     if [[ -d /fixture/compute ]]; then
@@ -486,8 +489,7 @@ if [[ -f /fixture/claude ]]; then
         test -f /var/lib/ra-fixture/claude-mcp-observed
     fi
     select_fixture_backend opencode
-    systemctl restart real-agent-control
-    curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "$HEALTH_URL" >/dev/null
+    restart_control
     note 1511 6 opencode-return 1510
     for task in 1510 1511; do
         grep -Eq '^RA_WORKER .*"stage":"AGENT_STARTED".*"resumed":false' "$CONTROL_STATE/tasks/jobs/note-$task/agent.stderr.log"
@@ -738,8 +740,7 @@ fi
 real-agent-deploy dispatch all
 if [[ -f /fixture/claude && ! -f /fixture/baseline-claude ]]; then
     select_fixture_backend claude-code
-    systemctl restart real-agent-control
-    curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "$HEALTH_URL" >/dev/null
+    restart_control
     control_pid=$(systemctl show real-agent-control -p MainPID --value)
     if real-agent-deploy rollback > /run/claude-rollback.log 2>&1; then
         echo 'rollback with a project using Claude unexpectedly passed'
