@@ -21,7 +21,7 @@ sudo python3 -B "$release/tools/show_config.py"
 
 管理员把 `agent/tools/deploy_from_ci.py` 安装为宿主的 `/usr/local/sbin/real-agent-ci-deploy`，由 root 管理。Runner 的发布账号使用独立 SSH 密钥和已核验的宿主公钥，在 `~/.ssh/real-agent-deploy.conf` 中配置 `real-agent-production`。管理员在宿主为该密钥设置固定命令和 `restrict`，并只允许专用账号用 `sudo` 运行这条固定命令。固定参数依次为项目的 HTTPS Git 地址、已校验的 Worker 底座和独立存放的 OpenCode 二进制。
 
-首次验收从发布账号发送 `plan`、完整提交号、归档 SHA-256、空行，再追加 `agent.tar` 原始内容。预检只读取现役状态。正式作业以 `apply` 和短期 CI 作业令牌替换动作与空行。宿主使用令牌从 GitLab 核对当前 `main` 和归档内容，执行原有预检和切换。宿主有在途任务时限时等待。切换失败的恢复、健康和回执检查沿用部署工具。
+首次验收从发布账号发送 `plan`、完整提交号、归档 SHA-256、空行，再追加 `agent.tar` 原始内容。预检只读取现役状态，允许正式部署按锁下载的 CLI 尚未安装。正式作业以 `apply` 和短期 CI 作业令牌替换动作与空行。宿主使用令牌从 GitLab 核对当前 `main` 和归档内容，执行原有预检和切换。宿主有在途任务时限时等待。切换失败的恢复、健康和回执检查沿用部署工具。
 
 宿主部署工具或固定底座有变更时，管理员在合并前从已审查的候选核对并更新这些输入，保留能启动当前版本的配置。如果发布作业因宿主工具不一致而停止，更新输入后核对 `main`，再重试对应提交的流水线。发布链接和运行版本可在 GitLab 的 production 环境记录中核对。
 
@@ -31,7 +31,7 @@ sudo python3 -B "$release/tools/show_config.py"
 
 为 `cli-updates` 环境配置受保护、遮蔽的 `RA_CLI_UPDATE_TOKEN`。使用本项目 Developer 角色、`api` 范围的项目访问令牌，供检查作业创建分支提交和 MR。维护者按项目规则合并。计划所有者需有目标保护分支的合并权限。 [GitLab 定时流水线](https://docs.gitlab.com/ci/pipelines/schedules/) · [项目访问令牌](https://docs.gitlab.com/user/project/settings/project_access_tokens/)
 
-检查作业从官方 npm 注册表读取 OpenCode 的 `latest` 和 Claude Code 的 `stable`。它核对发布件完整性，提取 Linux x64 的单个可执行文件并计算 SHA-256。有更新才走正常 MR 回归和演练。正式发布时，宿主在验证当前 `main` 和归档后，按同一锁文件把二进制准备到 root 管理的 `<release_home>/cli-cache`，再安装到新发布目录。既有发布保留自己的可执行文件，回退时可以直接使用。
+检查作业从官方 npm 注册表读取 OpenCode 和 Claude Code 的 `latest`，只接受正式版本号和高于当前锁的版本。它核对发布件完整性，提取 Linux x64 的单个可执行文件并计算 SHA-256。有更新才走正常 MR 回归和演练。正式发布时，宿主在验证当前 `main` 和归档后，按同一锁文件把二进制准备到 root 管理的 `<release_home>/cli-cache`，再安装到新发布目录。既有发布保留自己的可执行文件，回退时可以直接使用。
 
 启用前可从受保护 Runner 环境运行一次只读检查。它访问上游，输出版本差异并在指定缓存里准备候选。
 

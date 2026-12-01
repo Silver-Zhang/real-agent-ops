@@ -44,7 +44,7 @@ RA_TEST_CLAUDE_BIN=/absolute/path/to/claude RA_TEST_CLAUDE_TIMINGS=1 \
 
 Server 29 的专用 CI VM 上，MR 使用 `real-agent-release`，默认分支使用 `real-agent-protected-release`。两个 Runner 分属独立的普通系统账号，各自使用独立 HOME 和工作目录。默认分支的 Runner 在 GitLab 标记为受保护，只接带标签的作业。作业共用一个 GitLab `resource_group`，避免占满同一台 VM。
 
-两个账号都使用 rootless Podman、KVM、已校验的 Ubuntu 镜像及离线计算夹具。安装可由普通账号创建用户和网络命名空间的 `bubblewrap`。CI 按锁文件准备 OpenCode 和 Claude Code，二进制缓存于各账号的 `$HOME/.cache/real-agent-ci/cli`。如已设置 `RA_TEST_OPENCODE_BIN` 或 `RA_TEST_CLAUDE_BIN`，其摘要匹配时直接复用。Runner 通过 Bash 登录 Shell 执行脚本，`.bash_logout` 仅在有终端时清屏。
+两个账号都使用 rootless Podman、KVM、已校验的 Ubuntu 镜像及离线计算夹具。CI 在已有的合成 OCI 夹具中以 `--network=none` 运行 Claude 原生测试，容器内只有回环网络。CI 按锁文件准备 OpenCode 和 Claude Code，二进制缓存于各账号的 `$HOME/.cache/real-agent-ci/cli`。如已设置 `RA_TEST_OPENCODE_BIN` 或 `RA_TEST_CLAUDE_BIN`，其摘要匹配时直接复用。Runner 通过 Bash 登录 Shell 执行脚本，`.bash_logout` 仅在有终端时清屏。
 
 回归作业检查脚本与配置语法，并运行完整测试和独立回环环境中的 Claude 原生测试。产品代码、部署配置、流水线或演练输入发生变化的 MR 在回归通过后执行演练，纯文档和普通单测改动的 MR 只跑回归。默认分支的提交流水线运行回归和演练，通过后才发布同一份提交归档。默认分支的定时流水线只运行 CLI 版本检查。演练产物配置为保留 7 天，正式 CI 归档配置为保留 90 天，GitLab 的最新产物保留策略仍适用。 [定期检查 CLI](../../docs/deployment.md#定期检查-cli-版本)
 

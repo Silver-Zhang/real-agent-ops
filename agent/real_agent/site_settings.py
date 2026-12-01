@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 DEFAULT_PROFILE = Path("/etc/real-agent-platform/deployment.toml")
 GITLAB_MCP_CREDENTIAL = Path("credentials/gitlab-mcp-token")
+GITLAB_MCP_DRY_RUN_CREDENTIAL = Path("credentials/gitlab-mcp-dry-run-token")
 
 
 def default_profile():
@@ -161,7 +162,8 @@ def values(site, path=PROFILE, commit=None):
     }.items():
         result[key] = str(value)
     check_keys("gitlab", gitlab, ("url", "proxy_ip", "allowed_sources", "bot_username",
-                              "git_author_name", "git_author_email"), ("bot_user_id", "mcp_enabled"))
+                              "git_author_name", "git_author_email"),
+               ("bot_user_id", "mcp_enabled", "mcp_dry_run_enabled"))
     url = gitlab["url"].rstrip("/")
     parsed = urlsplit(url)
     if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
@@ -186,7 +188,11 @@ def values(site, path=PROFILE, commit=None):
     mcp_enabled = gitlab.get("mcp_enabled", False)
     if type(mcp_enabled) is not bool:
         raise ValueError("gitlab.mcp_enabled must be a boolean")
+    dry_run_mcp = gitlab.get("mcp_dry_run_enabled", False)
+    if type(dry_run_mcp) is not bool or (dry_run_mcp and not mcp_enabled):
+        raise ValueError("gitlab.mcp_dry_run_enabled requires MCP to be enabled")
     result["GITLAB_MCP_UNIT"] = ""
+    result["GITLAB_MCP_DRY_RUN_UNIT"] = ""
     result["GITLAB_MCP_REPLY_SOCKET"] = result["LAUNCHER_SOCKET"] + ".reply"
     result["GITLAB_MCP_REPLY_DEPENDENCY"] = ""
     if mcp_enabled:
@@ -195,6 +201,9 @@ def values(site, path=PROFILE, commit=None):
         result["GITLAB_MCP_REPLY_DEPENDENCY"] = (
             "Requires=real-agent-worker-reply.socket\nAfter=real-agent-worker-reply.socket"
         )
+    if dry_run_mcp:
+        token = Path(result["CONFIG_DIR"]) / GITLAB_MCP_DRY_RUN_CREDENTIAL
+        result["GITLAB_MCP_DRY_RUN_UNIT"] = f"LoadCredential=gitlab-mcp-dry-run-token:{token}"
     result["GITLAB_UPSTREAM"] = f"{ip}:{parsed.port or 443}"
     result["GITLAB_NETWORK"] = f"{ip}/32"
     result["ALLOWED_SOURCES"] = ",".join(str(ipaddress.ip_network(net)) for net in sources)

@@ -19,7 +19,7 @@ REGISTRY = "https://registry.npmjs.org/"
 CLAUDE_RELEASES = "https://downloads.claude.ai/claude-code-releases"
 PACKAGES = {
     "opencode": ("opencode-ai", "latest", "opencode-linux-x64-baseline", "package/bin/opencode"),
-    "claude": ("@anthropic-ai/claude-code", "stable", "@anthropic-ai/claude-code-linux-x64", "package/claude"),
+    "claude": ("@anthropic-ai/claude-code", "latest", "@anthropic-ai/claude-code-linux-x64", "package/claude"),
 }
 
 

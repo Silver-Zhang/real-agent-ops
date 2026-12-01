@@ -88,13 +88,14 @@ test:
       export RA_TEST_OCI_ROOT
       cd agent
       env -u RA_TEST_CLAUDE_BIN python3 -B -m unittest discover -s tests -t . -v
-      bwrap --unshare-all --die-with-parent --clearenv \
-        --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
-        --dev /dev --proc /proc --tmpfs /tmp \
-        --ro-bind "$CI_PROJECT_DIR/deployment.toml" /deployment.toml --ro-bind "$CI_PROJECT_DIR/agent" /agent \
-        --ro-bind "$RA_TEST_CLAUDE_BIN" /opt/claude \
-        --setenv PATH /usr/bin:/bin --setenv HOME /tmp --setenv RA_TEST_CLAUDE_BIN /opt/claude \
-        --chdir /agent python3 -B -m unittest -v tests.test_claude_native
+      podman --root "$RA_TEST_OCI_ROOT/store" --runroot "$RA_TEST_OCI_ROOT/run" run \
+        --rm --pull=never --network=none --no-hosts --http-proxy=false --read-only \
+        --cap-drop=all --security-opt=no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,exec,mode=1777 \
+        --volume /usr:/usr:ro --volume "$CI_PROJECT_DIR/deployment.toml:/deployment.toml:ro" \
+        --volume "$CI_PROJECT_DIR/agent:/agent:ro" --volume "$RA_TEST_CLAUDE_BIN:/opt/claude:ro" \
+        --env PATH=/usr/bin:/bin --env HOME=/tmp --env RA_TEST_CLAUDE_BIN=/opt/claude \
+        --workdir /agent --entrypoint /usr/bin/python3 ra-worker-synthetic:local \
+        -B -m unittest -v tests.test_claude_native
   after_script:
     - |
       set -eu
@@ -115,6 +116,7 @@ release-smoke:
   variables:
     GIT_DEPTH: "0"
     RA_TEST_GITLAB_MCP: "1"
+    RA_TEST_FETCH_LOCKED_CLI: "1"
     RUNNER_SCRIPT_TIMEOUT: 18m
     RUNNER_AFTER_SCRIPT_TIMEOUT: 90s
   rules:
@@ -144,11 +146,20 @@ release-smoke:
       mkdir .ci-rehearsal
       git archive --format=tar --output="$scratch/agent.tar" "$CI_COMMIT_SHA" deployment.toml agent/real_agent agent/tools agent/deploy
       (cd "$scratch" && sha256sum agent.tar > SHA256SUMS)
+      baseline=${CI_MERGE_REQUEST_DIFF_BASE_SHA:-${CI_COMMIT_BEFORE_SHA:-}}
+      if [[ -n $baseline ]] && git cat-file -e "$baseline^{commit}" 2>/dev/null; then
+        case "$(git diff --name-only "$baseline" "$CI_COMMIT_SHA")" in
+          agent/real_agent/opencode.lock.json|agent/real_agent/claude.lock.json)
+            export RA_TEST_FROM_REVISION="$baseline"
+            ;;
+        esac
+      fi
       RA_TEST_CANDIDATE_ARCHIVE="$scratch/agent.tar" RA_TEST_VM_CONSOLE="$CI_PROJECT_DIR/.ci-rehearsal/console.log" \
         TMPDIR="$scratch" bash agent/tests/rehearse_deployment_vm.sh
       read -r expected _ < "$scratch/SHA256SUMS"
       grep -Eq "^RA_REHEARSAL_CANDIDATE_SHA256=$expected[[:space:]]*$" .ci-rehearsal/console.log
       grep -Eq '^RA_REHEARSAL_CLAUDE_WORKER=ok[[:space:]]*$' .ci-rehearsal/console.log
+      grep -Eq '^RA_REHEARSAL_MANAGED_CLI=ok[[:space:]]*$' .ci-rehearsal/console.log
       rm -f .ci-rehearsal/console.log
       mv "$scratch"/{agent.tar,SHA256SUMS} .ci-rehearsal/
   after_script:

@@ -555,6 +555,7 @@ class WorkerExecutor:
             self.source_identity = (info.st_dev, info.st_ino)
             spec, mode = self.policy(context, control)
             native = native_backend(spec["adapter"], self.model)
+            spec["task_mode"] = task.mode
             if native:
                 spec["model"] = self.model
                 spec["gitlab_write"] = task.mode == "live"

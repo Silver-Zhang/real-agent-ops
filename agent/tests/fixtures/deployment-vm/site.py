@@ -29,6 +29,7 @@ unconfirmed_issue_title = issue_title + " with unconfirmed result"
 work_item_calls = Path("/var/lib/ra-fixture/mcp-work-item-calls")
 mcp_token = "fixture-mcp-credential"
 mcp_token_next = "fixture-mcp-credential-new"
+mcp_token_dry_run = "fixture-mcp-dry-run-credential"
 input_attachment = "/uploads/" + "1" * 32 + "/input.txt"
 reply_attachment = "/uploads/" + "2" * 32 + "/result.txt"
 attachment_url = "/api/v4/projects/496"
@@ -107,8 +108,9 @@ class Site(BaseHTTPRequestHandler):
             return self.claude_message(payload, raw)
         if self.path == "/api/v4/mcp":
             authorization = self.headers.get("Authorization")
-            if authorization not in ("Bearer " + mcp_token, "Bearer " + mcp_token_next):
+            if authorization not in ("Bearer " + mcp_token, "Bearer " + mcp_token_next, "Bearer " + mcp_token_dry_run):
                 return self.reply({}, 401)
+            dry_run = authorization == "Bearer " + mcp_token_dry_run
             if "id" not in payload:
                 self.send_response(202)
                 self.end_headers()
@@ -138,16 +140,22 @@ class Site(BaseHTTPRequestHandler):
                           "list_work_items": {key: {"type": "string"} for key in ("project_id", "search")},
                           "save_work_item": {key: {"type": "string"} for key in ("project_id", "type_name", "title")},
                           "save_note": {"body": {"type": "string"}}}
+                if dry_run:
+                    fields = {name: schema for name, schema in fields.items() if not name.startswith("save_")}
                 result = {"tools": [{"name": name, "inputSchema": {
                     "type": "object", "properties": {"id": {"type": "string"}, **properties},
                 }} for name, properties in fields.items()]}
             elif method == "tools/call":
                 name, args = (payload["params"][key] for key in ("name", "arguments"))
+                if dry_run and name.startswith("save_"):
+                    return self.reply({}, 403)
                 if name == "get_pipeline":
-                    if Path("/var/lib/ra-fixture/mcp-token-rotated").exists() and authorization != "Bearer " + mcp_token_next:
+                    if not dry_run and Path("/var/lib/ra-fixture/mcp-token-rotated").exists() and authorization != "Bearer " + mcp_token_next:
                         return self.reply({}, 401)
                     if args != {"id": "lab/fixture", "pipeline_id": 10248}:
                         return self.reply({}, 400)
+                    if dry_run:
+                        Path("/var/lib/ra-fixture/mcp-dry-run-read").touch()
                     result = {"content": [{"type": "text", "text": "fixture project 496 pipeline 10248 success"}]}
                 elif name == "get_job":
                     if args != {"id": "lab/fixture", "job_id": 90729, "include": ["log"]}:
@@ -322,6 +330,25 @@ class Site(BaseHTTPRequestHandler):
                 reason = "tool_calls"
                 delta["tool_calls"] = [{"index": 0, "id": f"fixture-review-{len(messages)}", "type": "function",
                                         "function": {"name": "gitlab_get_merge_request", "arguments": json.dumps(args)}}]
+        elif "ACCEPT_MCP_DRY_RUN" in goal and has_tool:
+            names = {tool["function"]["name"] for tool in payload["tools"]}
+            observations = [row["content"] for row in messages if row.get("role") == "tool"]
+            assert "gitlab_get_pipeline" in names and not any(name.startswith("gitlab_save_") for name in names), names
+            if len(observations) >= 2:
+                assert "fixture legacy header masked" in observations[-1], observations
+                delta["content"] = "Fixture GitLab dry-run credentials verified"
+            else:
+                if observations:
+                    assert "fixture project 496 pipeline 10248 success" in observations[-1], observations
+                    name, args = "bash", {
+                        "command": 'test -c "$CREDENTIALS_DIRECTORY/gitlab-api-header" && printf "fixture legacy header masked"',
+                        "description": "Verify the live HTTP credential is masked",
+                    }
+                else:
+                    name, args = "gitlab_get_pipeline", {"id": "lab/fixture", "pipeline_id": 10248}
+                reason = "tool_calls"
+                delta["tool_calls"] = [{"index": 0, "id": f"fixture-mcp-dry-run-{len(observations)}", "type": "function",
+                                        "function": {"name": name, "arguments": json.dumps(args)}}]
         elif ("ACCEPT_MCP" in goal or write) and has_tool:
             names = {tool["function"]["name"] for tool in payload["tools"]}
             observations = [row["content"] for row in messages if row.get("role") == "tool"]

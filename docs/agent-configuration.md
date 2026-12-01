@@ -46,13 +46,13 @@ Worker 使用 GitLab Markdown Uploads API 收发附件，复用 `gitlab-mcp-toke
 
 使用站点的 GitLab Agent 账号创建细粒度个人访问令牌，添加用户级 `MCP tool → Execute`。管理员将令牌保存为 `<paths.config_dir>/credentials/gitlab-mcp-token`，文件由 root 所有，权限为 `0600`。systemd 启动分析 Worker 和回帖 Worker 时加载凭据。轮换时在同目录原子替换文件，下一次启动的 Worker 使用新令牌。核对读工具和回帖都可用后，再撤销旧令牌。 [GitLab MCP 认证](https://docs.gitlab.com/user/model_context_protocol/mcp_server/#authentication)
 
-Claude Code 的 MCP 静态请求头来自任务私有临时配置，使用 `0600` 权限，随 Worker 退出回收。GitLab 令牌和附件工具使用现有 Worker 凭据文件。需要 GitLab 强制只读时，应使用对应的只读凭据，演练模式的工具列表只控制提供给 Agent 的 MCP 工具。
+Claude Code 的 MCP 静态请求头来自任务私有临时配置，使用 `0600` 权限，随 Worker 退出回收。演练任务默认没有授权的 GitLab MCP 或 HTTPS 凭据。需要在演练中查询 GitLab 时，创建一枚独立的细粒度令牌，仅授予用户级 `MCP tool → Execute` 和所需的 `Read` 权限。将令牌保存为 `<paths.config_dir>/credentials/gitlab-mcp-dry-run-token`，文件由 root 所有，权限为 `0600`，并在站点配置中设置 `gitlab.mcp_dry_run_enabled = true`。Worker 在演练中对 MCP 和附件读取使用这枚令牌，GitLab 校验每项操作的权限。 [GitLab MCP 工具授权](https://docs.gitlab.com/development/duo_agent_platform/mcp/#authorize-fine-grained-tokens)
 
-GitLab 拒绝 MCP 访问时，Job 日志仍可通过原有 HTTPS 查询。如果回帖也被拒绝，未确认的 MR 回复会保留在现有投递记录中。更换有效令牌后，新 Worker 可以恢复 MCP。
+正式任务遭 GitLab 拒绝 MCP 访问时，Job 日志仍可通过原有 HTTPS 查询。如果回帖也被拒绝，未确认的 MR 回复会保留在现有投递记录中。更换有效令牌后，新 Worker 可以恢复 MCP。
 
 按需读取 GitLab 上的评审评论需要启用 MCP。Worker 收到当前项目、MR、原讨论和触发评论的编号，按需查询。已留存的 Agent 对话继续按原讨论续接。
 
-正式任务提供 27 项读取工具和 10 项写入工具。Agent 根据发起评论的自然语言请求选择工具，写入遵循该评论授权的操作和目标。演练任务提供 27 项读取工具。GitLab 按令牌及其账号的实际权限校验调用。项目资料可跨项目查阅。同一 MR 的任务依次运行，不同 MR 受站点并发上限调度。
+正式任务提供 27 项读取工具和 10 项写入工具。Agent 根据发起评论的自然语言请求选择工具，写入遵循该评论授权的操作和目标。配置只读令牌的演练任务提供 27 项读取工具。GitLab 按令牌及其账号的实际权限校验调用。项目资料可跨项目查阅。同一 MR 的任务依次运行，不同 MR 受站点并发上限调度。
 
 发起 GitLab 任务的评论示例。
 

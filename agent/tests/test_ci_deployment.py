@@ -50,14 +50,13 @@ class CIDeploymentTest(unittest.TestCase):
                         deploy_from_ci.main("https://git.example/project", "/base", "/seed-opencode")
                     umask.assert_called_once_with(0o077)
                     order = [name for name, _, _ in calls.mock_calls]
-                    environment = calls.run.call_args.kwargs["env"]
+                    self.assertEqual(calls.run.call_args.args[0][1:3], ["plan", "--locked-cli"])
+                    self.assertEqual(calls.run.call_args.kwargs["env"], {})
                     if mode == "apply":
                         self.assertEqual(order, ["verify", "tools", "run", "apply"])
-                        self.assertEqual(environment, {"RA_FETCH_LOCKED_CLI": "1"})
-                        self.assertEqual(calls.apply.call_args.args[-1], environment)
+                        self.assertEqual(calls.apply.call_args.args[-1], {"RA_FETCH_LOCKED_CLI": "1"})
                     else:
                         self.assertEqual(order, ["tools", "run"])
-                        self.assertEqual(environment, {})
 
     def test_main_verification_binds_archive_content_and_branch(self):
         with tempfile.TemporaryDirectory() as area:

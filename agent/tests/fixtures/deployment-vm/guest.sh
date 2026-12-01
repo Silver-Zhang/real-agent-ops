@@ -69,6 +69,9 @@ fi
 if [[ -f /fixture/claude && ! -f /fixture/fetch-locked-cli ]]; then
     install -m 0555 /fixture/claude /opt/claude
 fi
+if [[ -f /fixture/baseline-claude ]]; then
+    install -m 0555 /fixture/baseline-claude /opt/baseline-claude
+fi
 gitlab_host=$(python3 -c 'import sys;from urllib.parse import urlsplit;print(urlsplit(sys.argv[1]).hostname)' "$GITLAB_URL")
 printf '%s %s\n' "${GITLAB_NETWORK%/*}" "$gitlab_host" >> /etc/hosts
 openssl req -x509 -nodes -days 2 -newkey rsa:2048 -subj "/CN=$gitlab_host" \
@@ -149,7 +152,12 @@ run_deploy() {
     local variant=$1
     shift
     if [[ $variant != one && -f /fixture/fetch-locked-cli ]]; then
-        RA_FETCH_LOCKED_CLI=1 real-agent-deploy "$@" "$baseline_opencode"
+        if [[ $1 == plan ]]; then
+            shift
+            real-agent-deploy plan --locked-cli "$@" "$baseline_opencode"
+        else
+            RA_FETCH_LOCKED_CLI=1 real-agent-deploy "$@" "$baseline_opencode"
+        fi
     else
         real-agent-deploy "$@" "$(opencode_for "$variant")"
     fi
@@ -221,8 +229,12 @@ import json, os, signal, sqlite3, subprocess, sys, time
 from pathlib import Path
 from urllib import request
 note, iid = int(sys.argv[1]), int(sys.argv[3])
+simulated = sys.argv[4] == "dry-run"
 prompt = ("workspace: none\n" if sys.argv[4]=="query" else "") + "@real-agent diagnose the CI trace"
 expected = "fixture compiler failed at step 42"
+if simulated:
+    prompt = "workspace: none\n@real-agent ACCEPT_MCP_DRY_RUN"
+    expected = "Fixture GitLab dry-run credentials verified"
 if note in (114, 115, 116):
     prompt = prompt.replace("diagnose the CI trace", "ACCEPT_MCP_PARALLEL" if note in (115, 116) else "ACCEPT_MCP")
     expected = "fixture project 496 pipeline 10248 success"
@@ -289,6 +301,13 @@ def send():
     return json.load(request.urlopen(request.Request(url, json.dumps(body).encode(), headers),timeout=10))
 response = send()
 assert response["status"]=="queued", response
+database = Path(os.environ["CONTROL_STATE"]) / "database" / "agent.sqlite3"
+if simulated:
+    # Fix the mode of only this queued fixture note, while dispatch is paused.
+    with sqlite3.connect(database) as db:
+        changed = db.execute("UPDATE tasks SET mode='dry_run' WHERE note_id=? AND state='queued'", (note,))
+        assert changed.rowcount == 1
+    subprocess.run(["real-agent-deploy", "dispatch", "all"], check=True)
 if sys.argv[4] == "crash":
     runtime_state = Path(os.environ["RUNTIME_STATE"]) / f"environments/496-mr-{iid}/environment.json"
     build = Path(os.environ["RUNTIME_ENVIRONMENTS"]) / f"496/mr-{iid}/build"
@@ -325,8 +344,14 @@ if sys.argv[4] == "crash":
     sys.exit(0)
 recovered = False
 for _ in range(90):
-    with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3?mode=ro",uri=True) as db:
-        state,reply,rejected=db.execute("SELECT state,reply_note_id,send_rejected FROM tasks WHERE note_id=?",(note,)).fetchone()
+    with sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True) as db:
+        state,reply,rejected,reply_body=db.execute(
+            "SELECT state,reply_note_id,send_rejected,reply_body FROM tasks WHERE note_id=?", (note,)).fetchone()
+    if simulated and state == "simulated":
+        assert reply is None and expected in reply_body, (reply, reply_body)
+        assert Path("/var/lib/ra-fixture/mcp-dry-run-read").is_file()
+        print("RA_REHEARSAL_MCP_DRY_RUN=ok", flush=True)
+        sys.exit(0)
     if state=="replied" or (sys.argv[4]=="keep-fault" and state=="failed" and reply):
         break
     if state == "failed" or (state == "needs_review" and note not in (114, 118)):
@@ -374,6 +399,7 @@ fi
 if grep -q '"mcp_enabled" = true' /fixture/candidate.toml; then
     mcp_token=$CONFIG_DIR/credentials/gitlab-mcp-token
     (umask 077; printf '%s\n' fixture-mcp-credential > "$mcp_token")
+    (umask 077; printf '%s\n' fixture-mcp-dry-run-credential > "$CONFIG_DIR/credentials/gitlab-mcp-dry-run-token")
 fi
 read -r first < "$incoming/one.sha"
 digest=$(sha256sum "$incoming/one.tar" | cut -d ' ' -f 1)
@@ -521,6 +547,8 @@ CALLS
     grep -Fq 'GitLab MCP save_note returned reply' /tmp/reply-worker.journal
     echo RA_REHEARSAL_MCP_WORKER_DELIVERY=ok
     echo RA_REHEARSAL_MCP_TOKEN_ROTATION=ok
+    real-agent-deploy dispatch pause
+    note 127 2 dry-run
 fi
 real-agent-deploy dispatch pause
 note 102 &
@@ -708,7 +736,7 @@ MERGE
     echo RA_REHEARSAL_RETENTION=ok
 fi
 real-agent-deploy dispatch all
-if [[ -f /fixture/claude ]]; then
+if [[ -f /fixture/claude && ! -f /fixture/baseline-claude ]]; then
     select_fixture_backend claude-code
     systemctl restart real-agent-control
     curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "$HEALTH_URL" >/dev/null
@@ -726,6 +754,10 @@ if [[ -f /fixture/claude ]]; then
 fi
 real-agent-deploy rollback
 check one
+if [[ -f /fixture/baseline-claude ]]; then
+    cmp /fixture/baseline-claude "$RELEASES/$first/worker-root/opt/real-agent/claude"
+    echo RA_REHEARSAL_CLAUDE_BINARY_ROLLBACK=ok
+fi
 if [[ -f /fixture/claude ]]; then
     printf '%s\n' 'Claude VM source verified' | cmp - "$claude_workspace/README.md"
     test "$(cat "$claude_workspace/local.txt")" = stageddirty

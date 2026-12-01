@@ -35,6 +35,7 @@ class GitLab:
             raise ValueError("invalid GitLab project API address")
         if not token or any(char.isspace() for char in token):
             raise ValueError("configure RA_CLI_UPDATE_TOKEN for the cli-updates environment")
+        self.project_id = int(project)
         self.project = f"{api}/projects/{project}"
         self.token = token
         self.http = build_opener(NoRedirect())  # Keep the credential on the configured GitLab origin.
@@ -75,14 +76,24 @@ def propose(gitlab, target, base, tool, name, path, lock):
     branch = f"automation/cli/{tool}-{version}"
     title = f"Update {name} to {version}"
     listing = "/merge_requests?" + urlencode({"state": "all", "source_branch": branch, "target_branch": target})
-    if existing := gitlab.request("GET", listing):
-        return existing[0]
+    for existing in gitlab.request("GET", listing):
+        if existing["source_project_id"] == gitlab.project_id:
+            return existing
 
     content = json.dumps(lock, indent=2, ensure_ascii=False) + "\n"
-    file_api = "/repository/files/" + quote(path, safe="") + "?" + urlencode({"ref": branch})
-    if file := gitlab.request("GET", file_api, missing=True):
+    branch_api = "/repository/branches/" + quote(branch, safe="")
+    if existing_branch := gitlab.request("GET", branch_api, missing=True):
         # Recover when the commit succeeded but the job stopped before opening the MR.
-        if json.loads(base64.b64decode(file["content"], validate=True)) != lock:
+        head = existing_branch["commit"]["id"]
+        comparison = gitlab.request("GET", "/repository/compare?" + urlencode({"from": base, "to": head}))
+        diffs = comparison["diffs"]
+        if (comparison["compare_timeout"] or [commit["id"] for commit in comparison["commits"]] != [head]
+                or len(diffs) != 1 or (diffs[0]["old_path"], diffs[0]["new_path"]) != (path, path)
+                or diffs[0]["a_mode"] != diffs[0]["b_mode"] or not diffs[0]["diff"]):
+            raise ValueError(f"existing upgrade branch {branch} does not contain only the lock update")
+        file_api = "/repository/files/" + quote(path, safe="") + "?" + urlencode({"ref": head})
+        file = gitlab.request("GET", file_api)
+        if base64.b64decode(file["content"], validate=True) != content.encode("utf-8"):
             raise ValueError(f"existing upgrade branch {branch} has a different lock")
     else:
         gitlab.request("POST", "/repository/commits", {

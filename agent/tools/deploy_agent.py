@@ -81,9 +81,11 @@ if __name__ == "__main__":
         helper = Path(__file__).resolve().parents[1] / "real_agent/site_settings.py"
     trusted(helper)
     sys.path.insert(0, str(helper.parent))
-    from site_settings import GITLAB_MCP_CREDENTIAL, PROFILE as SITE_PROFILE, model_credential_names, read_profile, values
+    from site_settings import (GITLAB_MCP_CREDENTIAL, GITLAB_MCP_DRY_RUN_CREDENTIAL, PROFILE as SITE_PROFILE,
+                               model_credential_names, read_profile, values)
 else:
-    from real_agent.site_settings import GITLAB_MCP_CREDENTIAL, PROFILE as SITE_PROFILE, model_credential_names, read_profile, values
+    from real_agent.site_settings import (GITLAB_MCP_CREDENTIAL, GITLAB_MCP_DRY_RUN_CREDENTIAL,
+                                          PROFILE as SITE_PROFILE, model_credential_names, read_profile, values)
 
 
 def read_site(path):
@@ -690,6 +692,8 @@ def parse_args():
     actions = parser.add_subparsers(dest="action", required=True)
     for name in ("plan", "apply"):
         action = actions.add_parser(name)
+        if name == "plan":
+            action.add_argument("--locked-cli", action="store_true", help="preview a release that resolves locked CLI inputs")
         action.add_argument("archive", type=Path)
         action.add_argument("sha256")
         action.add_argument("commit")
@@ -718,13 +722,15 @@ def main():
             check_credential(host.config / "credentials" / filename, "model credential")
     if host.site["gitlab"].get("mcp_enabled"):
         check_credential(host.config / GITLAB_MCP_CREDENTIAL, "GitLab MCP credential")
+    if host.site["gitlab"].get("mcp_dry_run_enabled"):
+        check_credential(host.config / GITLAB_MCP_DRY_RUN_CREDENTIAL, "GitLab MCP dry-run credential")
     trusted(args.worker_base)
-    fetch = os.environ.get("RA_FETCH_LOCKED_CLI") == "1"
+    locked_cli = args.locked_cli if args.action == "plan" else os.environ.get("RA_FETCH_LOCKED_CLI") == "1"
     binaries = [args.opencode]
     if "claude_code" in host.site["agent"]:
         binaries.append(Path(host.site["agent"]["claude_code"]["binary"]))
     for binary in binaries:
-        if not fetch or binary.exists() or binary.is_symlink():
+        if not locked_cli or binary.exists() or binary.is_symlink():
             require(trusted(binary).is_file(), "configured CLI input is not a file")
     current = host.current().name if host.installed() else "fresh installation"
     print(f"Current {current}; requested {args.commit}")

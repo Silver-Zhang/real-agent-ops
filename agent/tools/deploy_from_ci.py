@@ -135,10 +135,9 @@ def main(repo, worker_base, opencode):
             verify_main(repo, scratch, commit, digest, git_env)
         check_host_tools(archive, mode)
         args = [archive, digest, commit, worker_base, opencode]
+        subprocess.run([DEPLOY, "plan", "--locked-cli", *args], env=deploy_env, check=True)
         if mode == "apply":
-            deploy_env["RA_FETCH_LOCKED_CLI"] = "1"
-        subprocess.run([DEPLOY, "plan", *args], env=deploy_env, check=True)
-        if mode == "apply":
+            deploy_env = {**deploy_env, "RA_FETCH_LOCKED_CLI": "1"}
             apply(repo, commit, git_env, args, deploy_env)
             print(f"RA_DEPLOYED_COMMIT={commit}")
         else:

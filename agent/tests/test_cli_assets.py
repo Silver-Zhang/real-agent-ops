@@ -75,7 +75,7 @@ class CliAssetsTests(TestCase):
             with mock.patch.object(cli_assets, "open_registry",
                                    side_effect=lambda path: BytesIO(responses[path])) as requests:
                 self.assertIsNone(cli_assets.discover_lock("claude", {"version": locked}, self.cache))
-                requests.assert_called_once_with("@anthropic-ai%2Fclaude-code/stable")
+                requests.assert_called_once_with("@anthropic-ai%2Fclaude-code/latest")
         self.assertFalse(self.cache.exists())
 
     def test_new_binary_matches_historical_lock_from_different_archive(self):

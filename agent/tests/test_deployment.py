@@ -120,7 +120,7 @@ class DeploymentTests(unittest.TestCase):
         self.addCleanup(health.stop)
 
     def test_ci_plan_allows_missing_cli_seeds_without_staging(self):
-        args = SimpleNamespace(action="plan", archive=self.root / "release.tar", sha256="a" * 64,
+        args = SimpleNamespace(action="plan", locked_cli=False, archive=self.root / "release.tar", sha256="a" * 64,
                                commit=self.new.name, worker_base=self.root / "base",
                                opencode=self.root / "missing-opencode")
         claude = {"binary": str(self.root / "missing-claude")}
@@ -133,10 +133,11 @@ class DeploymentTests(unittest.TestCase):
              mock.patch.object(deploy, "check_credential"), \
              mock.patch.object(deploy, "stage") as stage, \
              mock.patch.dict(self.host.site["agent"], {"claude_code": claude}):
-            with mock.patch.dict(deploy.os.environ, {}, clear=True):
+            with mock.patch.dict(deploy.os.environ, {"RA_FETCH_LOCKED_CLI": "1"}, clear=True):
                 with self.assertRaisesRegex(deploy.DeploymentError, "configured CLI input"):
                     deploy.main()
-            with mock.patch.dict(deploy.os.environ, {"RA_FETCH_LOCKED_CLI": "1"}, clear=True):
+            args.locked_cli = True
+            with mock.patch.dict(deploy.os.environ, {}, clear=True):
                 deploy.main()
                 args.opencode.mkdir()
                 with self.assertRaisesRegex(deploy.DeploymentError, "configured CLI input"):

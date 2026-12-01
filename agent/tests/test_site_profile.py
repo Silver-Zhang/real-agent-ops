@@ -78,10 +78,20 @@ class SiteProfileTests(unittest.TestCase):
         self.assertIn(load, rendered)
         self.assertIn(load, self.unit("worker/real-agent-worker-reply@.service"))
         self.assertNotIn(load, self.unit(control))
+        self.assertNotIn("gitlab-mcp-dry-run-token", rendered)
+        self.site["gitlab"]["mcp_dry_run_enabled"] = True
+        self.save()
+        dry_run_load = f"LoadCredential=gitlab-mcp-dry-run-token:{self.settings['CONFIG_DIR']}/credentials/gitlab-mcp-dry-run-token"
+        self.assertIn(dry_run_load, self.unit(unit))
+        self.assertNotIn(dry_run_load, self.unit("worker/real-agent-worker-reply@.service"))
+        self.assertNotIn(dry_run_load, self.unit(control))
         self.assertIn("Requires=real-agent-worker-reply.socket", self.unit(control))
         relay = self.unit("worker/real-agent-worker-reply.socket")
         self.assertIn(f"ListenStream={self.settings['LAUNCHER_SOCKET']}.reply", relay)
         self.assertIn("SocketGroup=alternate_control_group\nSocketMode=0660", relay)
+        self.site["gitlab"]["mcp_enabled"] = False
+        with self.assertRaisesRegex(ValueError, "mcp_dry_run_enabled"):
+            self.save()
         self.site["gitlab"]["mcp_enabled"] = "true"
         with self.assertRaisesRegex(ValueError, "mcp_enabled"):
             self.save()
