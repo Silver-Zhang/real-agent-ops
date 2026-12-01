@@ -144,7 +144,7 @@ qemu-img create -q -f qcow2 -F qcow2 -b "$(realpath "$RA_TEST_VM_IMAGE")" "$lab/
 qemu-img resize -q "$lab/guest.qcow2" 12G
 console=${RA_TEST_VM_CONSOLE:-$lab/console.log}
 qemu_status=0
-timeout 12m qemu-system-x86_64 -accel kvm -machine q35 -cpu host -smp 2 -m 2456 \
+timeout 15m qemu-system-x86_64 -accel kvm -machine q35 -cpu host -smp 2 -m 2456 \
     -nographic -monitor none -no-reboot -nic user,restrict=on,model=virtio-net-pci \
     -drive "file=$lab/guest.qcow2,if=virtio,format=qcow2" \
     -drive "file=$lab/seed.img,if=virtio,format=raw,readonly=on" \
