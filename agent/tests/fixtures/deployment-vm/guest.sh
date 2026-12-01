@@ -790,7 +790,7 @@ from pathlib import Path
 from uuid import UUID
 
 with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3?mode=ro", uri=True) as db:
-    rows = db.execute("SELECT note_id, reply_note_id FROM tasks ORDER BY reply_note_id").fetchall()
+    rows = db.execute("SELECT note_id, reply_note_id FROM tasks WHERE note_id != 127 ORDER BY reply_note_id").fetchall()
     notes = [101, 1509, 1510, 1511] if Path("/fixture/claude").is_file() else [101]
     def add_parallel(first, second):
         pair = [note for note, _ in rows[len(notes):len(notes) + 2]]
@@ -798,6 +798,7 @@ with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3
         notes.extend(pair)
 
     if Path("/var/lib/ra-fixture/mcp-token-rotated").exists():
+        assert db.execute("SELECT state, reply_note_id FROM tasks WHERE note_id=127").fetchone() == ("simulated", None)
         notes.extend([114, 118, 117])
         add_parallel(115, 116)
         notes.extend([119, 120, 121, 122, 125, 123, 126])
