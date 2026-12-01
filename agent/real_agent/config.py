@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import Iterable, Mapping
 
 from .deployment import SITE, SETTINGS
-from .site_settings import PROFILE, read_profile, values
+from .site_settings import PROFILE, opencode_profiles, read_profile, values
 
 DEFAULT_ALLOWED_SOURCES = tuple(SETTINGS["ALLOWED_SOURCES"].split(","))
 
@@ -194,11 +194,11 @@ class Config:
         settings = {**settings, "backend": site["agent"]["backend"]}
         backends = settings.get("backends", {})
         if "opencode" in backends:
-            backend = backends["opencode"]
-            model = dict(site["agent"]["opencode"])
-            model.pop("credential", None)
-            model["timeout"] = policy["provider_timeout_seconds"]
-            settings["backends"] = {**backends, "opencode": {**backend, "model": model}}
+            profiles = opencode_profiles(site["agent"], policy["provider_timeout_seconds"])
+            selected = site["agent"]["opencode"].get("default_profile", "default")
+            settings["backends"] = {**backends, "opencode": {
+                **backends["opencode"], "model": profiles[selected], "model_profiles": profiles,
+            }}
 
         return cls(
             webhook_secret=secret, gitlab_token=_get(env, "RA_GITLAB_TOKEN"),

@@ -14,7 +14,7 @@ from .executor import (ExecutionResult, ExecutionStatus, ExecutorCanceled, Execu
                        ExecutorPermanentError, MockExecutor)
 from .gitlab import GitLabAssignmentDenied, GitLabClient, GitLabPreflightTransient, GitLabSourceAccessError
 from .local_docker import ComputeLimits, STANDARD_IMAGE
-from .site_settings import COMPUTE_MINIMUMS
+from .site_settings import COMPUTE_MINIMUMS, opencode_profiles
 from .opencode import OPENCODE_SHA256
 from .retention import Retention
 from .deployment import SETTINGS, SITE, RUNTIME_UID, RUNTIME_SOCKET, WORKER_UID, WORKER_WORKSPACES, worker_uid
@@ -202,12 +202,17 @@ def parse_settings(data, site):
         if type(settings.get("max_workers", 1)) is not int or settings.get("max_workers", 1) < 1:
             raise ValueError
         ComputeLimits(**compute_overrides(settings.get("compute", {})))
+        agent = site["agent"]
+        profiles = opencode_profiles(agent, site["resources"]["worker_policy"]["provider_timeout_seconds"])
         for pid, item in settings["projects"].items():
             if (not re.fullmatch(r"[1-9][0-9]{0,14}", pid)
                     or not isinstance(item["path"], str) or "/" not in item["path"]
                     or not isinstance(item["remote"], str) or not item["remote"]):
                 raise ValueError
             check_source_profile(item.get("source_profile", "default"))
+            if "model_profile" in item:
+                if item.get("backend", agent["backend"]) != "opencode" or item["model_profile"] not in profiles:
+                    raise ConfigError(f"projects.{pid}.model_profile must name a configured OpenCode profile")
             if any(type(item.get(key, False)) is not bool for key in ("allow_forks", "allow_developer_members")):
                 raise ValueError
             if "timeout_seconds" in item and (type(item["timeout_seconds"]) is not int or item["timeout_seconds"] < 0):
@@ -270,13 +275,16 @@ def build_worker_executor(config, *, check_only=False, task_store=None):
         def factory(baseline, jobs):
             project = settings["projects"][str(baseline.mr.project_id)]
             backend = project.get("backend", selected)
+            registration = registered[backend]
+            model = (registration["model_profiles"][project["model_profile"]] if "model_profile" in project
+                     else registration.get("model"))
             compute = {**default_compute, **project.get("compute", {})}
             dependencies = None
             if project.get("submodule_remotes") or project.get("package_sources"):
                 dependencies = DependencyCache(baseline, baseline.mr.source_remote or project["remote"],
                                                project.get("submodule_remotes", {}),
                                                package_sources=project.get("package_sources", ()))
-            return WorkerExecutor(baseline, runtime, jobs, launcher, registered[backend].get("model"),
+            return WorkerExecutor(baseline, runtime, jobs, launcher, model,
                                   default_adapter=backend,
                                   adapters=(backend,), compute_image=compute.get("image", STANDARD_IMAGE),
                                   compute_limits=compute_overrides(compute),

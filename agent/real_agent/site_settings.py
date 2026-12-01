@@ -30,6 +30,15 @@ PATH_KEYS = (
     "runtime_run", "launcher_socket", "gitlab_socket", "gitlab_ca",
     "gitlab_header", "legacy_control_home",
 )
+BACKEND_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+CREDENTIAL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+OPENCODE_EFFORTS = {
+    "openai-compatible": ("none", "minimal", "low", "medium", "high", "xhigh", "max"),
+    "openai": ("none", "minimal", "low", "medium", "high", "xhigh"),
+    "anthropic": ("low", "medium", "high", "max"),
+}
+OPENCODE_MODEL_FIELDS = ("endpoint", "model", "context_tokens", "output_tokens")
+OPENCODE_OPTIONS = ("credential", "provider", "effort")
 
 
 def check_keys(section, data, required, optional=()):
@@ -201,8 +210,13 @@ def values(site, path=PROFILE, commit=None):
     result["GITLAB_HTTP_TIMEOUT"] = str(site["control"]["http_timeout_seconds"])
     result["GITLAB_MCP_REPLY_TIMEOUT"] = str(4 * site["control"]["http_timeout_seconds"] + 15)
     validate_agent(site["agent"])
-    name = site["agent"]["opencode"].get("credential", "model-api-key")
-    result["MODEL_CREDENTIAL"] = str(Path(result["CONFIG_DIR"]) / "credentials" / name)
+    credentials = Path(result["CONFIG_DIR"]) / "credentials"
+    model_credentials = model_credential_names(site["agent"])
+    result["MODEL_CREDENTIAL"] = str(credentials / model_credentials["model-api-key"])
+    result["MODEL_CREDENTIAL_UNITS"] = "\n".join(
+        f"LoadCredential={alias}:{credentials / filename}"
+        for alias, filename in model_credentials.items() if alias != "model-api-key"
+    )
     result["RETENTION_CALENDAR"] = site["control"]["retention_calendar"]
     budgets = resource_values(site["resources"])
     if result.keys() & budgets.keys():
@@ -244,15 +258,35 @@ def validate_control(control):
         raise ValueError("invalid retention calendar")
 
 
-def validate_agent(agent):
-    check_keys("agent", agent, ("backend", "opencode"))
-    if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", agent["backend"]):
-        raise ValueError("invalid default backend name")
-    provider = agent["opencode"]
-    check_keys("agent.opencode", provider, ("endpoint", "model", "context_tokens", "output_tokens"),
-               ("credential",))
-    if "credential" in provider and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", provider["credential"]):
-        raise ValueError("invalid agent.opencode.credential")
+def model_credential_names(agent):
+    config = agent["opencode"]
+    base = config.get("credential", "model-api-key")
+    credentials = {"model-api-key": base}
+    for profile in config.get("profiles", {}).values():
+        filename = profile.get("credential", base)
+        if filename != base:
+            credentials[f"opencode-{filename}"] = filename
+    return credentials
+
+
+def opencode_profiles(agent, timeout):
+    config = agent["opencode"]
+    base = {key: config[key] for key in (*OPENCODE_MODEL_FIELDS, "provider", "effort") if key in config}
+    credential = config.get("credential", "model-api-key")
+    result = {"default": {**base, "timeout": timeout}}
+    for name, overrides in config.get("profiles", {}).items():
+        model = {**{key: value for key, value in base.items() if key != "effort"}, **overrides,
+                 "profile": name, "timeout": timeout}
+        filename = model.pop("credential", credential)
+        if filename != credential:
+            model["credential_id"] = f"opencode-{filename}"
+        result[name] = model
+    return result
+
+
+def validate_opencode_model(provider):
+    if "credential" in provider and not CREDENTIAL_NAME.fullmatch(provider["credential"]):
+        raise ValueError("invalid OpenCode credential filename")
     endpoint = urlsplit(provider["endpoint"])
     if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
             or endpoint.query or endpoint.fragment or not provider["model"].strip()):
@@ -260,6 +294,30 @@ def validate_agent(agent):
     if (any(type(provider[key]) is not int for key in ("output_tokens", "context_tokens"))
             or not 0 < provider["output_tokens"] <= provider["context_tokens"]):
         raise ValueError("invalid OpenCode model token limits")
+    driver = provider.get("provider", "openai-compatible")
+    if driver not in OPENCODE_EFFORTS:
+        raise ValueError("unsupported OpenCode provider")
+    if "effort" in provider and provider["effort"] not in OPENCODE_EFFORTS[driver]:
+        raise ValueError("unsupported OpenCode effort for the configured provider")
+
+
+def validate_agent(agent):
+    check_keys("agent", agent, ("backend", "opencode"))
+    if not BACKEND_NAME.fullmatch(agent["backend"]):
+        raise ValueError("invalid default backend name")
+    config = agent["opencode"]
+    check_keys("agent.opencode", config, OPENCODE_MODEL_FIELDS, (*OPENCODE_OPTIONS, "profiles", "default_profile"))
+    validate_opencode_model(config)
+    profiles = config.get("profiles", {})
+    if not isinstance(profiles, dict):
+        raise ValueError("agent.opencode.profiles must be a table")
+    for name, overrides in profiles.items():
+        if name == "default" or not BACKEND_NAME.fullmatch(name):
+            raise ValueError("invalid OpenCode profile name")
+        check_keys(f"agent.opencode.profiles.{name}", overrides, (), (*OPENCODE_MODEL_FIELDS, *OPENCODE_OPTIONS))
+        validate_opencode_model({**{key: value for key, value in config.items() if key != "effort"}, **overrides})
+    if config.get("default_profile", "default") not in ("default", *profiles):
+        raise ValueError("unknown OpenCode default_profile")
 
 
 # Resource names carry their unit through validation, Docker, and systemd.

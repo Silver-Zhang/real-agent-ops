@@ -15,9 +15,11 @@
 
 ## 管理模型与密钥
 
-Worker 从只读任务文件取得站点 `[agent.opencode]` 配置的端点、模型名和 token 限额，OpenCode 直接通过 HTTPS 访问该端点。
+Worker 从只读任务文件取得管理员选定的配置，OpenCode 直接通过 HTTPS 访问对应端点。现有 `[agent.opencode]` 是 `default` 配置。可添加 `[agent.opencode.profiles.<名称>]` 覆盖端点、provider、模型、密钥文件和 token 限额。站点用 `default_profile` 选默认配置，已登记的项目可在 `worker.json` 项目条目中用 `model_profile` 选择配置。命名配置有独立的 OpenCode 会话存储，切换配置后可用已有讨论历史继续任务。
 
-管理员将模型密钥保存在 `<paths.config_dir>/credentials/` 下。目录权限为 `0700`，文件为 `root:root 0600`。`credential` 填文件名，默认 `model-api-key`。systemd 在每次启动 Worker 时载入该文件，OpenCode 从本次 Worker 的凭据目录读取。轮换同名文件后，下一个启动的 Worker 自动使用新密钥。
+`provider` 选择上游协议，支持 `openai-compatible`（Chat Completions）、`openai`（Responses）和 `anthropic`（Messages）。可选的 `effort` 使用 OpenCode 原生 variant，生效值以目标模型和端点的支持为准。命名配置若省略 `effort`，使用上游默认强度。切换模型或 provider 时使用新的配置名，便于继续原配置已有的会话。
+
+管理员将模型密钥保存在 `<paths.config_dir>/credentials/` 下。目录权限为 `0700`，文件为 `root:root 0600`。`credential` 填文件名，默认 `model-api-key`，命名配置可复用站点密钥或使用独立文件。systemd 在每次启动分析 Worker 时载入已配置的模型凭据，OpenCode 使用所选配置对应的凭据。轮换同名文件后，下一个启动的 Worker 自动使用新密钥。
 
 模型请求时限与整项任务时限分别由 `resources.worker_policy.provider_timeout_seconds` 和 `executor_timeout_seconds` 配置，均可用 `0` 表示不限时。
 

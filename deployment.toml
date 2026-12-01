@@ -36,6 +36,18 @@ model = "deepseek-flash"                  # 提供方公布的模型标识
 credential = "model-api-key"              # 配置目录下 credentials/ 中的密钥文件名
 context_tokens = 1048576                  # 模型支持的上下文长度（token）
 output_tokens = 393216                    # 单次回复的输出上限（token）
+# provider = "openai-compatible"          # 可选 openai-compatible、openai、anthropic
+# effort = "high"                          # 按对应 provider 和上游模型的支持设置
+# default_profile = "review"               # 可选站点默认，省略时使用本节配置
+
+# [agent.opencode.profiles.review]
+# provider = "anthropic"
+# endpoint = "https://api.anthropic.com/v1"
+# model = "claude-sonnet-4-6"
+# credential = "review-api-key"
+# context_tokens = 200000
+# output_tokens = 16384
+# effort = "high"
 
 [compute]
 # 从本机已批准的计算镜像取 RepoDigest；替换镜像时同时核对仓库和摘要。

@@ -81,9 +81,9 @@ if __name__ == "__main__":
         helper = Path(__file__).resolve().parents[1] / "real_agent/site_settings.py"
     trusted(helper)
     sys.path.insert(0, str(helper.parent))
-    from site_settings import GITLAB_MCP_CREDENTIAL, PROFILE as SITE_PROFILE, read_profile, values
+    from site_settings import GITLAB_MCP_CREDENTIAL, PROFILE as SITE_PROFILE, model_credential_names, read_profile, values
 else:
-    from real_agent.site_settings import GITLAB_MCP_CREDENTIAL, PROFILE as SITE_PROFILE, read_profile, values
+    from real_agent.site_settings import GITLAB_MCP_CREDENTIAL, PROFILE as SITE_PROFILE, model_credential_names, read_profile, values
 
 
 def read_site(path):
@@ -694,8 +694,8 @@ def main():
     verify_archive(args.archive, args.sha256, args.commit)
     unit_names, direct_model = archive_worker_layout(args.archive)
     if direct_model:
-        model = values(host.site, SITE_PROFILE)["MODEL_CREDENTIAL"]
-        check_credential(Path(model), "OpenCode model credential")
+        for filename in model_credential_names(host.site["agent"]).values():
+            check_credential(host.config / "credentials" / filename, "model credential")
     if host.site["gitlab"].get("mcp_enabled"):
         check_credential(host.config / GITLAB_MCP_CREDENTIAL, "GitLab MCP credential")
     trusted(args.worker_base)
