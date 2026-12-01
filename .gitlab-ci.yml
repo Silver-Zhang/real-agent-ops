@@ -148,7 +148,7 @@ release-smoke:
       (cd "$scratch" && sha256sum agent.tar > SHA256SUMS)
       baseline=${CI_MERGE_REQUEST_DIFF_BASE_SHA:-${CI_COMMIT_BEFORE_SHA:-}}
       if [[ -n $baseline ]] && git cat-file -e "$baseline^{commit}" 2>/dev/null; then
-        case "$(git diff --name-only "$baseline" "$CI_COMMIT_SHA")" in
+        case "$(git diff --name-only "$baseline" "$CI_COMMIT_SHA" -- agent/real_agent/{opencode,claude}.lock.json)" in
           agent/real_agent/opencode.lock.json|agent/real_agent/claude.lock.json)
             export RA_TEST_FROM_REVISION="$baseline"
             ;;
