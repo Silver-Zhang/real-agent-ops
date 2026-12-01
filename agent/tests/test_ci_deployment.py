@@ -3,7 +3,9 @@ import io
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from tools import deploy_from_ci
 
@@ -25,6 +27,37 @@ class CIDeploymentTest(unittest.TestCase):
                 deploy_from_ci.receive(io.BytesIO(request.replace(b"plan", b"apply")), path / "no-auth.tar")
             with self.assertRaisesRegex(ValueError, "incomplete deployment request"):
                 deploy_from_ci.receive(io.BytesIO(request.splitlines()[0]), path / "short.tar")
+
+    def test_cli_fetch_scope_requires_verified_apply(self):
+        data = b"release fixture"
+        commit = "a" * 40
+        digest = hashlib.sha256(data).hexdigest()
+        with tempfile.TemporaryDirectory() as area:
+            (Path(area) / "incoming").mkdir()
+            for mode, token in (("plan", ""), ("apply", "fixture-job-token")):
+                with self.subTest(mode=mode):
+                    request = f"{mode}\n{commit}\n{digest}\n{token}\n".encode() + data
+                    calls = mock.Mock()
+                    with mock.patch.object(deploy_from_ci.os, "geteuid", return_value=0), \
+                         mock.patch.object(deploy_from_ci.os, "umask") as umask, \
+                         mock.patch.dict(deploy_from_ci.os.environ, {"RA_FETCH_LOCKED_CLI": "1"}, clear=True), \
+                         mock.patch.object(deploy_from_ci.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(request))), \
+                         mock.patch.object(deploy_from_ci.subprocess, "check_output", return_value=area), \
+                         mock.patch.object(deploy_from_ci.subprocess, "run", calls.run), \
+                         mock.patch.object(deploy_from_ci, "verify_main", calls.verify), \
+                         mock.patch.object(deploy_from_ci, "check_host_tools", calls.tools), \
+                         mock.patch.object(deploy_from_ci, "apply", calls.apply):
+                        deploy_from_ci.main("https://git.example/project", "/base", "/seed-opencode")
+                    umask.assert_called_once_with(0o077)
+                    order = [name for name, _, _ in calls.mock_calls]
+                    environment = calls.run.call_args.kwargs["env"]
+                    if mode == "apply":
+                        self.assertEqual(order, ["verify", "tools", "run", "apply"])
+                        self.assertEqual(environment, {"RA_FETCH_LOCKED_CLI": "1"})
+                        self.assertEqual(calls.apply.call_args.args[-1], environment)
+                    else:
+                        self.assertEqual(order, ["tools", "run"])
+                        self.assertEqual(environment, {})
 
     def test_main_verification_binds_archive_content_and_branch(self):
         with tempfile.TemporaryDirectory() as area:

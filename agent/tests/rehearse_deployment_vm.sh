@@ -5,10 +5,7 @@ agent=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 : "${RA_TEST_VM_IMAGE:?Path to the verified Ubuntu 24.04 minimal cloud image}"
 : "${RA_TEST_VM_IMAGE_SHA256:?SHA256 of the approved VM image}"
 : "${RA_TEST_OPENCODE_BIN:?Path to the locked OpenCode binary}"
-expected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["binary_sha256"])' \
-    "$agent/real_agent/opencode.lock.json")
-printf '%s  %s\n' "$RA_TEST_VM_IMAGE_SHA256" "$RA_TEST_VM_IMAGE" \
-    "$expected" "$RA_TEST_OPENCODE_BIN" | sha256sum -c -
+printf '%s  %s\n' "$RA_TEST_VM_IMAGE_SHA256" "$RA_TEST_VM_IMAGE" | sha256sum -c -
 lab=$(mktemp -d "${TMPDIR:-/tmp}/real-agent-deploy-vm.XXXXXXXX")
 printf 'VM rehearsal evidence: %s\n' "$lab"
 inputs=$lab/inputs
@@ -22,9 +19,35 @@ if [[ -n ${RA_TEST_CANDIDATE_ARCHIVE:-} ]]; then
     cp "$RA_TEST_CANDIDATE_ARCHIVE" "$inputs/archives/two.tar"
 fi
 python3 "$agent/tests/fixtures/deployment-vm/archive.py" "$repo" "$inputs/archives"
+archive_lock() {
+    tar -xOf "$inputs/archives/$1.tar" "agent/real_agent/$2.lock.json"
+}
+binary_sha() {
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["binary_sha256"])'
+}
+expected=$(archive_lock two opencode | binary_sha)
+printf '%s  %s\n' "$expected" "$RA_TEST_OPENCODE_BIN" | sha256sum -c -
+archive_lock one opencode > "$lab/baseline-opencode.lock.json"
+baseline_sha=$(binary_sha < "$lab/baseline-opencode.lock.json")
+if [[ $baseline_sha != "$expected" ]]; then
+    baseline_binary=${RA_TEST_BASE_OPENCODE_BIN:-}
+    if [[ -z $baseline_binary ]]; then
+        : "${RA_TEST_CLI_CACHE:?set RA_TEST_BASE_OPENCODE_BIN to the locked baseline binary, or configure RA_TEST_CLI_CACHE}"
+        baseline_binary=$(python3 -I -B "$agent/tools/cli_assets.py" ensure opencode \
+            "$lab/baseline-opencode.lock.json" "$RA_TEST_CLI_CACHE")
+    fi
+    printf '%s  %s\n' "$baseline_sha" "$baseline_binary" | sha256sum -c -
+    cp "$baseline_binary" "$inputs/baseline-opencode"
+fi
+if [[ ${RA_TEST_FETCH_LOCKED_CLI:-0} == 1 ]]; then
+    [[ -f "$inputs/baseline-opencode" ]] || {
+        echo 'managed CLI rehearsal requires distinct baseline and candidate OpenCode binaries' >&2
+        exit 1
+    }
+    touch "$inputs/fetch-locked-cli"
+fi
 if [[ -n ${RA_TEST_CLAUDE_BIN:-} ]]; then
-    expected=$(tar -xOf "$inputs/archives/two.tar" agent/real_agent/claude.lock.json |
-        python3 -c 'import json,sys; print(json.load(sys.stdin)["binary_sha256"])')
+    expected=$(archive_lock two claude | binary_sha)
     printf '%s  %s\n' "$expected" "$RA_TEST_CLAUDE_BIN" | sha256sum -c -
     cp "$RA_TEST_CLAUDE_BIN" "$inputs/claude"
     cp "$agent/tests/fixtures/claude_provider.py" "$inputs/"
@@ -84,6 +107,9 @@ cp -a /usr/lib/git-core "$inputs/foundation/usr/lib/"
 input_size=768M
 if [[ -f "$inputs/claude" ]]; then input_size=1152M; fi
 truncate -s "$input_size" "$lab/input.ext4"
+if [[ -f "$inputs/baseline-opencode" ]]; then
+    truncate -s "+$(stat -c %s "$inputs/baseline-opencode")" "$lab/input.ext4"
+fi
 mkfs.ext4 -q -d "$inputs" "$lab/input.ext4"
 truncate -s 4M "$lab/seed.img"
 mkfs.vfat -n CIDATA "$lab/seed.img" >/dev/null

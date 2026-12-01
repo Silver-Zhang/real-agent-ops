@@ -13,7 +13,7 @@ release=$(systemctl show real-agent-control.service -p WorkingDirectory --value)
 sudo python3 -B "$release/tools/show_config.py"
 ```
 
-报告中的 `release_commit` 是当前 Control 发布提交，`backends` 显示 CLI 的锁定版本与摘要。旧版报告可通过 `cat "$release/RELEASE_COMMIT"` 核对发布提交。升级 OpenCode 或 Claude Code 时更新对应锁文件、Runner 验收输入和宿主二进制，用同一候选归档验收再切换。站点配置一并随发布生成快照，准备好模型配置和凭据后再首次暂存该提交。 [后端版本锁与配置](agent-configuration.md#升级-cli-和增加后端)
+报告中的 `release_commit` 是当前 Control 发布提交，`backends` 显示 CLI 的锁定版本与摘要。旧版可通过 `cat "$release/RELEASE_COMMIT"` 核对发布提交。CLI 升级更改对应锁文件，以同一候选归档验收和切换。站点配置一并随发布生成快照，准备好模型配置和凭据后再首次暂存该提交。 [后端版本锁与配置](agent-configuration.md#升级-cli-和增加后端)
 
 ## Server 29 自动发布
 
@@ -24,6 +24,20 @@ sudo python3 -B "$release/tools/show_config.py"
 首次验收从发布账号发送 `plan`、完整提交号、归档 SHA-256、空行，再追加 `agent.tar` 原始内容。预检只读取现役状态。正式作业以 `apply` 和短期 CI 作业令牌替换动作与空行。宿主使用令牌从 GitLab 核对当前 `main` 和归档内容，执行原有预检和切换。宿主有在途任务时限时等待。切换失败的恢复、健康和回执检查沿用部署工具。
 
 宿主部署工具或固定底座有变更时，管理员在合并前从已审查的候选核对并更新这些输入，保留能启动当前版本的配置。如果发布作业因宿主工具不一致而停止，更新输入后核对 `main`，再重试对应提交的流水线。发布链接和运行版本可在 GitLab 的 production 环境记录中核对。
+
+## 定期检查 CLI 版本
+
+在项目的「构建 → 流水线计划」中为受保护的默认分支添加每周一次的计划。该计划由受保护 Runner 执行版本检查。有更新时，同一 CLI 和版本只创建一个 MR。关闭该 MR 可跳过这个版本，等后续版本发布。
+
+为 `cli-updates` 环境配置受保护、遮蔽的 `RA_CLI_UPDATE_TOKEN`。使用本项目 Developer 角色、`api` 范围的项目访问令牌，供检查作业创建分支提交和 MR。维护者按项目规则合并。计划所有者需有目标保护分支的合并权限。 [GitLab 定时流水线](https://docs.gitlab.com/ci/pipelines/schedules/) · [项目访问令牌](https://docs.gitlab.com/user/project/settings/project_access_tokens/)
+
+检查作业从官方 npm 注册表读取 OpenCode 的 `latest` 和 Claude Code 的 `stable`。它核对发布件完整性，提取 Linux x64 的单个可执行文件并计算 SHA-256。有更新才走正常 MR 回归和演练。正式发布时，宿主在验证当前 `main` 和归档后，按同一锁文件把二进制准备到 root 管理的 `<release_home>/cli-cache`，再安装到新发布目录。既有发布保留自己的可执行文件，回退时可以直接使用。
+
+启用前可从受保护 Runner 环境运行一次只读检查。它访问上游，输出版本差异并在指定缓存里准备候选。
+
+```bash
+python3 -B agent/tools/update_cli.py --dry-run --cache /path/to/cli-cache
+```
 
 ## 首次安装
 

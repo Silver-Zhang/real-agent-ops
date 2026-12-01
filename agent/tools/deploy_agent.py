@@ -719,10 +719,13 @@ def main():
     if host.site["gitlab"].get("mcp_enabled"):
         check_credential(host.config / GITLAB_MCP_CREDENTIAL, "GitLab MCP credential")
     trusted(args.worker_base)
-    trusted(args.opencode)
+    fetch = os.environ.get("RA_FETCH_LOCKED_CLI") == "1"
+    binaries = [args.opencode]
     if "claude_code" in host.site["agent"]:
-        binary = trusted(Path(host.site["agent"]["claude_code"]["binary"]))
-        require(binary.is_file(), "configured Claude Code binary is missing")
+        binaries.append(Path(host.site["agent"]["claude_code"]["binary"]))
+    for binary in binaries:
+        if not fetch or binary.exists() or binary.is_symlink():
+            require(trusted(binary).is_file(), "configured CLI input is not a file")
     current = host.current().name if host.installed() else "fresh installation"
     print(f"Current {current}; requested {args.commit}")
     for destination in host.files(host.releases / args.commit, unit_names=unit_names):

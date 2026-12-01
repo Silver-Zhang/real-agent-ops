@@ -61,7 +61,12 @@ cp -a /usr /opt/ra-base/
 cp -a /bin /sbin /lib /lib64 /opt/ra-base/
 cp -a /etc/ld.so.cache /opt/ra-base/etc/
 install -m 0555 /fixture/opencode /opt/opencode
-if [[ -f /fixture/claude ]]; then
+baseline_opencode=/opt/opencode
+if [[ -f /fixture/baseline-opencode ]]; then
+    baseline_opencode=/opt/baseline-opencode
+    install -m 0555 /fixture/baseline-opencode "$baseline_opencode"
+fi
+if [[ -f /fixture/claude && ! -f /fixture/fetch-locked-cli ]]; then
     install -m 0555 /fixture/claude /opt/claude
 fi
 gitlab_host=$(python3 -c 'import sys;from urllib.parse import urlsplit;print(urlsplit(sys.argv[1]).hostname)' "$GITLAB_URL")
@@ -124,11 +129,36 @@ cp /fixture/archives/* "$RELEASE_HOME/incoming"/
 tar -xOf /fixture/archives/one.tar agent/tools/deploy_agent.py > /usr/local/sbin/real-agent-deploy
 chmod 0555 /usr/local/sbin/real-agent-deploy
 incoming="$RELEASE_HOME/incoming"
+if [[ -f /fixture/fetch-locked-cli ]]; then
+    install -d -m 0700 "$RELEASE_HOME/cli-cache"
+    for cli in opencode claude; do
+        if [[ -f /fixture/$cli ]]; then
+            cli_digest=$(sha256sum "/fixture/$cli" | cut -d ' ' -f 1)
+            install -m 0555 "/fixture/$cli" "$RELEASE_HOME/cli-cache/$cli-$cli_digest"
+        fi
+    done
+fi
+opencode_for() {
+    if [[ $1 == one ]]; then
+        printf '%s\n' "$baseline_opencode"
+    else
+        printf '%s\n' /opt/opencode
+    fi
+}
+run_deploy() {
+    local variant=$1
+    shift
+    if [[ $variant != one && -f /fixture/fetch-locked-cli ]]; then
+        RA_FETCH_LOCKED_CLI=1 real-agent-deploy "$@" "$baseline_opencode"
+    else
+        real-agent-deploy "$@" "$(opencode_for "$variant")"
+    fi
+}
 apply() {
     file=$incoming/$1.tar
     read -r commit < "$incoming/$1.sha"
     digest=$(sha256sum "$file" | cut -d ' ' -f 1)
-    real-agent-deploy apply "$file" "$digest" "$commit" /opt/ra-base /opt/opencode
+    run_deploy "$1" apply "$file" "$digest" "$commit" /opt/ra-base
 }
 check() {
     read -r expected < "$incoming/$1.sha"
@@ -136,6 +166,7 @@ check() {
     test "$(systemctl show real-agent-control -p WorkingDirectory --value)" = "$root"
     test "$(systemctl show real-agent-runtime -p WorkingDirectory --value)" = "$root"
     test "$(systemctl show 'real-agent-worker@496-mr\x2d1.service' -p RootDirectory --value)" = "$root/worker-root"
+    cmp "$(opencode_for "$1")" "$root/worker-root/opt/real-agent/opencode"
     cmp <(tar -xOf "$incoming/$1.tar" agent/deploy/worker/Agent.md) "$root/worker-root/opt/real-agent/share/AGENTS.md"
     cmp <(tar -xOf "$incoming/$1.tar" agent/deploy/worker/skills/gitlab-job-diagnosis/SKILL.md) \
         "$root/worker-root/opt/real-agent/share/skills/gitlab-job-diagnosis/SKILL.md"
@@ -346,7 +377,7 @@ if grep -q '"mcp_enabled" = true' /fixture/candidate.toml; then
 fi
 read -r first < "$incoming/one.sha"
 digest=$(sha256sum "$incoming/one.tar" | cut -d ' ' -f 1)
-real-agent-deploy plan "$incoming/one.tar" "$digest" "$first" /opt/ra-base /opt/opencode
+run_deploy one plan "$incoming/one.tar" "$digest" "$first" /opt/ra-base
 test ! -e "$RELEASES"
 apply one
 check one
@@ -364,7 +395,7 @@ read -r candidate < "$incoming/two.sha"
 digest=$(sha256sum "$incoming/two.tar" | cut -d ' ' -f 1)
 printf 'RA_REHEARSAL_CANDIDATE_SHA256=%s\n' "$digest"
 plan_candidate() {
-    real-agent-deploy plan "$incoming/two.tar" "$digest" "$candidate" /opt/ra-base /opt/opencode
+    run_deploy two plan "$incoming/two.tar" "$digest" "$candidate" /opt/ra-base
 }
 chmod 0644 "$CONFIG_DIR/credentials/test-model"
 if plan_candidate > /tmp/model-plan.log 2>&1; then
@@ -403,6 +434,13 @@ real-agent-deploy dispatch 496
 apply two
 check two
 active=$(systemctl show real-agent-control -p WorkingDirectory --value)
+if [[ -f /fixture/fetch-locked-cli ]]; then
+    if [[ -f /fixture/claude ]]; then
+        test ! -e /opt/claude
+        cmp /fixture/claude "$active/worker-root/opt/real-agent/claude"
+    fi
+    echo RA_REHEARSAL_MANAGED_CLI=ok
+fi
 bash "$active/tools/prepare.sh" project 496 --traversal-acl
 echo RA_REHEARSAL_UPGRADE=ok
 if [[ -f /fixture/claude ]]; then

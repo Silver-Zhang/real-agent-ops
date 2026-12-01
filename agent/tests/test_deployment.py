@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -117,6 +118,31 @@ class DeploymentTests(unittest.TestCase):
         self.health = health.start()
         self.health.return_value.__enter__.return_value.status = 200
         self.addCleanup(health.stop)
+
+    def test_ci_plan_allows_missing_cli_seeds_without_staging(self):
+        args = SimpleNamespace(action="plan", archive=self.root / "release.tar", sha256="a" * 64,
+                               commit=self.new.name, worker_base=self.root / "base",
+                               opencode=self.root / "missing-opencode")
+        claude = {"binary": str(self.root / "missing-claude")}
+        with mock.patch.object(deploy.os, "geteuid", return_value=0), \
+             mock.patch.object(deploy, "parse_args", return_value=args), \
+             mock.patch.object(deploy, "Deployment", return_value=self.host), \
+             mock.patch.object(deploy, "read_site", return_value=self.host.site), \
+             mock.patch.object(deploy, "verify_archive"), \
+             mock.patch.object(deploy, "archive_worker_layout", return_value=(set(), False)), \
+             mock.patch.object(deploy, "check_credential"), \
+             mock.patch.object(deploy, "stage") as stage, \
+             mock.patch.dict(self.host.site["agent"], {"claude_code": claude}):
+            with mock.patch.dict(deploy.os.environ, {}, clear=True):
+                with self.assertRaisesRegex(deploy.DeploymentError, "configured CLI input"):
+                    deploy.main()
+            with mock.patch.dict(deploy.os.environ, {"RA_FETCH_LOCKED_CLI": "1"}, clear=True):
+                deploy.main()
+                args.opencode.mkdir()
+                with self.assertRaisesRegex(deploy.DeploymentError, "configured CLI input"):
+                    deploy.main()
+            stage.assert_not_called()
+        self.assertEqual(self.host.current(), self.old)
 
     def test_apply_and_rollback_restore_policy_preserving_new_projects(self):
         new_site = {**fixture_site(), "control_url": "http://127.0.0.1:18222"}

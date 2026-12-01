@@ -76,7 +76,7 @@ Claude Code 使用非交互模式启动。Worker 显式加载公共指令，列�
 
 ## 升级 CLI 和增加后端
 
-OpenCode 版本、下载地址和摘要由 [opencode.lock.json](../agent/real_agent/opencode.lock.json) 固定。升级时在同一变更中更新锁文件，按新锁准备构建输入和 Runner 的测试二进制，再验证任务运行、会话续接、工具和 Skills 的加载。
+OpenCode 和 Claude Code 的版本及可执行文件摘要分别由 [opencode.lock.json](../agent/real_agent/opencode.lock.json) 和 [claude.lock.json](../agent/real_agent/claude.lock.json) 固定。升级 MR 更新一个 CLI 的锁文件，CI 按新锁验证任务运行、会话续接、工具和 Skills 的加载。Worker 随已验归档换版。 [定期检查和发布](deployment.md#定期检查-cli-版本)
 
 发布脚本安装 OpenCode，并按站点配置安装 Claude Code。其他 CLI 需要先随候选 Worker RootFS 打包，再在 `worker.json` 登记。能从标准输入接收任务、向标准输出写纯文本的程序可复用 `text-command` 适配器，二进制安装在 `/opt/real-agent/adapters/<名称>`，登记时填写 SHA-256。各后端共用项目的计算镜像、资源限制和 Runtime。 [后端适配层](../agent/real_agent/agent_backend.py) · [部署验收](deployment.md#验收)
 
