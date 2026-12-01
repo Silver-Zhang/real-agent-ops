@@ -2,6 +2,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -168,6 +169,97 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(set(self.host.settings()["projects"]), {"441", "496"})
         for path, content in self.original_files.items():
             self.assertEqual(path.read_bytes(), content)
+
+    def test_apply_removes_only_unreferenced_versioned_releases(self):
+        absent, base, mounted, opened, dependency, unknown = (
+            self.host.releases / (character * 40) for character in "345678"
+        )
+        for path in (absent, base, mounted, opened, dependency, unknown):
+            path.mkdir()
+        (self.host.releases / ("9" * 40)).symlink_to(self.old, target_is_directory=True)
+        pending_input = self.host.releases / ".unpublished"
+        pending_input.mkdir()
+        record = self.host.runtime_environments / "fixture/environment.json"
+        record.parent.mkdir(parents=True)
+        record.write_text(json.dumps({"dependencies": {"/workspace/vendor": str(dependency / "vendor")},
+                                      "lease": None, "status": "destroyed"}))
+
+        def verify(path):
+            if path == unknown:
+                raise deploy.DeploymentError("wrong release identity")
+
+        with mock.patch.object(deploy, "verify_release", side_effect=verify) as checked, \
+             mock.patch.object(deploy, "process_release_references", return_value={opened}), \
+             mock.patch.object(self.host, "runtime_mount_sources", return_value=[str(mounted / "debug-tools")]), \
+             mock.patch.object(deploy, "stage", return_value=self.new):
+            self.host.switch(staging=(), keep_paths=(base / "worker-root",))
+        self.assertEqual(self.host.current(), self.new)
+        self.assertFalse(absent.exists())
+        for path in (self.old, base, mounted, opened, dependency, unknown, pending_input,
+                     self.host.releases / ("9" * 40)):
+            self.assertTrue(path.exists(), path)
+        self.assertEqual(json.loads((self.host.state / "previous/state.json").read_text())["release"], self.old.name)
+        self.assertNotIn(mock.call(mounted), checked.call_args_list)
+        self.host.switch()
+        self.assertEqual(self.host.current(), self.old)
+
+    def test_release_cleanup_defaults_to_preview_and_protects_pending_recovery(self):
+        other = self.host.releases / ("3" * 40)
+        other.mkdir()
+        with mock.patch.object(deploy, "process_release_references", return_value=set()), \
+             mock.patch.object(self.host, "runtime_mount_sources", return_value=[]), \
+             self.host.lock():
+            self.host.prune((self.root / "worker-base",))
+            self.assertTrue(other.exists())
+            (self.host.state / "pending").mkdir()
+            with self.assertRaisesRegex(deploy.DeploymentError, "finish the pending deployment"):
+                self.host.prune((self.root / "worker-base",), apply=True)
+            self.assertTrue(other.exists())
+
+    def test_process_references_include_bind_sources_and_mapped_files(self):
+        proc = self.root / "proc"
+        (proc / "self").mkdir(parents=True)
+        dev = self.host.releases.stat().st_dev
+        device = f"{os.major(dev)}:{os.minor(dev)}"
+        (proc / "self/mountinfo").write_text(f"1 0 {device} /data /tmp rw - ext4 /dev/fixture rw\n")
+        process = proc / "123"
+        (process / "ns").mkdir(parents=True)
+        (process / "fd").mkdir()
+        (process / "root").symlink_to("/")
+        (process / "ns/mnt").symlink_to("mnt:[123]")
+        mounted = self.host.releases / ("3" * 40)
+        opened = self.host.releases / ("4" * 40)
+        mapped = self.host.releases / ("5" * 40)
+        filesystem_path = Path("/data") / mounted.relative_to("/tmp")
+        (process / "mountinfo").write_text(
+            f"2 1 {device} {filesystem_path}/worker-root /container/readonly rw - ext4 /dev/fixture rw\n"
+            f"3 1 {device} / /run/namespace-root rw - ext4 /dev/fixture rw\n")
+        (process / "fd/3").symlink_to(opened / "README.md")
+        (process / "maps").write_text(f"100000-100040 r-xp 00000000 01:02 42 {mapped}/module.so (deleted)\n")
+        with mock.patch.object(deploy, "PROC", proc):
+            self.assertEqual(deploy.process_release_references(self.host.releases), {mounted, opened, mapped})
+
+    def test_incomplete_release_reference_audit_keeps_all_candidates(self):
+        other = self.host.releases / ("3" * 40)
+        other.mkdir()
+        record = self.host.runtime_environments / "fixture/environment.json"
+        record.parent.mkdir(parents=True)
+        record.write_text("[]")
+        with mock.patch.object(self.host, "runtime_mount_sources") as inspect, self.host.lock():
+            self.host.prune_after_apply((self.root / "worker-base",))
+            self.assertTrue(other.exists())
+            inspect.assert_not_called()
+
+    def test_runtime_mount_scan_includes_stopped_containers_and_only_reads_sources(self):
+        container = "1" * 64
+        source = str(self.old / "debug-tools")
+        with mock.patch.object(deploy.subprocess, "check_output", side_effect=[container + "\n", source + "\n"]) as check:
+            self.assertEqual(self.host.runtime_mount_sources(), [source])
+        listed, inspected = [call.args[0] for call in check.call_args_list]
+        self.assertEqual(listed[-4:], ["ps", "--all", "--quiet", "--no-trunc"])
+        self.assertEqual(inspected[-6:], ["inspect", "--type", "container", "--format",
+                                          "{{range .Mounts}}{{println .Source}}{{end}}", container])
+        self.assertEqual(listed[:3], ["/usr/sbin/runuser", "-u", self.host.site["accounts"]["runtime"]["user"]])
 
     def test_legacy_unit_is_removed_during_upgrade_and_restored_on_rollback(self):
         (self.old / "deployment.toml").unlink()

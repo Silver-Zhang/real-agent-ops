@@ -48,6 +48,7 @@ POLICY_FIELDS = (
 CHECKOUT = "agent/tools/stage_release.sh"
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+PROC = Path("/proc")
 
 
 class DeploymentError(RuntimeError):
@@ -71,6 +72,66 @@ def check_credential(path, label):
     info = trusted(path).stat()
     require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size > 0,
             f"{label} must be a nonempty root-owned file with mode 0600")
+
+
+def mount_paths(path):
+    def decode(value):
+        return Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value))
+
+    with path.open(errors="surrogateescape") as source:
+        for line in source:
+            fields, _, details = line.partition(" - ")
+            _, _, device, root, target, *_ = fields.split()
+            _, origin, *_ = details.split()
+            yield device, decode(root), decode(target), decode(origin)
+
+
+def process_release_references(releases):
+    """Include bind-mount sources even when they are outside a process's root."""
+    filesystem = releases.stat().st_dev
+    filesystem_id = f"{os.major(filesystem)}:{os.minor(filesystem)}"
+    device, root, target, _ = max(
+        (mount for mount in mount_paths(PROC / "self/mountinfo")
+         if mount[0] == filesystem_id and releases.is_relative_to(mount[2])),
+        key=lambda mount: len(mount[2].parts),
+    )
+    filesystem_releases = root / releases.relative_to(target)
+    references = set()
+    namespaces = set()
+
+    def remember(value):
+        path = Path(value.removesuffix(" (deleted)"))
+        if path != releases and path.is_relative_to(releases):
+            references.add(releases / path.relative_to(releases).parts[0])
+
+    for process in PROC.iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            process_root = os.readlink(process / "root")
+            remember(process_root)
+            namespace = (os.readlink(process / "ns/mnt"), process_root)
+            if namespace not in namespaces:
+                for mounted_device, mounted_root, mounted_at, mounted_from in mount_paths(process / "mountinfo"):
+                    remember(str(mounted_at))
+                    remember(str(mounted_from))
+                    if mounted_device == device and mounted_root.is_relative_to(filesystem_releases):
+                        remember(str(releases / mounted_root.relative_to(filesystem_releases)))
+                namespaces.add(namespace)
+            for ref in (process / "cwd", process / "exe", *(process / "fd").iterdir()):
+                try:
+                    remember(os.readlink(ref))
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+            with (process / "maps").open(errors="surrogateescape") as mappings:
+                for line in mappings:
+                    fields = line.rstrip("\n").split(maxsplit=5)
+                    if len(fields) == 6:
+                        remember(fields[5])
+        except (FileNotFoundError, ProcessLookupError):
+            # Process exited or it is a kernel thread without a root.
+            continue
+    return references
 
 
 # The installed -I launcher can load its companion only from a trusted path.
@@ -501,6 +562,89 @@ class Deployment:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             yield
 
+    def runtime_mount_sources(self):
+        runtime = self.site["accounts"]["runtime"]
+        paths = self.site["paths"]
+        endpoint = paths.get("docker_socket", f"/run/user/{runtime['uid']}/docker.sock")
+        docker = ["/usr/sbin/runuser", "-u", runtime["user"], "--", "/usr/bin/docker",
+                  "--host", f"unix://{endpoint}", "--config", paths["runtime_home"] + "/empty-docker-config"]
+
+        def query(*args):
+            return subprocess.check_output([*docker, *args], text=True, timeout=20, stderr=subprocess.DEVNULL,
+                                           env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}).splitlines()
+
+        containers = query("ps", "--all", "--quiet", "--no-trunc")
+        require(all(re.fullmatch(r"[0-9a-f]{64}", name) for name in containers), "invalid Runtime container ID")
+        return query("inspect", "--type", "container", "--format", "{{range .Mounts}}{{println .Source}}{{end}}",
+                     *containers) if containers else []
+
+    def prune(self, keep_paths, *, apply=False):
+        """Preview or remove older deployments with no confirmed reference."""
+        require(not os.path.lexists(self.state / "pending"), "finish the pending deployment before release cleanup")
+        require(self.active(CONTROL) and self.active(RUNTIME), "active Agent services are required for release cleanup")
+        protected = {self.current()}
+        trusted(self.releases)
+
+        def protect(paths):
+            for value in paths:
+                path = Path(value)
+                if path.is_absolute():
+                    for location in (path, path.resolve()):
+                        if self.releases.is_relative_to(location):
+                            protected.update(self.releases.iterdir())
+                        elif location.is_relative_to(self.releases):
+                            protected.add(self.releases / location.relative_to(self.releases).parts[0])
+
+        protect(keep_paths)
+        previous = self.state / "previous/state.json"
+        if os.path.lexists(previous.parent):
+            checkpoint = json.loads(trusted(previous).read_text())
+            rollback, _ = self.rollback_layout(checkpoint)
+            require(rollback is not None and trusted(rollback).is_dir(), "invalid recorded rollback release")
+            protected.add(rollback)
+            snapshot_paths = checkpoint.get("backend_paths", {})
+            require(isinstance(snapshot_paths, dict), "invalid recorded rollback backend paths")
+            protect(snapshot_paths.values())
+        backends = self.settings()["backends"]
+        require(isinstance(backends, dict), "invalid configured Worker backend paths")
+        protect(entry["binary"] for entry in backends.values())
+        claude = self.site["agent"].get("claude_code")
+        if claude is not None:
+            protect((claude["binary"],))
+        candidates = [path for path in sorted(self.releases.iterdir()) if path not in protected
+                      and FULL_SHA.fullmatch(path.name) and not path.is_symlink() and path.is_dir()]
+        if not candidates:
+            return
+        for record in self.runtime_environments.glob("*/environment.json"):
+            saved = json.loads(record.read_text())
+            require(isinstance(saved, dict), "invalid Runtime environment record")
+            dependencies = saved.get("dependencies", {})
+            require(isinstance(dependencies, dict) and all(isinstance(path, str) for path in dependencies.values()),
+                    "invalid recorded Runtime dependencies")
+            protect(dependencies.values())
+        protect(self.runtime_mount_sources())
+        protected.update(process_release_references(self.releases))
+        for candidate in candidates:
+            if candidate in protected:
+                print(f"Retained referenced release: {candidate.name}")
+                continue
+            try:
+                verify_release(candidate)
+                if apply:
+                    subprocess.run(["/usr/bin/rm", "-rf", "--one-file-system", "--preserve-root=all", "--",
+                                    str(candidate)], check=True)
+                    require(not candidate.exists(), "release directory is still present")
+                print(f"{'Removed' if apply else 'Can remove'} historical release: {candidate.name}")
+            except (OSError, subprocess.SubprocessError, DeploymentError) as error:
+                print(f"Retained historical release {candidate.name}: {error}", file=sys.stderr)
+
+    def prune_after_apply(self, keep_paths):
+        if keep_paths:
+            try:
+                self.prune(keep_paths, apply=True)
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, DeploymentError) as error:
+                print(f"Release cleanup skipped: {error}", file=sys.stderr)
+
     def bootstrap(self, target, pending):
         require(not any(path.exists() or path.is_symlink()
                         for path in self.files(target) if path.parent == self.systemd),
@@ -545,12 +689,12 @@ class Deployment:
         self.ctl("daemon-reload")
         shutil.rmtree(pending)
 
-    def switch(self, target=None):
+    def switch(self, target=None, *, staging=None, keep_paths=()):
         previous = self.state / "previous"
         pending = self.state / "pending"
         with self.lock():
             if pending.exists():
-                require(target is None, "unfinished switch; run rollback first")
+                require(target is None and staging is None, "unfinished switch; run rollback first")
                 meta = json.loads((pending / "state.json").read_text())
                 wanted, _ = self.rollback_layout(meta)
                 if wanted is None:
@@ -567,6 +711,8 @@ class Deployment:
                 shutil.rmtree(pending)
                 print(f"Restored interrupted switch to {wanted.name}")
                 return
+            if staging is not None:
+                target = stage(self, *staging)
             prior = None
             if target is None:
                 require((previous / "state.json").is_file(), "no recorded rollback point")
@@ -582,6 +728,7 @@ class Deployment:
             if not self.installed():
                 require(target is not None, "no active installation to roll back")
                 self.bootstrap(target, pending)
+                self.prune_after_apply(keep_paths)
                 return
             current = self.current()
             if target is not None and current != wanted:
@@ -592,6 +739,7 @@ class Deployment:
             self.locate_worker_cache(wanted, apply=False)
             if wanted == current:
                 print(f"Already running {current.name}")
+                self.prune_after_apply(keep_paths)
                 return
             receipts = self.receipts()
             with tempfile.TemporaryDirectory(dir=self.state, prefix="switch-") as temp:
@@ -632,6 +780,7 @@ class Deployment:
                     previous.rename(tmp / "older")
                 pending.rename(previous)
                 print(f"Active release {wanted.name}; rollback point {current.name}")
+            self.prune_after_apply(keep_paths)
 
 
 def verify_archive(path, digest, commit):
@@ -700,6 +849,10 @@ def parse_args():
         action.add_argument("worker_base", type=Path)
         action.add_argument("opencode", type=Path)
     actions.add_parser("rollback")
+    prune = actions.add_parser("prune", help="preview or remove unreferenced historical releases")
+    prune.add_argument("worker_base", type=Path)
+    prune.add_argument("--keep", action="append", type=Path, default=[])
+    prune.add_argument("--apply", action="store_true")
     actions.add_parser("dispatch", help="select candidate projects for acceptance").add_argument("selection")
     return parser.parse_args()
 
@@ -714,6 +867,10 @@ def main():
         return
     if args.action == "rollback":
         host.switch()
+        return
+    if args.action == "prune":
+        with host.lock():
+            host.prune(tuple(trusted(path) for path in (args.worker_base, *args.keep)), apply=args.apply)
         return
     verify_archive(args.archive, args.sha256, args.commit)
     unit_names, direct_model = archive_worker_layout(args.archive)
@@ -743,7 +900,8 @@ def main():
         trusted(host.releases.parent)
         host.releases.mkdir(mode=0o755, exist_ok=True)
         trusted(host.releases)
-        host.switch(stage(host, args.archive, args.sha256, args.commit, args.worker_base, args.opencode))
+        host.switch(staging=(args.archive, args.sha256, args.commit, args.worker_base, args.opencode),
+                    keep_paths=(args.worker_base, args.opencode))
 
 
 if __name__ == "__main__":

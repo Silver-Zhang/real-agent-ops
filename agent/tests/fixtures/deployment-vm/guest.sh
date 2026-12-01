@@ -424,6 +424,10 @@ tar -xOf "$incoming/two.tar" agent/real_agent/site_settings.py > /usr/local/sbin
 read -r candidate < "$incoming/two.sha"
 digest=$(sha256sum "$incoming/two.tar" | cut -d ' ' -f 1)
 printf 'RA_REHEARSAL_CANDIDATE_SHA256=%s\n' "$digest"
+check_retained_releases() {
+    test "$(find "$RELEASES" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)" = \
+        "$(printf '%s\n' "$first" "$candidate" | sort)"
+}
 plan_candidate() {
     run_deploy two plan "$incoming/two.tar" "$digest" "$candidate" /opt/ra-base
 }
@@ -463,6 +467,8 @@ echo RA_REHEARSAL_RUNTIME_AUTO_RECOVERY=ok
 real-agent-deploy dispatch 496
 apply two
 check two
+check_retained_releases
+echo RA_REHEARSAL_RELEASE_RETENTION=ok
 active=$(systemctl show real-agent-control -p WorkingDirectory --value)
 if [[ -f /fixture/fetch-locked-cli ]]; then
     if [[ -f /fixture/claude ]]; then
@@ -755,6 +761,7 @@ if [[ -f /fixture/claude && ! -f /fixture/baseline-claude ]]; then
 fi
 real-agent-deploy rollback
 check one
+check_retained_releases
 if [[ -f /fixture/baseline-claude ]]; then
     cmp /fixture/baseline-claude "$RELEASES/$first/worker-root/opt/real-agent/claude"
     echo RA_REHEARSAL_CLAUDE_BINARY_ROLLBACK=ok
