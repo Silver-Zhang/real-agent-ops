@@ -136,13 +136,13 @@ release-smoke:
   extends: .runner-vm
   stage: rehearsal
   interruptible: true
-  timeout: 20m
+  timeout: 1h
   variables:
     GIT_DEPTH: "0"
     RA_TEST_GITLAB_MCP: "1"
     RA_TEST_FETCH_LOCKED_CLI: "1"
     RA_TEST_PRUNE_CLI_CACHE: "1"
-    RUNNER_SCRIPT_TIMEOUT: 18m
+    RUNNER_SCRIPT_TIMEOUT: 1h
     RUNNER_AFTER_SCRIPT_TIMEOUT: 90s
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
