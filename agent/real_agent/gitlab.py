@@ -460,20 +460,18 @@ class GitLabMCP:
         except GitLabError as exc:
             raise GitLabReplyNotSent(str(exc), status=exc.status) from exc
 
-    def create_diff_note(self, project_id, iid, body, head_sha, anchor):
-        # 19.5.8 accepts paths, lines and sha but does not accept explicit base
-        # and start refs here. Control verifies the original position on readback.
+    def create_diff_note(self, project_id, iid, body, anchor):
+        # GitLab derives the diff refs for create_diff_note. Control checks them
+        # before calling the Worker and verifies the position on readback.
         if not isinstance(anchor, dict) or not {"old_path", "new_path"} <= anchor.keys() <= {
             "old_path", "new_path", "old_line", "new_line"
         } or not ({"old_line", "new_line"} & anchor.keys()):
             raise GitLabReplyRefused("review Worker received an invalid diff anchor")
         data = self._mcp_tool(self._delivery_headers(), "save_merge_request_review", {
             "method": "create_diff_note", "project_id": str(project_id), "merge_request_iid": iid,
-            "body": body, "sha": head_sha, **anchor,
+            "body": body, **anchor,
         })
-        note = data.get("note")
-        discussion = note.get("discussion") if isinstance(note, dict) else None
-        gid = discussion.get("id") if isinstance(discussion, dict) else None
+        gid = data.get("discussion_id")
         if isinstance(gid, str) and re.fullmatch(r"gid://gitlab/Discussion/[a-f0-9]{40}", gid):
             return gid.rsplit("/", 1)[1]
         return None

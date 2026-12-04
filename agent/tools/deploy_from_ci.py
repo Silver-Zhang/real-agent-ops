@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Server-side SSH entry for the protected REAL Agent deployment job."""
 import base64
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -124,7 +125,21 @@ def main(repo, worker_base, opencode):
     os.umask(0o077)
     home = subprocess.check_output([sys.executable, "-I", SITE_SETTINGS, "", "get", "RELEASE_HOME"],
                                    text=True).strip()
-    with tempfile.TemporaryDirectory(prefix="ci-", dir=Path(home) / "incoming") as area:
+    incoming = Path(home) / "incoming"
+    with (incoming / ".receiver-lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        mode, commit = receive_and_apply(repo, worker_base, opencode, incoming)
+        if mode == "apply":
+            helper = Path(home) / "releases" / commit / "tools/cli_assets.py"
+            try:
+                subprocess.run([sys.executable, "-I", "-B", helper, "prune-scratch", incoming, "incoming", "--apply"],
+                               check=True)
+            except (OSError, subprocess.SubprocessError) as error:
+                print(f"Incoming cleanup skipped: {error}", file=sys.stderr)
+
+
+def receive_and_apply(repo, worker_base, opencode, incoming):
+    with tempfile.TemporaryDirectory(prefix="ci-", dir=incoming) as area:
         scratch = Path(area)
         archive = scratch / "agent.tar"
         mode, commit, digest, token = receive(sys.stdin.buffer, archive)
@@ -142,6 +157,7 @@ def main(repo, worker_base, opencode):
             print(f"RA_DEPLOYED_COMMIT={commit}")
         else:
             print(f"RA_DEPLOYMENT_PLAN={commit}")
+        return mode, commit
 
 
 if __name__ == "__main__":

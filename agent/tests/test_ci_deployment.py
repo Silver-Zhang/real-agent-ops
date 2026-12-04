@@ -50,11 +50,16 @@ class CIDeploymentTest(unittest.TestCase):
                         deploy_from_ci.main("https://git.example/project", "/base", "/seed-opencode")
                     umask.assert_called_once_with(0o077)
                     order = [name for name, _, _ in calls.mock_calls]
-                    self.assertEqual(calls.run.call_args.args[0][1:3], ["plan", "--locked-cli"])
-                    self.assertEqual(calls.run.call_args.kwargs["env"], {})
+                    plan = calls.run.call_args_list[0]
+                    self.assertEqual(plan.args[0][1:3], ["plan", "--locked-cli"])
+                    self.assertEqual(plan.kwargs["env"], {})
+                    self.assertEqual(sorted(p.name for p in (Path(area) / "incoming").iterdir()),
+                                     [".receiver-lock"])
                     if mode == "apply":
-                        self.assertEqual(order, ["verify", "tools", "run", "apply"])
+                        self.assertEqual(order, ["verify", "tools", "run", "apply", "run"])
                         self.assertEqual(calls.apply.call_args.args[-1], {"RA_FETCH_LOCKED_CLI": "1"})
+                        self.assertEqual(calls.run.call_args.args[0][-4:],
+                                         ["prune-scratch", Path(area) / "incoming", "incoming", "--apply"])
                     else:
                         self.assertEqual(order, ["tools", "run"])
 

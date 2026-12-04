@@ -57,11 +57,13 @@ Server 29 的专用 CI VM 上，MR 使用 `real-agent-release`，默认分支使
 
 两个账号都使用 rootless Podman、KVM、已校验的 Ubuntu 镜像及离线计算夹具。CI 在已有的合成 OCI 夹具中以 `--network=none` 运行 Claude 原生测试，容器内只有回环网络。CI 按锁文件准备 OpenCode 和 Claude Code，二进制缓存于各账号的 `$HOME/.cache/real-agent-ci/cli`。如已设置 `RA_TEST_OPENCODE_BIN` 或 `RA_TEST_CLAUDE_BIN`，其摘要匹配时直接复用。Runner 通过 Bash 登录 Shell 执行脚本，`.bash_logout` 仅在有终端时清屏。
 
+作业上传产物后由 Runner 清理检出目录。回归复用已校验的共享 CLI，缺失时下载到当次临时目录，周检也使用当次临时目录。演练成功后，Runner 保留本次配置、目标分支基线及固定演练基线所需的 CLI 缓存。后续作业还会补扫超过一天且已停止使用的 CI 临时目录。
+
 回归作业检查脚本与配置语法，并运行完整测试和独立回环环境中的 Claude 原生测试。产品代码、部署配置、流水线或演练输入发生变化的 MR 在回归通过后执行演练，纯文档和普通单测改动的 MR 只跑回归。默认分支的提交流水线运行回归和演练，通过后才发布同一份提交归档。默认分支的定时流水线只运行 CLI 版本检查。演练产物配置为保留 7 天，正式 CI 归档配置为保留 90 天，GitLab 的最新产物保留策略仍适用。 [定期检查 CLI](../../docs/deployment.md#定期检查-cli-版本)
 
 Runner 使用持久化 Shell executor。GitLab 项目的 Developer 可运行普通 MR 作业，受保护的默认分支作业使用不同账号。生产凭据和部署接收目录留在现役环境，VM 只使用 CI 所需的合成夹具。
 
-[rehearse_deployment_vm.sh](rehearse_deployment_vm.sh) 用隔离虚拟机验证安装、升级、故障恢复和回退。默认升级基线为 Server 29 验收过的 `0597622`，使用 `RA_TEST_FROM_REVISION=fe9e662` 可重测旧凭据和缓存迁移。CI 传入从同一提交生成的 `RA_TEST_CANDIDATE_ARCHIVE`，本地可用工作区内容生成候选。基线与候选的 OpenCode 按各自归档中的锁文件核对。摘要不同时，本地可用 `RA_TEST_BASE_OPENCODE_BIN` 指定旧二进制，CI 按旧锁准备。失败时作业日志显示控制台尾部，可从失败产物下载完整来宾日志。
+[rehearse_deployment_vm.sh](rehearse_deployment_vm.sh) 用隔离虚拟机验证安装、升级、故障恢复和回退。默认升级基线为 Server 29 验收过的 `0597622`，使用 `RA_TEST_FROM_REVISION=fe9e662` 可重测旧凭据和缓存迁移。CI 传入从同一提交生成的 `RA_TEST_CANDIDATE_ARCHIVE`，本地可用工作区内容生成候选。基线与候选的 OpenCode 按各自归档中的锁文件核对。摘要不同时，本地可用 `RA_TEST_BASE_OPENCODE_BIN` 指定旧二进制，CI 按旧锁准备。结束时回收来宾磁盘和临时输入，控制台日志可通过 `RA_TEST_VM_CONSOLE` 指定位置。失败时 CI 作业显示日志尾部，并上传完整日志。
 
 GitLab 的发布演练要求通过 Claude Worker 场景。本地演练设置 `RA_TEST_CLAUDE_BIN` 可启用同一场景。演练使用合成的 Anthropic Messages 服务和 GitLab MCP，验证源码操作、回帖和站点切换。完整计算夹具也启用 Claude 的计算结果检查。
 

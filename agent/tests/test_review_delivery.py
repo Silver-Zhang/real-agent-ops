@@ -47,8 +47,8 @@ class ReviewGitLab:
             data = self.discussions[(page-1)*100:page*100] if self.visible else []
         return 200, json.dumps(data).encode()
 
-    def send_diff_note(self, task, body, head_sha, anchor):
-        self.posts.append((head_sha, anchor))
+    def send_diff_note(self, task, body, anchor):
+        self.posts.append(anchor)
         note = {"id": 1040 + len(self.posts), "author": {"id": 42}, "body": body, "type": "DiffNote",
                 "position": {**self.current_refs, **anchor, "position_type": "text"}}
         self.discussions.append({"id": str(note["id"]), "notes": [note]})
@@ -132,8 +132,8 @@ class ReviewDeliveryTests(ReviewDeliveryFixture):
         self.ingress.handle(headers(), self.event, "192.0.2.42")
         self.assertFalse(self.worker.process_one())
         self.assertEqual(self.remote.posts, [
-            (REFS["head_sha"], {"old_path": "old.cpp", "new_path": "now.cpp", "new_line": 10}),
-            (REFS["head_sha"], {"old_path": "deleted.cpp", "new_path": "deleted.cpp", "old_line": 2})])
+            {"old_path": "old.cpp", "new_path": "now.cpp", "new_line": 10},
+            {"old_path": "deleted.cpp", "new_path": "deleted.cpp", "old_line": 2}])
         task = self.task()
         self.assertEqual((task.state, task.reply_note_id), ("replied", 1060))
         self.assertEqual(self.progress()["receipts"], [1041, 1042])
@@ -272,7 +272,7 @@ class ReviewDeliveryTests(ReviewDeliveryFixture):
     def test_socket_operation_cannot_override_the_review_method(self):
         client = GitLabMCP("https://fixture.invalid", Path("unused"), 42, 1)
         with patch.object(client, "_mcp_headers") as initialize, self.assertRaises(GitLabReplyRefused):
-            client.create_diff_note(98, 893, "marked", REFS["head_sha"],
+            client.create_diff_note(98, 893, "marked",
                                     {"old_path": "a", "new_path": "b", "old_line": 4, "method": "approve"})
         initialize.assert_not_called()
 
@@ -389,8 +389,11 @@ class ReviewDeliveryTests(ReviewDeliveryFixture):
     def test_mcp_request_matches_review_tool_schema(self):
         client = GitLabMCP("https://fixture.invalid", Path("unused"), 42, 1)
         anchor = {"old_path": "old", "new_path": "new", "old_line": 4}
-        with patch.object(client, "_mcp_headers", return_value={}), patch.object(client, "_mcp_tool") as tool:
-            client.create_diff_note(98, 893, "marked", REFS["head_sha"], anchor)
+        result = {"method": "create_diff_note", "note_id": 1041,
+                  "discussion_id": "gid://gitlab/Discussion/" + DISCUSSION_A}
+        with patch.object(client, "_mcp_headers", return_value={}), \
+                patch.object(client, "_mcp_tool", return_value=result) as tool:
+            self.assertEqual(client.create_diff_note(98, 893, "marked", anchor), DISCUSSION_A)
         tool.assert_called_once_with({}, "save_merge_request_review", {
             "project_id": "98", "method": "create_diff_note", "merge_request_iid": 893, "body": "marked",
-            "sha": REFS["head_sha"], **anchor})
+            **anchor})
