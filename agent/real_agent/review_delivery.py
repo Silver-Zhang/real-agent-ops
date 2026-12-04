@@ -110,7 +110,7 @@ class ReviewDelivery:
                     progress["attempted"] = True
                     self.store.save_review_delivery(task.note_id, progress)
                     try:
-                        discussion_id = self.reply_worker.send_diff_note(task, body, refs["head_sha"], anchor)
+                        discussion_id = self.reply_worker.send_diff_note(task, body, anchor)
                     except GitLabReplyRefused:
                         reason = "GitLab 已拒绝行内评论。"
                         break

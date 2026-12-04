@@ -92,6 +92,10 @@ class ReviewWireTest(unittest.TestCase):
                     if name == "get_user":
                         result = {"isError": False, "structuredContent": {"id": 42}}
                     elif name == "save_merge_request_review":
+                        if set(args) != {"method", "project_id", "merge_request_iid", "body",
+                                         "old_path", "new_path", "new_line"}:
+                            result = {"isError": True}
+                            return self.reply({"jsonrpc": "2.0", "id": req["id"], "result": result})
                         inline.append({"type": "DiffNote", "id": 1041, "body": args["body"], "author": {"id": 42},
                                        "position": {**REFS, "position_type": "text", "old_path": "old.cpp",
                                                     "new_path": "now.cpp", "new_line": 10}})
@@ -167,7 +171,7 @@ class ReviewWireTest(unittest.TestCase):
                     self.assertEqual([name for name, _ in calls],
                                      ["get_user", "save_merge_request_review", "get_user", "save_note"])
                     self.assertEqual(calls[1][1], {"method": "create_diff_note", "project_id": "98",
-                        "merge_request_iid": 893, "sha": REFS["head_sha"], "new_line": 10,
+                        "merge_request_iid": 893, "new_line": 10,
                         "old_path": "old.cpp", "new_path": "now.cpp", "body": inline[0]["body"]})
                     self.assertEqual(calls[3][1]["discussion_id"], "gid://gitlab/Discussion/" + DISCUSSION_A)
                     self.assertIn("<!-- real-agent:review-1010-1 -->", inline[0]["body"])

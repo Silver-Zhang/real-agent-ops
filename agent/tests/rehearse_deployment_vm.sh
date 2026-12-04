@@ -8,11 +8,21 @@ agent=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 printf '%s  %s\n' "$RA_TEST_VM_IMAGE_SHA256" "$RA_TEST_VM_IMAGE" | sha256sum -c -
 lab=$(mktemp -d "${TMPDIR:-/tmp}/real-agent-deploy-vm.XXXXXXXX")
 printf 'VM rehearsal evidence: %s\n' "$lab"
+console=${RA_TEST_VM_CONSOLE:-$lab/console.log}
+cleanup() {
+    if [[ $console == "$lab/console.log" && -f $console ]]; then
+        find "$lab" -mindepth 1 -maxdepth 1 ! -name console.log -exec rm -rf --one-file-system -- {} +
+    else
+        rm -rf --one-file-system -- "$lab"
+    fi
+}
+trap cleanup EXIT
 inputs=$lab/inputs
 mkdir -p "$inputs"/{archives,foundation/usr/bin}
 cp "$agent/tests/fixtures/deployment-vm/"{guest.sh,site.py,sample_worker_slice.py} "$inputs/"
 repo=$(git -C "$agent" rev-parse --show-toplevel)
-baseline=$(git -C "$repo" rev-parse --verify "${RA_TEST_FROM_REVISION:-0597622d4afaef5b8c786099d0ddbe36ec57a32f}^{commit}")
+default_baseline=0597622d4afaef5b8c786099d0ddbe36ec57a32f
+baseline=$(git -C "$repo" rev-parse --verify "${RA_TEST_FROM_REVISION:-$default_baseline}^{commit}")
 printf '%s\n' "$baseline" > "$inputs/archives/one.sha"
 git -C "$repo" archive "$baseline" deployment.toml agent/real_agent agent/tools agent/deploy > "$inputs/archives/one.tar"
 if [[ -n ${RA_TEST_CANDIDATE_ARCHIVE:-} ]]; then
@@ -154,7 +164,6 @@ YAML
 mcopy -i "$lab/seed.img" "$lab/meta-data" "$lab/user-data" ::
 qemu-img create -q -f qcow2 -F qcow2 -b "$(realpath "$RA_TEST_VM_IMAGE")" "$lab/guest.qcow2"
 qemu-img resize -q "$lab/guest.qcow2" 12G
-console=${RA_TEST_VM_CONSOLE:-$lab/console.log}
 qemu_status=0
 timeout 15m qemu-system-x86_64 -accel kvm -machine q35 -cpu host -smp 2 -m 2456 \
     -nographic -monitor none -no-reboot -nic user,restrict=on,model=virtio-net-pci \
@@ -166,4 +175,30 @@ if (( qemu_status != 0 )) || ! grep -Eq '^RA_REHEARSAL_RESULT=0[[:space:]]*$' "$
     printf 'Deployment rehearsal failed (QEMU exit %s)\n' "$qemu_status" >&2
     tail -n 120 "$console" | tr -d '\r' >&2
     exit "$((qemu_status == 0 ? 1 : qemu_status))"
+fi
+
+prune_cli_cache() {
+    local revision dir tool lock
+    local -a keep=(--lock-dir "$agent/real_agent" --keep "$RA_TEST_OPENCODE_BIN")
+    if [[ -n ${RA_TEST_CLAUDE_BIN:-} ]]; then
+        keep+=(--keep "$RA_TEST_CLAUDE_BIN")
+    fi
+    for revision in "$baseline" "$default_baseline" "${RA_TEST_CLI_RETAIN_REF:-}"; do
+        [[ -n $revision ]] || continue
+        dir=$(mktemp -d "$lab/locks.XXXXXXXX") || return
+        for tool in opencode claude; do
+            lock="agent/real_agent/$tool.lock.json"
+            if [[ $tool == claude ]] && ! git -C "$repo" cat-file -e "$revision:$lock" 2>/dev/null; then
+                continue
+            fi
+            git -C "$repo" show "$revision:$lock" > "$dir/$tool.lock.json" || return
+        done
+        keep+=(--lock-dir "$dir")
+    done
+    python3 -I -B "$agent/tools/cli_assets.py" prune-scratch "$RA_TEST_CLI_CACHE" cli --apply &&
+        python3 -I -B "$agent/tools/cli_assets.py" prune "$RA_TEST_CLI_CACHE" "${keep[@]}" --apply
+}
+
+if [[ ${RA_TEST_PRUNE_CLI_CACHE:-0} == 1 ]]; then
+    prune_cli_cache || printf 'Runner CLI cache cleanup requires review\n' >&2
 fi

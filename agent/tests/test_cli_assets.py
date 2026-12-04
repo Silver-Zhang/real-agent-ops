@@ -2,11 +2,13 @@ import base64
 import hashlib
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+import time
 from unittest import TestCase, mock
 from urllib.parse import quote
 
@@ -20,6 +22,52 @@ class CliAssetsTests(TestCase):
         self.cache = self.work / "cache"
         self.binary = b"test platform binary"
         self.digest = hashlib.sha256(self.binary).hexdigest()
+
+    def test_cache_prune_keeps_current_rollback_rehearsal_and_active_assets(self):
+        self.cache.mkdir()
+        locks = []
+        for label, digest in (("current", "a"), ("rollback", "b"), ("baseline", "c")):
+            folder = self.work / label
+            folder.mkdir()
+            (folder / "opencode.lock.json").write_text(json.dumps({"binary_sha256": digest * 64}))
+            locks.append(folder)
+        (locks[0] / "claude.lock.json").write_text(json.dumps({"binary_sha256": "d" * 64}))
+        kept = [self.cache / ("opencode-" + value * 64) for value in "abc"]
+        kept.append(self.cache / ("claude-" + "d" * 64))
+        pinned = self.cache / ("opencode-" + "e" * 64)
+        active = self.cache / ("claude-" + "f" * 64)
+        obsolete = self.cache / ("opencode-" + "1" * 64)
+        unknown = self.cache / "operator-file"
+        for path in (*kept, pinned, active, obsolete, unknown):
+            path.touch()
+        link = self.cache / ("claude-" + "2" * 64)
+        link.symlink_to(unknown)
+        with active.open("rb"):
+            cli_assets.prune_cache(self.cache, locks, [pinned])
+            self.assertTrue(obsolete.exists())
+            cli_assets.prune_cache(self.cache, locks, [pinned], apply=True)
+        self.assertFalse(obsolete.exists())
+        for path in (*kept, pinned, active, unknown, link):
+            self.assertTrue(path.exists(), path)
+
+    def test_scratch_prune_only_removes_old_inactive_owned_directories(self):
+        abandoned, active, fresh, unknown = (
+            self.work / name for name in ("ra-ci-smoke.101", "ra-ci-smoke.102", "ra-ci-smoke.103", "user-work")
+        )
+        for path in (abandoned, active, fresh, unknown):
+            path.mkdir()
+            (path / "console.log").touch()
+        old = time.time() - cli_assets.STALE_SECONDS * 2
+        for path in (abandoned, active, unknown):
+            os.utime(path, (old, old))
+        (self.work / "ra-ci-smoke.104").symlink_to(unknown, target_is_directory=True)
+        with (active / "console.log").open("rb"):
+            cli_assets.prune_scratch(self.work, "runner")
+            self.assertTrue(abandoned.exists())
+            cli_assets.prune_scratch(self.work, "runner", apply=True)
+        self.assertFalse(abandoned.exists())
+        for path in (active, fresh, unknown, self.work / "ra-ci-smoke.104"):
+            self.assertTrue(path.exists(), path)
 
     def release(self, tool, version, *, symlink=False):
         package, channel, platform, member = cli_assets.PACKAGES[tool]

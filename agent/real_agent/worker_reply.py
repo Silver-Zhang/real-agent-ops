@@ -28,9 +28,8 @@ class WorkerReply:
     def send(self, task, body):
         return self._request(task, {"discussion_id": task.discussion_id, "body": body})
 
-    def send_diff_note(self, task, body, head_sha, anchor):
-        return self._request(task, {"operation": "create_diff_note", "body": body,
-                             "head_sha": head_sha, "anchor": anchor})
+    def send_diff_note(self, task, body, anchor):
+        return self._request(task, {"operation": "create_diff_note", "body": body, "anchor": anchor})
 
     def _request(self, task, payload):
         try:

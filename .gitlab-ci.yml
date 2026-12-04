@@ -18,6 +18,7 @@ stages: [test, rehearsal, release, deploy]
 
 variables:
   GIT_STRATEGY: clone
+  FF_ENABLE_JOB_CLEANUP: "true"
 
 default:
   tags: [$RA_CI_RUNNER_TAG]
@@ -31,10 +32,22 @@ default:
   script: &prepare-cli-assets |
     set -eu
     test "$(id -u)" -ne 0
-    RA_TEST_CLI_CACHE="$HOME/.cache/real-agent-ci/cli"
+    runner_cli_cache="$HOME/.cache/real-agent-ci/cli"
+    RA_TEST_CLI_CACHE="$runner_cli_cache"
+    if [[ ${RA_CI_JOB_LOCAL_CLI:-0} == 1 ]]; then
+      RA_TEST_CLI_CACHE="/tmp/ra-ci-oci.$CI_JOB_ID/cli"
+    fi
+    python3 -I -B agent/tools/cli_assets.py prune-scratch /tmp runner --apply ||
+      printf 'Runner scratch cleanup requires review\n' >&2
     prepare_cli() {
       local tool=$1 existing=$2
       local -a prefer=()
+      if [[ -z $existing && $RA_TEST_CLI_CACHE != "$runner_cli_cache" ]]; then
+        local digest
+        digest=$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["binary_sha256"])' \
+          "agent/real_agent/$tool.lock.json")
+        existing="$runner_cli_cache/$tool-$digest"
+      fi
       if [[ -n $existing ]]; then
         prefer=(--prefer "$existing")
       fi
@@ -56,7 +69,14 @@ cli-version-check:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
   script:
-    - python3 -B agent/tools/update_cli.py --cache "$HOME/.cache/real-agent-ci/cli"
+    - |
+      set -eu
+      python3 -I -B agent/tools/cli_assets.py prune-scratch /tmp runner --apply ||
+        printf 'Runner scratch cleanup requires review\n' >&2
+      scratch="/tmp/ra-ci-cli.$CI_JOB_ID"
+      mkdir -m 700 "$scratch"
+      trap 'rm -rf --one-file-system -- "$scratch"' EXIT
+      python3 -B agent/tools/update_cli.py --cache "$scratch"
 
 test:
   extends: .runner-vm
@@ -64,6 +84,7 @@ test:
   interruptible: true
   timeout: 20m
   variables:
+    RA_CI_JOB_LOCAL_CLI: "1"
     RUNNER_SCRIPT_TIMEOUT: 18m
     RUNNER_AFTER_SCRIPT_TIMEOUT: 90s
   rules:
@@ -71,6 +92,10 @@ test:
       when: never
     - when: on_success
   script:
+    - |
+      set -eu
+      scratch="/tmp/ra-ci-oci.$CI_JOB_ID"
+      mkdir -m 700 "$scratch"
     - *prepare-cli-assets
     - |
       set -eu
@@ -83,7 +108,6 @@ test:
       done
       test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
       scratch="/tmp/ra-ci-oci.$CI_JOB_ID"
-      mkdir -m 700 "$scratch"
       RA_TEST_OCI_ROOT=$(TMPDIR="$scratch" bash agent/tools/oci_fixture.sh)
       export RA_TEST_OCI_ROOT
       cd agent
@@ -117,6 +141,7 @@ release-smoke:
     GIT_DEPTH: "0"
     RA_TEST_GITLAB_MCP: "1"
     RA_TEST_FETCH_LOCKED_CLI: "1"
+    RA_TEST_PRUNE_CLI_CACHE: "1"
     RUNNER_SCRIPT_TIMEOUT: 18m
     RUNNER_AFTER_SCRIPT_TIMEOUT: 90s
   rules:
@@ -153,8 +178,11 @@ release-smoke:
             export RA_TEST_FROM_REVISION="$baseline"
             ;;
         esac
+      else
+        baseline=
       fi
       RA_TEST_CANDIDATE_ARCHIVE="$scratch/agent.tar" RA_TEST_VM_CONSOLE="$CI_PROJECT_DIR/.ci-rehearsal/console.log" \
+        RA_TEST_CLI_RETAIN_REF="$baseline" \
         TMPDIR="$scratch" bash agent/tests/rehearse_deployment_vm.sh
       read -r expected _ < "$scratch/SHA256SUMS"
       grep -Eq "^RA_REHEARSAL_CANDIDATE_SHA256=$expected[[:space:]]*$" .ci-rehearsal/console.log

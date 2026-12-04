@@ -216,6 +216,31 @@ class DeploymentTests(unittest.TestCase):
                 self.host.prune((self.root / "worker-base",), apply=True)
             self.assertTrue(other.exists())
 
+    def test_release_prune_also_cleans_cache_when_only_current_and_rollback_remain(self):
+        helper = self.old / "tools/cli_assets.py"
+        helper.parent.mkdir()
+        shutil.copyfile(AGENT / "tools/cli_assets.py", helper)
+        for release, digest in ((self.old, "a"), (self.new, "b")):
+            folder = release / "real_agent"
+            folder.mkdir()
+            (folder / "opencode.lock.json").write_text(json.dumps({"binary_sha256": digest * 64}))
+        cache = self.root / "cli-cache"
+        cache.mkdir()
+        current, rollback, stale = [cache / ("opencode-" + c * 64) for c in "abc"]
+        for path in (current, rollback, stale):
+            path.touch()
+        previous = self.host.state / "previous"
+        previous.mkdir(parents=True)
+        self.host.checkpoint(previous, self.new)
+        with mock.patch.object(deploy, "process_release_references", return_value=set()), \
+             mock.patch.object(self.host, "runtime_mount_sources", return_value=[]), self.host.lock():
+            self.host.prune(())
+            self.assertTrue(stale.exists())
+            self.host.prune((), apply=True)
+        self.assertFalse(stale.exists())
+        for path in (self.old, self.new, current, rollback):
+            self.assertTrue(path.exists())
+
     def test_process_references_include_bind_sources_and_mapped_files(self):
         proc = self.root / "proc"
         (proc / "self").mkdir(parents=True)

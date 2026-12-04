@@ -114,4 +114,6 @@ sudo real-agent-deploy prune "$base" --keep "$opencode"
 sudo real-agent-deploy prune "$base" --keep "$opencode" --apply
 ```
 
-清理范围限于按完整提交号命名且通过清单检查的发布目录。接收目录、工作区、构建、计算结果和共享 Git 对象按各自流程处理。
+同一次清理按仍保留发布的锁文件核对 `<release_home>/cli-cache`，回收无引用的旧二进制。显式指定的部署输入也纳入保留范围。
+
+超过一天且没有进程或挂载占用的受管暂存目录由下次部署回收。SSH 接收目录在接收方完成切换后补扫。工作区、构建、计算结果和共享 Git 对象按各自流程处理。

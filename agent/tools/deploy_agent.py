@@ -582,7 +582,9 @@ class Deployment:
         """Preview or remove older deployments with no confirmed reference."""
         require(not os.path.lexists(self.state / "pending"), "finish the pending deployment before release cleanup")
         require(self.active(CONTROL) and self.active(RUNTIME), "active Agent services are required for release cleanup")
-        protected = {self.current()}
+        current = self.current()
+        protected = {current}
+        keep_paths = list(keep_paths)
         trusted(self.releases)
 
         def protect(paths):
@@ -605,16 +607,18 @@ class Deployment:
             snapshot_paths = checkpoint.get("backend_paths", {})
             require(isinstance(snapshot_paths, dict), "invalid recorded rollback backend paths")
             protect(snapshot_paths.values())
+            keep_paths.extend(snapshot_paths.values())
         backends = self.settings()["backends"]
         require(isinstance(backends, dict), "invalid configured Worker backend paths")
-        protect(entry["binary"] for entry in backends.values())
+        backend_paths = [entry["binary"] for entry in backends.values()]
+        protect(backend_paths)
+        keep_paths.extend(backend_paths)
         claude = self.site["agent"].get("claude_code")
         if claude is not None:
             protect((claude["binary"],))
+            keep_paths.append(claude["binary"])
         candidates = [path for path in sorted(self.releases.iterdir()) if path not in protected
                       and FULL_SHA.fullmatch(path.name) and not path.is_symlink() and path.is_dir()]
-        if not candidates:
-            return
         for record in self.runtime_environments.glob("*/environment.json"):
             saved = json.loads(record.read_text())
             require(isinstance(saved, dict), "invalid Runtime environment record")
@@ -636,7 +640,26 @@ class Deployment:
                     require(not candidate.exists(), "release directory is still present")
                 print(f"{'Removed' if apply else 'Can remove'} historical release: {candidate.name}")
             except (OSError, subprocess.SubprocessError, DeploymentError) as error:
+                protected.add(candidate)
                 print(f"Retained historical release {candidate.name}: {error}", file=sys.stderr)
+        self.prune_assets(current, protected, keep_paths, apply=apply)
+
+    def prune_assets(self, current, releases, keep_paths, *, apply):
+        helper = current / "tools/cli_assets.py"
+        if not helper.is_file():
+            return
+        command = [sys.executable, "-I", "-B", str(trusted(helper))]
+        flag = ["--apply"] if apply else []
+        home = self.releases.parent
+        cache = home / "cli-cache"
+        for parent, kind in ((home, "release"), (self.state, "deployment"), (cache, "cli")):
+            if os.path.lexists(parent):
+                subprocess.run([*command, "prune-scratch", trusted(parent), kind, *flag], check=True)
+        if os.path.lexists(cache):
+            locks = [item for release in sorted(releases) if FULL_SHA.fullmatch(release.name) and release.is_dir()
+                     for item in ("--lock-dir", trusted(release / "real_agent"))]
+            keep = [item for path in keep_paths for item in ("--keep", path)]
+            subprocess.run([*command, "prune", trusted(cache), *locks, *keep, *flag], check=True)
 
     def prune_after_apply(self, keep_paths):
         if keep_paths:
