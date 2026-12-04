@@ -190,7 +190,26 @@ check() {
     cmp <(tar -xOf "$incoming/$1.tar" agent/deploy/worker/skills/gitlab-job-diagnosis/SKILL.md) \
         "$root/worker-root/opt/real-agent/share/skills/gitlab-job-diagnosis/SKILL.md"
     grep -Fq "$root/tools/git-credential-agent" "$CONFIG_DIR/gitconfig"
-    if [[ $1 == one ]]; then cmp "$root/deployment.toml" /fixture/deployment.toml; else cmp "$root/deployment.toml" /fixture/candidate.toml; fi
+    models="deploy/sites/$expected_host/agent.toml"
+    if [[ -f "$root/$models" ]]; then
+        cmp <(tar -xOf "$incoming/$1.tar" "agent/$models") "$root/$models"
+        cmp <(tail -n +2 "$root/deployment.toml") /fixture/candidate.toml
+        python3 -B - "$root" "$models" <<'PYTHON'
+import sys, tomllib
+from pathlib import Path
+root, models = map(Path, sys.argv[1:])
+sys.path.insert(0, str(root))
+from real_agent.site_settings import read_profile
+site = read_profile(root / "deployment.toml", trusted=True)
+assert site["managed_agent"]
+assert site["agent"] == tomllib.loads((root / models).read_text())["agent"]
+PYTHON
+        echo RA_REHEARSAL_MANAGED_AGENT=ok
+    elif [[ $1 == one ]]; then
+        cmp "$root/deployment.toml" /fixture/deployment.toml
+    else
+        cmp "$root/deployment.toml" /fixture/candidate.toml
+    fi
     test "$(systemctl show real-agent-runtime -p TasksMax --value)" = "$RESOURCE_RUNTIME_TASKS"
     test "$(systemctl show real-agent-runtime -p MemoryMax --value)" = "$((RESOURCE_RUNTIME_MEMORY_MIB * 1024 * 1024))"
     test "$(cat "$root/RELEASE_COMMIT")" = "$expected"

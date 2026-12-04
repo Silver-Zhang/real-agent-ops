@@ -143,18 +143,30 @@ if __name__ == "__main__":
     trusted(helper)
     sys.path.insert(0, str(helper.parent))
     from site_settings import (GITLAB_MCP_CREDENTIAL, GITLAB_MCP_DRY_RUN_CREDENTIAL, PROFILE as SITE_PROFILE,
+                               agent_profile_path, archived_agent_profile, decision_connection,
                                model_credential_names, read_profile, values)
 else:
     from real_agent.site_settings import (GITLAB_MCP_CREDENTIAL, GITLAB_MCP_DRY_RUN_CREDENTIAL,
-                                          PROFILE as SITE_PROFILE, model_credential_names, read_profile, values)
+                                          PROFILE as SITE_PROFILE, agent_profile_path, archived_agent_profile,
+                                          decision_connection, model_credential_names, read_profile, values)
 
 
-def read_site(path):
-    site = read_profile(trusted(path))
+def read_site(path, *, archive=None):
+    site = read_profile(trusted(path), archive=archive)
     values(site, path)
     require(site["hostname"] == socket.gethostname().split(".")[0],
             "deployment profile does not match this host")
     return site
+
+
+def check_model_credentials(config, agent, *, direct_model):
+    credentials = config / "credentials"
+    if direct_model:
+        for filename in dict.fromkeys(model_credential_names(agent).values()):
+            check_credential(credentials / filename, "model credential")
+    selector, filename = decision_connection(agent)
+    if selector["protocol"] == "jev":
+        check_credential(credentials / filename, "decision model credential")
 
 
 def policy_value(settings, keys):
@@ -380,7 +392,10 @@ class Deployment:
     def check_rollback_backends(self, release, metadata):
         settings = self.settings()
         snapshot = release / "deployment.toml"
-        agent = read_site(snapshot)["agent"] if snapshot.is_file() else {}
+        site = read_site(snapshot) if snapshot.is_file() else {}
+        agent = site.get("agent", {})
+        if site.get("managed_agent"):
+            check_model_credentials(self.config, agent, direct_model=True)
         backends = set(metadata["backend_paths"])
         require(backends <= settings["backends"].keys(),
                 f"restore the recorded Worker backend registrations in {self.worker_settings} before rollback")
@@ -851,6 +866,12 @@ def stage(host, archive, digest, commit, base, binary):
             "release lacks required unit or site files")
     snapshot = release / "deployment.toml"
     require(read_site(snapshot) == host.site, "staged release uses a different site profile")
+    if host.site.get("managed_agent"):
+        hostname = host.site["hostname"]
+        expected = archived_agent_profile(archive, hostname)
+        installed = trusted(release / agent_profile_path(hostname)).read_bytes()
+        require(installed == expected, "staged managed agent profile differs from the archive")
+        print(f"Managed agent profile SHA256: {hashlib.sha256(installed).hexdigest()}")
     units = [CONTROL, RUNTIME, LAUNCH, TIMER]
     if (release / "units" / REPLY_UNITS[0]).is_file():
         units.extend(REPLY_UNITS)
@@ -884,7 +905,10 @@ def main():
     args = parse_args()
     require(os.geteuid() == 0, "run as root on the configured deployment host")
     trusted(Path(__file__).absolute())
-    host = Deployment(read_site(SITE_PROFILE))
+    publishing = args.action in ("plan", "apply")
+    if publishing:
+        verify_archive(args.archive, args.sha256, args.commit)
+    host = Deployment(read_site(SITE_PROFILE, archive=args.archive if publishing else None))
     if args.action == "dispatch":
         host.dispatch(args.selection)
         return
@@ -895,13 +919,8 @@ def main():
         with host.lock():
             host.prune(tuple(trusted(path) for path in (args.worker_base, *args.keep)), apply=args.apply)
         return
-    verify_archive(args.archive, args.sha256, args.commit)
     unit_names, direct_model = archive_worker_layout(args.archive)
-    if direct_model:
-        for filename in model_credential_names(host.site["agent"]).values():
-            check_credential(host.config / "credentials" / filename, "model credential")
-    if "jev" in host.site["agent"]:
-        check_credential(host.config / "credentials" / host.site["agent"]["jev"]["credential"], "decision model credential")
+    check_model_credentials(host.config, host.site["agent"], direct_model=direct_model)
     if host.site["gitlab"].get("mcp_enabled"):
         check_credential(host.config / GITLAB_MCP_CREDENTIAL, "GitLab MCP credential")
     if host.site["gitlab"].get("mcp_dry_run_enabled"):

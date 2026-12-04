@@ -1,0 +1,43 @@
+[agent]
+backend = "claude-code"
+
+[agent.jev]
+enabled = true
+endpoint = "https://api-sub2api.reallab.eu.cc/v1"
+model = "jev-latest"
+credential = "jev-api-key"
+
+[agent.opencode]
+endpoint = "https://api.deepseek.com"
+provider = "openai-compatible"
+model = "deepseek-flash"
+credential = "model-api-key"
+context_tokens = 1048576
+output_tokens = 393216
+auto_selector_profile = "default"
+
+[agent.claude_code]
+default_profile = "real-relay"
+binary = "/data/real-agent-compute/cli-cache/claude-d8b4eb85b7df544a72d690779048ec5eff60c1475f00cdd4f73d0c473634967b"
+endpoint = "https://api.deepseek.com/anthropic"
+model = "deepseek-flash"
+credential = "model-api-key"
+output_tokens = 32768
+
+[agent.claude_code.profiles.real-relay]
+vendor = "REAL中转站"
+endpoint = "https://api-sub2api.reallab.eu.cc"
+model = "claude-sonnet-5-5"
+credential = "real-relay-api-key"
+
+[agent.claude_code.profiles.real-relay-opus]
+vendor = "REAL中转站"
+endpoint = "https://api-sub2api.reallab.eu.cc"
+model = "claude-opus-5-5"
+credential = "real-relay-api-key"
+
+[agent.claude_code.profiles.real-relay-fable]
+vendor = "REAL中转站"
+endpoint = "https://api-sub2api.reallab.eu.cc"
+model = "claude-fable-5-1"
+credential = "real-relay-api-key"

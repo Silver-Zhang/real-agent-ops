@@ -15,6 +15,8 @@
 
 ## 管理模型与密钥
 
+Server 29 的生产模型选项维护在 [站点模型配置](../agent/deploy/sites/server29/agent.toml)，随 GitLab 发布更新。其他站点从各自的部署配置读取模型选项。模型凭据均在宿主 `credentials/` 目录配置。 [部署与回退](deployment.md#server-29-模型配置)
+
 Worker 从只读任务文件取得管理员选定的配置，OpenCode 直接通过 HTTPS 访问对应端点。现有 `[agent.opencode]` 是 `default` 配置。可添加 `[agent.opencode.profiles.<名称>]` 覆盖端点、provider、模型、密钥文件和 token 限额。站点用 `default_profile` 选默认配置，已登记的项目可在 `worker.json` 项目条目中用 `model_profile` 选择配置。命名配置有独立的 OpenCode 会话存储，切换配置后可用已有讨论历史继续任务。
 
 `provider` 选择上游协议，支持 `openai-compatible`（Chat Completions）、`openai`（Responses）和 `anthropic`（Messages）。可选的 `effort` 使用 OpenCode 原生 variant，生效值以目标模型和端点的支持为准。命名配置若省略 `effort`，使用上游默认强度。切换模型或 provider 时使用新的配置名，便于继续原配置已有的会话。
@@ -41,11 +43,12 @@ Control 根据结构化选项沿用、恢复或切换各项配置，校验组合
 
 仓库模板使用 DeepSeek Flash 的 Chat Completions 接口。管理员可用 `[agent.opencode]` 的 `auto_selector_profile` 指定别的已登记连接，省略时用基础连接。每个任务至多一次分类调用，最长 10 秒，请求不提供工具。它包含当条评论、已登记的公开选项、项目默认值以及上次实际选型。systemd 从站点凭据目录给 Control 提供 `task-decision-key`，执行 Worker 继续独立加载自己的模型凭据。 [DeepSeek JSON 输出](https://api-docs.deepseek.com/guides/json_mode/)
 
-取得 TypeSafe 专用凭据后，可用下列配置把判断服务切换到 Jev。凭据文件和现有模型密钥采用相同的目录和权限。结构化选择在同一个请求中返回。移除该段后按站点部署流程恢复已有的判断模型。 [TypeSafe System One](https://docs.typesafe.ai/api/system-one.md) · [判断模型评测](../agent/tests/README.md#判断模型评测)
+站点可在 `[agent.jev]` 配置 Jev 的 System One 连接。`endpoint` 填到 `/v1`，程序会追加 `/systemone`。使用 TypeSafe 直连时填 TypeSafe 凭据的文件名，使用 REAL 中转站时填中转站为 Jev 分组签发的凭据文件名。凭据与其他模型凭据一起保存在部署主机。`enabled = true` 启用 Jev，已有配置省略该字段时也启用。设成 `false` 后，判断模型由 `auto_selector_profile` 指定。 [TypeSafe System One](https://docs.typesafe.ai/api/system-one.md) · [判断模型评测](../agent/tests/README.md#判断模型评测)
 
 ```toml
 [agent.jev]
-endpoint = "https://api.typesafe.ai/v1"
+enabled = true
+endpoint = "https://api-sub2api.reallab.eu.cc/v1"
 model = "jev-latest"
 credential = "jev-api-key"
 ```

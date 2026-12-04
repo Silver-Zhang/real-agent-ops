@@ -39,6 +39,8 @@ class OpenCodeModelProfilesTests(unittest.TestCase):
         self.assertIn("LoadCredential=opencode-review-key:", layout["MODEL_CREDENTIAL_UNITS"])
 
     def test_jev_is_optional_and_only_accepts_a_site_https_endpoint_and_credential_filename(self):
+        baseline = decision_connection(self.agent)
+        baseline_credential = values(self.site)["DECISION_CREDENTIAL"]
         self.assertNotIn("jev-api-key", values(self.site)["MODEL_CREDENTIAL_UNITS"])
         config = {"endpoint": "https://jev.invalid/v1", "model": "jev-fixture", "credential": "site-jev"}
         self.agent["jev"] = config
@@ -46,8 +48,11 @@ class OpenCodeModelProfilesTests(unittest.TestCase):
         self.assertTrue(values(self.site)["DECISION_CREDENTIAL"].endswith("/credentials/site-jev"))
         self.assertEqual(decision_connection(self.agent), ({"endpoint": "https://jev.invalid/v1", "model": "jev-fixture",
                          "protocol": "jev", "credential_id": "task-decision-key"}, "site-jev"))
+        self.agent["jev"] = {**config, "enabled": False}
+        self.assertEqual(decision_connection(self.agent), baseline)
+        self.assertEqual(values(self.site)["DECISION_CREDENTIAL"], baseline_credential)
         for change in ({"credential": "../site-jev"}, {"endpoint": "http://jev.invalid"},
-                       {"model": ""}, {"api_key": "synthetic"}):
+                       {"model": ""}, {"api_key": "synthetic"}, {"enabled": "false"}):
             self.agent["jev"] = {**config, **change}
             with self.assertRaises(ValueError):
                 values(self.site)

@@ -8,6 +8,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -15,7 +16,7 @@ from urllib.parse import urlsplit
 
 from tests.site_fixture import fixture_site, write_profile
 
-from real_agent.site_settings import render, values
+from real_agent.site_settings import agent_profile_path, decision_connection, read_profile, render, values
 
 AGENT = Path(__file__).resolve().parents[1]
 DEPLOY = AGENT / "deploy"
@@ -63,6 +64,41 @@ class SiteProfileTests(unittest.TestCase):
 
     def unit(self, template):
         return render((DEPLOY / template).read_text(), self.settings)
+
+    def test_managed_agent_replaces_host_models_in_preflight_and_runtime(self):
+        self.save()
+        agent = copy.deepcopy(self.site["agent"])
+        agent["opencode"].update(model="managed-model", credential="managed-model-key")
+        agent["jev"] = {"endpoint": "https://decision.fixture.test", "model": "fixture-jev",
+                        "credential": "managed-jev-key"}
+        models = self.root / "agent.toml"
+        write_profile(models, {"agent": agent})
+        archive = self.root / "release.tar"
+        location = agent_profile_path(self.site["hostname"])
+        with tarfile.open(archive, "w") as release:
+            release.add(models, arcname=str(Path("agent") / location))
+
+        preflight = read_profile(self.profile, archive=archive)
+        self.assertEqual(preflight["agent"], agent)
+        self.assertEqual(preflight["paths"], self.site["paths"])
+        self.assertEqual(read_profile(self.profile)["agent"], self.site["agent"])
+        self.assertEqual(decision_connection(preflight["agent"])[0]["model"], "fixture-jev")
+        settings = values(preflight, self.profile, self.commit)
+        credentials = Path(self.site["paths"]["config_dir"]) / "credentials"
+        self.assertEqual(settings["MODEL_CREDENTIAL"], str(credentials / "managed-model-key"))
+        self.assertEqual(settings["DECISION_CREDENTIAL"], str(credentials / "managed-jev-key"))
+        other_site = self.root / "other.toml"
+        write_profile(other_site, {**self.site, "hostname": "other-host"})
+        self.assertEqual(read_profile(other_site, archive=archive)["agent"], self.site["agent"])
+
+        installed = self.root / location
+        installed.parent.mkdir(parents=True)
+        shutil.copyfile(models, installed)
+        write_profile(self.profile, {**self.site, "managed_agent": True})
+        self.assertEqual(read_profile(self.profile), preflight)
+        installed.unlink()
+        with self.assertRaises(FileNotFoundError):
+            read_profile(self.profile)
 
     def test_mcp_loads_a_worker_credential_only_when_enabled(self):
         self.save()

@@ -6,12 +6,13 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from real_agent.site_settings import render, values
+from real_agent.site_settings import agent_profile_path, render, values
 from tests.site_fixture import fixture_site, write_profile
 
 AGENT = Path(__file__).resolve().parents[1]
@@ -169,6 +170,51 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(set(self.host.settings()["projects"]), {"441", "496"})
         for path, content in self.original_files.items():
             self.assertEqual(path.read_bytes(), content)
+
+    def test_managed_model_profile_is_verified_and_restored_by_release(self):
+        host_profile = self.old / "deployment.toml"
+        location = agent_profile_path(self.host.site["hostname"])
+        for release, model, credential in ((self.old, "previous-model", "previous-key"),
+                                           (self.new, "next-model", "next-key")):
+            site = fixture_site()
+            site["agent"]["opencode"].update(model=model, credential=credential)
+            if release == self.old:
+                site["agent"]["jev"] = {"enabled": False, "endpoint": "https://jev.fixture.test/v1",
+                                        "model": "jev-latest", "credential": "unused-jev-key"}
+            write_profile(release / "deployment.toml", {**fixture_site(), "managed_agent": True})
+            installed = release / location
+            installed.parent.mkdir(parents=True)
+            write_profile(installed, {"agent": site["agent"]})
+
+        archive = self.root / "release.tar"
+        installed = self.new / location
+        with tarfile.open(archive, "w") as packaged:
+            packaged.add(installed, arcname=str(Path("agent") / location))
+        self.host.site = deploy.read_site(self.new / "deployment.toml")
+        original = installed.read_bytes()
+        installed.write_bytes(original + b"# different bytes\n")
+        with self.assertRaisesRegex(deploy.DeploymentError, "differs from the archive"):
+            deploy.stage(self.host, archive, "", self.new.name, None, None)
+        installed.write_bytes(original)
+        with mock.patch.object(deploy.subprocess, "run"):
+            self.assertEqual(deploy.stage(self.host, archive, "", self.new.name, None, None), self.new)
+
+        self.host.switch(self.new)
+        self.assertEqual(deploy.read_site(self.host.current() / "deployment.toml")["agent"]["opencode"]["model"],
+                         "next-model")
+        with self.assertRaisesRegex((OSError, deploy.DeploymentError), "previous-key"):
+            self.host.switch()
+        self.assertEqual(self.host.current(), self.new)
+        key = self.host.config / "credentials/previous-key"
+        key.parent.mkdir()
+        key.write_text("fixture-only")
+        key.chmod(0o600)
+        with mock.patch.object(deploy, "check_credential") as checked:
+            self.host.switch()
+        checked.assert_called_once_with(key, "model credential")
+        self.assertEqual(deploy.read_site(host_profile)["agent"]["opencode"]["model"], "previous-model")
+        self.assertEqual(key.read_text(), "fixture-only")
+        self.assertEqual(self.host.receipts(), {(4, 5)})
 
     def test_apply_removes_only_unreferenced_versioned_releases(self):
         absent, base, mounted, opened, dependency, unknown = (

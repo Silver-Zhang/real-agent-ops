@@ -6,6 +6,7 @@ import re
 import shlex
 import stat
 import sys
+import tarfile
 import tomllib
 from urllib.parse import urlsplit
 
@@ -32,6 +33,7 @@ PATH_KEYS = (
     "gitlab_header", "legacy_control_home",
 )
 BACKEND_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+SITE_HOSTNAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
 CREDENTIAL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 CREDENTIAL_NAME_MAX_BYTES = 255
 DECISION_CREDENTIAL_ID = "task-decision-key"
@@ -53,19 +55,56 @@ def check_keys(section, data, required, optional=()):
         raise ValueError(f"invalid fields in {section}")
 
 
-def read_profile(path=PROFILE, *, trusted=False):
+def check_profile_path(path):
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        raise ValueError("deployment profile path must be canonical")
+    for part in (path, *path.parents):
+        info = part.lstat()
+        if part.is_symlink() or info.st_uid or info.st_mode & 0o022:
+            raise ValueError("deployment profile must have root-controlled ancestry")
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError("expected a regular deployment profile")
+
+
+def agent_profile_path(hostname):
+    if not SITE_HOSTNAME.fullmatch(hostname):
+        raise ValueError("invalid deployment hostname")
+    return Path("deploy", "sites", hostname, "agent.toml")
+
+
+def archived_agent_profile(archive, hostname):
+    name = str(Path("agent") / agent_profile_path(hostname))
+    with tarfile.open(archive, "r:") as artifact:
+        try:
+            member = artifact.getmember(name)
+        except KeyError:
+            return None
+        if not member.isfile():
+            raise ValueError("managed agent profile must be a regular archive file")
+        with artifact.extractfile(member) as stream:
+            return stream.read()
+
+
+def read_profile(path=PROFILE, *, trusted=False, archive=None):
     path = Path(path)
     if trusted:
-        if not path.is_absolute() or path.resolve(strict=True) != path:
-            raise ValueError("deployment profile path must be canonical")
-        for part in (path, *path.parents):
-            info = part.lstat()
-            if part.is_symlink() or info.st_uid or info.st_mode & 0o022:
-                raise ValueError("deployment profile must have root-controlled ancestry")
-        if not stat.S_ISREG(path.stat().st_mode):
-            raise ValueError("expected a regular deployment profile")
+        check_profile_path(path)
     with path.open("rb") as source:
         site = tomllib.load(source)
+    payload = None
+    if "managed_agent" in site:
+        if site["managed_agent"] is not True or archive is not None:
+            raise ValueError("managed_agent belongs to a staged deployment snapshot")
+        agent_path = path.parent / agent_profile_path(site["hostname"])
+        if trusted:
+            check_profile_path(agent_path)
+        payload = agent_path.read_bytes()
+    elif archive is not None:
+        payload = archived_agent_profile(archive, site["hostname"])
+    if payload is not None:
+        managed = tomllib.loads(payload.decode("utf-8"))
+        check_keys("managed agent profile", managed, ("agent",))
+        site.update(managed_agent=True, agent=managed["agent"])
     origin = site["control_url"].rstrip("/")
     parsed = urlsplit(origin)
     if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None
@@ -83,7 +122,7 @@ def values(site, path=PROFILE, commit=None):
     check_keys("deployment profile", site, (
         "hostname", "control_url", "listen_host", "accounts", "paths", "gitlab",
         "control", "compute", "agent", "resources", "mock",
-    ), ("health_url", "webhook_url"))
+    ), ("health_url", "webhook_url", "managed_agent"))
     mock = site["mock"]
     check_keys("mock", mock, ("listen_host", "listen_port", "max_attempts", "executor_timeout_seconds"))
     if not isinstance(mock["listen_host"], str):
@@ -94,8 +133,8 @@ def values(site, path=PROFILE, commit=None):
     if any(type(mock[key]) is not int or mock[key] <= 0 for key in ("max_attempts", "executor_timeout_seconds")):
         raise ValueError("mock Control attempts and executor timeout must be positive integers")
     accounts, paths, gitlab = (site[key] for key in ("accounts", "paths", "gitlab"))
-    result = {"PROFILE": str(path)}
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", site["hostname"]):
+    result = {"PROFILE": str(path), "SITE_HOSTNAME": site["hostname"]}
+    if not SITE_HOSTNAME.fullmatch(site["hostname"]):
         raise ValueError("invalid deployment hostname")
     check_keys("accounts", accounts, ("control", "worker", "runtime", "rpc", "workspace"))
     for role in ("control", "worker", "runtime"):
@@ -282,8 +321,8 @@ def credential_binding(kind):
 
 def decision_connection(agent):
     """Use one site-selected decision model regardless of the task's chosen CLI."""
-    if "jev" in agent:
-        config = agent["jev"]
+    config = agent.get("jev")
+    if config is not None and config.get("enabled", True):
         return ({"endpoint": config["endpoint"], "model": config["model"], "protocol": "jev",
                  "credential_id": DECISION_CREDENTIAL_ID}, config["credential"])
     config = agent["opencode"]
@@ -417,8 +456,11 @@ def validate_profiles(kind, config, fields, options, validate):
 def validate_agent(agent):
     check_keys("agent", agent, ("backend", "opencode"), ("claude_code", "jev"))
     if "jev" in agent:
-        check_keys("agent.jev", agent["jev"], ("endpoint", "model", "credential"))
-        validate_model_connection(agent["jev"], "Jev")
+        jev = agent["jev"]
+        check_keys("agent.jev", jev, ("endpoint", "model", "credential"), ("enabled",))
+        if type(jev.get("enabled", True)) is not bool:
+            raise ValueError("agent.jev.enabled must be a boolean")
+        validate_model_connection(jev, "Jev")
     if not BACKEND_NAME.fullmatch(agent["backend"]):
         raise ValueError("invalid default backend name")
     config = agent["opencode"]
@@ -502,7 +544,8 @@ def render(source, mapping):
 def main():
     path, operation, *args = sys.argv[1:]
     path = path or PROFILE
-    site = read_profile(path, trusted=os.geteuid() == 0 and operation != "check")
+    archive = args.pop() if operation == "shell" and len(args) == 1 else None
+    site = read_profile(path, trusted=os.geteuid() == 0 and operation != "check", archive=archive)
     if operation == "check" and not args:
         values(site, path)
     elif operation == "get" and len(args) == 1:
@@ -514,11 +557,11 @@ def main():
         commit, source = args
         print(render(Path(source).read_text(), values(site, path, commit)), end="")
     else:
-        raise ValueError("expected check, get KEY, shell, or render COMMIT TEMPLATE")
+        raise ValueError("expected check, get KEY, shell [ARCHIVE], or render COMMIT TEMPLATE")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (KeyError, TypeError, ValueError, OSError) as error:
+    except (KeyError, TypeError, ValueError, OSError, tarfile.TarError) as error:
         sys.exit(f"Invalid site configuration: {error}")
