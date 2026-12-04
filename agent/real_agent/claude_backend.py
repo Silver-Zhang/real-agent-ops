@@ -97,19 +97,28 @@ class ClaudeCodeBackend:
             raise ValueError("invalid native session path")
         return path.is_file()
 
-    def launch(self, session):
+    def launch(self, session, *, review_dir=None, session_home=None):
         settings = self.model
         credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
-        if not (credentials / "claude-api-key").is_file():
+        credential_id = settings.get("credential_id", "claude-api-key")
+        if not re.fullmatch(r"(?:claude-api-key|claude-profile-[A-Za-z0-9][A-Za-z0-9._-]*)", credential_id):
+            raise ValueError("invalid Claude Code model credential name")
+        if not (credentials / credential_id).is_file():
             raise FileNotFoundError("Claude Code model credential is missing")
-        home = Path.home() / "claude"
+        home = (session_home or Path.home()) / "claude"
         # Use a fresh native history when the configured model or service changes.
-        identity = json.dumps([settings["endpoint"], settings["model"]]).encode()
+        connection = [settings["endpoint"], settings["model"]]
+        if settings.get("profile"):
+            connection.extend((settings["profile"], credential_id))
+        identity = json.dumps(connection).encode()
         config = home / hashlib.sha256(identity).hexdigest()
         if home.is_symlink() or config.is_symlink():
             raise ValueError("invalid Claude Code configuration path")
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("ANTHROPIC_", "CLAUDE_"))}
+        if session_home is not None:
+            from .agent_backend import private_home
+            env.update(private_home(session_home))
         env.pop("API_TIMEOUT_MS", None)
         env.pop("RA_CLAUDE_GITLAB_TOKEN", None)
         env.update(
@@ -132,13 +141,13 @@ class ClaudeCodeBackend:
         # Let the CLI read the systemd credential instead of putting the key
         # in an environment inherited by its Bash tool.
         argv.extend(["--settings", json.dumps({
-            "apiKeyHelper": '/bin/cat "$CREDENTIALS_DIRECTORY/claude-api-key"',
+            "apiKeyHelper": f'/bin/cat "$CREDENTIALS_DIRECTORY/{credential_id}"',
         })])
         if settings.get("effort"):
             argv.extend(["--effort", settings["effort"]])
-        if SHARED.is_dir():
+        if review_dir is None and SHARED.is_dir():
             argv.extend(["--add-dir", str(SHARED)])
-        guidance = worker_guidance(Path.cwd())
+        guidance = worker_guidance(Path.cwd()) if review_dir is None else None
         if guidance:
             # The Worker owns a private /tmp for this task. Keep the prompt out of argv.
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False) as prompt:
@@ -147,7 +156,10 @@ class ClaudeCodeBackend:
 
         allowed = ["Bash", "Read", "Edit", "Write", "Glob", "Grep"]
         token = credentials / "gitlab-mcp-token"
-        if token.is_file():
+        if review_dir is not None:
+            allowed = ["Read", "Glob", "Grep"]
+            argv.extend(["--tools", ",".join(allowed)])
+        if review_dir is None and token.is_file():
             tools = GITLAB_READ_TOOLS + GITLAB_WRITE_TOOLS if self.gitlab_write else GITLAB_READ_TOOLS
             allowed.extend(f"mcp__gitlab__{tool}" for tool in tools)
             if not self.gitlab_write:

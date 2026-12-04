@@ -101,6 +101,25 @@ class PipelineFixture(WorkspaceTestCase):
         self.addCleanup(backend.close)
         return backend
 
+    def route_as(self, broker, action):
+        """Supply the classification result for tests of the subsequent execution path."""
+        from real_agent.task_routing import RoutePlan, route_choice
+
+        class Decision:
+            def select(self, _project, body, _previous, **_kwargs):
+                chosen = action(body) if callable(action) else action
+                return RoutePlan(route_choice("opencode", None, None, None), action=chosen)
+
+        factory = broker.factory
+
+        def routed_factory(source, jobs, route):
+            executor = factory(source, jobs)
+            executor.route = route
+            return executor
+
+        broker.factory = routed_factory
+        broker.task_router = Decision()
+
 
 class BrokerTests(PipelineFixture):
     def test_journal_exactly_once_and_scope(self):

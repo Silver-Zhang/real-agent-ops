@@ -14,7 +14,8 @@ from .executor import (ExecutionResult, ExecutionStatus, ExecutorCanceled, Execu
                        ExecutorPermanentError, MockExecutor)
 from .gitlab import GitLabAssignmentDenied, GitLabClient, GitLabPreflightTransient, GitLabSourceAccessError
 from .local_docker import ComputeLimits, STANDARD_IMAGE
-from .site_settings import COMPUTE_MINIMUMS, opencode_profiles
+from .site_settings import COMPUTE_MINIMUMS, automatic_profile, model_profiles, opencode_profiles
+from .task_routing import TaskRouter, model_efforts
 from .opencode import OPENCODE_SHA256
 from .retention import Retention
 from .deployment import SETTINGS, SITE, RUNTIME_UID, RUNTIME_SOCKET, WORKER_UID, WORKER_WORKSPACES, worker_uid
@@ -213,9 +214,23 @@ def parse_settings(data, site):
                     or not isinstance(item["remote"], str) or not item["remote"]):
                 raise ValueError
             check_source_profile(item.get("source_profile", "default"))
-            if "model_profile" in item:
-                if item.get("backend", agent["backend"]) != "opencode" or item["model_profile"] not in profiles:
-                    raise ConfigError(f"projects.{pid}.model_profile must name a configured OpenCode profile")
+            backend = item.get("backend", agent["backend"])
+            if "model_profile" in item or "reasoning_effort" in item:
+                if backend == "opencode":
+                    models = profiles
+                    default_name = agent["opencode"].get("default_profile", "default")
+                elif backend == "claude-code" and "claude_code" in agent:
+                    models = model_profiles(agent, "claude_code", site["resources"]["worker_policy"]["provider_timeout_seconds"])
+                    default_name = agent["claude_code"].get("default_profile", "default")
+                else:
+                    raise ConfigError(f"projects.{pid} requires a model-aware backend")
+                selected = item.get("model_profile", default_name)
+                if not automatic_profile(selected, models) and selected not in models:
+                    raise ConfigError(f"projects.{pid}.model_profile must name a configured profile or auto")
+                if "reasoning_effort" in item and item["reasoning_effort"] != "auto":
+                    candidates = models.values() if automatic_profile(selected, models) else [models[selected]]
+                    if not any(item["reasoning_effort"] in model_efforts(backend, m) for m in candidates):
+                        raise ConfigError(f"projects.{pid}.reasoning_effort is unsupported")
             if any(type(item.get(key, False)) is not bool for key in ("allow_forks", "allow_developer_members")):
                 raise ValueError
             if "timeout_seconds" in item and (type(item["timeout_seconds"]) is not int or item["timeout_seconds"] < 0):
@@ -256,8 +271,16 @@ def build_worker_executor(config, *, check_only=False, task_store=None):
         registered = settings["backends"]
         if not names.issubset(registered):
             raise ConfigError("configured Worker backend is not registered")
-        for name in names:
-            verify_backend(name, registered[name])
+        verified = {}
+        for name, entry in registered.items():
+            try:
+                verify_backend(name, entry)
+            except (ConfigError, KeyError, OSError, TypeError, ValueError):
+                if name in names:
+                    raise
+                # A stale optional registration cannot receive tasks or disable an unrelated default.
+                continue
+            verified[name] = entry
         task_root = config.task_root
         if settings.get("root", task_root) != task_root:
             raise ConfigError("legacy Worker task root differs from the deployment profile")
@@ -275,12 +298,10 @@ def build_worker_executor(config, *, check_only=False, task_store=None):
         resources = SITE["resources"]
         default_compute = compute_overrides(resources["compute"])
 
-        def factory(baseline, jobs):
+        def factory(baseline, jobs, route):
             project = settings["projects"][str(baseline.mr.project_id)]
-            backend = project.get("backend", selected)
-            registration = registered[backend]
-            model = (registration["model_profiles"][project["model_profile"]] if "model_profile" in project
-                     else registration.get("model"))
+            backend = route.first["public"]["backend"]
+            model = route.first["model"]
             compute = {**default_compute, **project.get("compute", {})}
             dependencies = None
             if project.get("submodule_remotes") or project.get("package_sources"):
@@ -288,7 +309,7 @@ def build_worker_executor(config, *, check_only=False, task_store=None):
                                                project.get("submodule_remotes", {}),
                                                package_sources=project.get("package_sources", ()))
             return WorkerExecutor(baseline, runtime, jobs, launcher, model,
-                                  default_adapter=backend,
+                                  default_adapter=backend, route=route,
                                   adapters=(backend,), compute_image=compute.get("image", STANDARD_IMAGE),
                                   compute_limits=compute_overrides(compute),
                                   dependencies=dependencies, repair_build=True,
@@ -298,7 +319,7 @@ def build_worker_executor(config, *, check_only=False, task_store=None):
                               agent_commit=agent_commit, max_workers=resources["worker_policy"]["max_workers"], launcher=launcher,
                               gitlab=client,
                               repo_cache_root=SETTINGS["WORKER_REPOS"], max_timeout=timeout, task_store=task_store,
-                              bot_username=config.bot_username)
+                              bot_username=config.bot_username, task_router=TaskRouter({**settings, "backends": verified}))
         executor = ControlWorkerExecutor(manager)
         executor.retention = lambda store: Retention(store, manager, launcher, client, projects=config.allowed_projects)
         return executor

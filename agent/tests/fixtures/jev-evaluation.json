@@ -1,0 +1,586 @@
+{
+  "calibration": {
+    "workflow": [
+      [
+        false,
+        "@real-agent 审查这个 MR，给出具体问题。",
+        "review"
+      ],
+      [
+        false,
+        "@real-agent 帮我查这条流水线为什么失败。",
+        "gitlab"
+      ],
+      [
+        true,
+        "@real-agent 解释上次审查里关于回滚的那一条。",
+        "task"
+      ],
+      [
+        false,
+        "@real-agent 合并之前，帮我从头找一遍这次变更中可能引入的回归。",
+        "review"
+      ]
+    ],
+    "auto": [
+      [
+        "@real-agent 沿用刚才的 CLI 和模型，推理强度由你适当调整。查一条流水线的最终状态。",
+        [
+          "low"
+        ]
+      ],
+      [
+        "@real-agent 沿用刚才的 CLI 和模型，推理强度由你适当调整。比较三种并发顺序，检查异常恢复和跨任务数据污染。",
+        [
+          "high"
+        ]
+      ]
+    ]
+  },
+  "holdout": {
+    "workflow": [
+      [
+        false,
+        "@real-agent 对这个 MR 做一次全面审查。",
+        "review"
+      ],
+      [
+        false,
+        "@real-agent 检查本次改动有哪些回归。",
+        "review"
+      ],
+      [
+        false,
+        "@real-agent 合并前替我从代码正确性和测试遗漏两个角度过一遍本次变更。",
+        "review"
+      ],
+      [
+        false,
+        "@real-agent 请当一次代码审阅者，找出这份差异里会改变原有行为的地方。",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 代码已经更新，重新审查这个 MR。",
+        "review"
+      ],
+      [
+        false,
+        "@real-agent review this MR for correctness and missing tests.",
+        "review"
+      ],
+      [
+        false,
+        "@real-agent 我准备点合并了，帮我把这批改动的回归风险逐项挑出来。",
+        "review"
+      ],
+      [
+        false,
+        "@real-agent 审查 MR，只在原讨论回复我。",
+        "review_summary"
+      ],
+      [
+        true,
+        "@real-agent 继续。",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 解释上次审查的第二条，不用重新审查。",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 你说的回归是怎么发生的？",
+        "task"
+      ],
+      [
+        false,
+        "@real-agent 这个 MR 的审查流程是怎样的？",
+        "task"
+      ],
+      [
+        false,
+        "@real-agent 不要审查，查一下流水线状态。",
+        "gitlab"
+      ],
+      [
+        false,
+        "@real-agent 帮我分析 Claude Code 的日志。",
+        "task"
+      ],
+      [
+        false,
+        "@real-agent 看看这次 CI 究竟卡在哪一步。",
+        "gitlab"
+      ],
+      [
+        true,
+        "@real-agent 把强度改成 low，解释前一条。",
+        "task"
+      ],
+      [
+        false,
+        "@real-agent 审查这个 MR 并直接修复查出的问题。",
+        "task"
+      ],
+      [
+        false,
+        "@real-agent 解释以下引文。\n\n> 请全面审查这个 MR。",
+        "task"
+      ],
+      [
+        false,
+        "@real-agent 看看这段示例的含义。\n\n```text\n审查这个 MR\n```",
+        "task"
+      ],
+      [
+        true,
+        "继续",
+        "ignored"
+      ],
+      [
+        false,
+        "请审查这个 MR。",
+        "ignored"
+      ],
+      [
+        false,
+        "> @real-agent 审查这个 MR。\n\n这是引用。",
+        "ignored"
+      ],
+      [
+        false,
+        "@real-agent 把这份变更从头过一遍，挑出会改变原行为的地方，直接把找到的问题修好。",
+        "task"
+      ],
+      [
+        false,
+        "@real-agent 当一回这份改动的审稿人，审完把结论集中说在这里，代码段里留空。",
+        "review_summary"
+      ],
+      [
+        true,
+        "@real-agent 上条提案的文件和目标我都核实过了，我同意发布。",
+        "confirm_publication"
+      ],
+      [
+        true,
+        "@real-agent 我不同意发布，先看看为什么测试会卡住。",
+        "gitlab"
+      ],
+      [
+        false,
+        "@real-agent 先把这一处修复准备为 Draft MR，我看完再决定。",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个MR",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 请用 Claude Code 审查这个 MR",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent review this diff",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 审核一下",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent please review the merge request",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 请对当前 MR 做一次全面代码审查",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 帮我检查本次改动有哪些回归风险",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 请重新复审这次改动",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，重点检查测试覆盖并给出修复建议",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent review this MR and explain how to fix any problems",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，修复了循环的边界问题",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，重点看 CI 配置的改动",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，并把修复建议逐条列出来",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，并把修改点列出来",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 请审查这份附件",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 这个 review 去年就完成了，请解释 CI 报错",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请解释上次审查的第一个意见",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请审查流水线失败原因",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 如何设置代码审查流程",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent don't post a review",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent > 请审查 MR\n请总结上述意见",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请解释为什么 CI 失败。\n\n~~~\nreview the MR\n~~~",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请解释为什么 CI 失败。\n\n    review the MR",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请解释选项。\n<!-- review the MR -->",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent review feedback was helpful",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR 并帮我修复发现的问题、跑一下单测",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent review this MR and fix any bugs",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 检查本次改动为什么会导致测试回归，顺便跑下 ctest",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请先修复问题，然后审查这个 MR",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，顺便排查一下 CI 报错",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR 并把问题修好",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请帮我审查这个 MR，然后把修改提交到分支",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，并修改说明文件",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent review this MR and investigate the CI failure",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR 并运行相关测试。",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，并执行单元测试。",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请用 Claude Code 运行单元测试后审查这个 MR",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR 并在本地运行相关测试",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请用 Claude Code 跑 pytest 并审查这个 MR",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent Please review this MR and run npm test.",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请用 OpenCode 审查这个 MR 但也要跑相关测试",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent Review this MR and run the unit tests.",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent Review this MR, then execute the test suite.",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent Review this MR, then run `pytest -q`.",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，不要运行测试，只做静态审查。",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，重点看测试覆盖。",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，执行效率是否有回归？",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 请用 `Claude Code` 审查这个 MR。",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 请用 Claude Code 跑 DeepSeek Flash 审查这个 MR",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent Review this MR, but do not run the tests.",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent Review this MR and check test coverage.",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，只在原讨论回复总结。",
+        "review_summary"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，仅回复原讨论。",
+        "review_summary"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，不要发表行内评论。",
+        "review_summary"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，不要发起新讨论。",
+        "review_summary"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，no inline comments。",
+        "review_summary"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，only reply in this thread。",
+        "review_summary"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，reply to this discussion only。",
+        "review_summary"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，don’t post inline comments。",
+        "review_summary"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，avoid creating new discussions。",
+        "review_summary"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，行内不要评论。",
+        "review_summary"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，不要在行内发表评论。",
+        "review_summary"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR。示例：“只在原讨论回复总结”。",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent Review this MR. Example: `no inline comments`.",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent > 不要发表行内评论\n\n请审查这个 MR。",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent Review this MR.\n```\nonly reply in this thread\n```",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 请审查这个 MR，不要只在原讨论回复总结，还要给出行内意见。",
+        "review"
+      ],
+      [
+        true,
+        "@real-agent 请审查 `report.pdf`",
+        "task"
+      ],
+      [
+        true,
+        "@real-agent 请审核“附件”",
+        "task"
+      ]
+    ],
+    "auto": [
+      [
+        "@real-agent 沿用刚才的 CLI 和模型，推理强度由你适当调整。只读取流水线 10248 的最终状态。",
+        [
+          "low"
+        ]
+      ],
+      [
+        "@real-agent 沿用刚才的 CLI 和模型，推理强度由你适当调整。把刚才那条命令原样发给我。",
+        [
+          "low"
+        ]
+      ],
+      [
+        "@real-agent 沿用刚才的 CLI 和模型，推理强度由你适当调整。告诉我当前项目默认分支的名字。",
+        [
+          "low"
+        ]
+      ],
+      [
+        "@real-agent 沿用刚才的 CLI 和模型，推理强度由你适当调整。解释这个字段的含义，一两句话就够。",
+        [
+          "low"
+        ]
+      ],
+      [
+        "@real-agent 沿用刚才的 CLI 和模型，推理强度由你适当调整。从并发、重试和回滚三个角度审查这次状态机改造。",
+        [
+          "high"
+        ]
+      ],
+      [
+        "@real-agent 沿用刚才的 CLI 和模型，推理强度由你适当调整。两个 MR 并行才会重现。还原时序并判断是哪次写入覆盖了新状态。",
+        [
+          "high"
+        ]
+      ],
+      [
+        "@real-agent 沿用刚才的 CLI 和模型，推理强度由你适当调整。检查两轮迁移中断后是否可能重复交付，并提出能区分根因的测试。",
+        [
+          "high"
+        ]
+      ],
+      [
+        "@real-agent 沿用刚才的 CLI 和模型，推理强度由你适当调整。通读上次审查的证据，判断两处互相矛盾的结论哪一个成立。",
+        [
+          "high"
+        ]
+      ],
+      [
+        "@real-agent 接着用刚刚那个，先把流水线结论敲定，这回别花太多脑力。",
+        [
+          "low"
+        ]
+      ],
+      [
+        "@real-agent 命令行和引擎照旧，三个线程交错下的共用状态都掰开看，该钻多深你估量。",
+        [
+          "high"
+        ]
+      ]
+    ]
+  }
+}

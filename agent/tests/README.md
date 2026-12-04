@@ -28,6 +28,17 @@ python3 -B -m unittest discover -s tests -t . -v
 
 第一个命令验证发布切换、回退和服务路径。完整回归会报告需要专用 OpenCode、OCI 或 CMake 夹具的跳过项。
 
+## 判断模型评测
+
+从 `agent/` 运行以下命令可查看固定合成样本及标签。校准集用于调整模型提示，留出集评估最终行为。
+
+```bash
+python3 -B -m tests.evaluate_jev --split calibration
+python3 -B -m tests.evaluate_jev --split holdout
+```
+
+在隔离环境中配置模型连接并把 `CREDENTIALS_DIRECTORY` 指向含有 `task-decision-key` 的私有目录后，可通过 `--live-site /path/to/test-site.toml` 运行同一语义分流。此模式会向配置的服务发送合成评论，记录结果、错误和 P95。被忽略的未点名评论只在本地计数。切换测试站点的 `[agent.jev]` 可复测 Jev。协议夹具的结果用于验证调用和错误处理，模型对语言的判断质量以真实留出集评测为准。
+
 ## 原生模型后端
 
 设置 `RA_TEST_OPENCODE_BIN` 为符合 [OpenCode 发布锁](../real_agent/opencode.lock.json) 的二进制绝对路径，可运行 `tests.test_worker_provider` 验证 provider 请求协议、模型、推理强度和凭据选择。Claude Code 的原生用例使用 [Claude Code 发布锁](../real_agent/claude.lock.json) 中的二进制和回环网络。例如，从 `agent/` 运行以下命令并将路径换成已校验的二进制。

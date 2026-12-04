@@ -20,6 +20,8 @@ from unittest import mock
 
 from real_agent.agent_backend import IncompleteReply
 from real_agent.claude_backend import ClaudeCodeBackend
+from real_agent.task_routing import TaskRouter
+from real_agent.site_settings import model_profiles
 from tests.fixtures.claude_provider import ClaudeProvider, text_block, tool_block
 
 
@@ -234,8 +236,27 @@ class NativeClaudeTests(unittest.TestCase):
         extra_guidance = "fixture instruction." * 7200 + " guidance-tail-314"
         (self.shared / "AGENTS.md").write_text(extra_guidance, encoding="utf-8")
         backend, provider = self.start(lambda _body: [text_block("fixture complete")])
-        backend = self.backend({**backend.model, "effort": "max"})
-        result = self.invoke(backend, provider, "Answer briefly.")
+        profiles = model_profiles({"claude_code": {
+            "endpoint": "http://127.0.0.1:1", "model": "other-fixture", "vendor": "Lab",
+            "output_tokens": 2048, "profiles": {"flash": {
+                "endpoint": provider.endpoint, "model": MODEL, "credential": "flash-key", "vendor": "DeepSeek"}}}},
+            "claude_code", 5)
+        (self.credentials / "claude-api-key").write_text("fixture-unselected-key")
+        (self.credentials / "claude-profile-flash-key").write_text(API_KEY)
+        def decide(_selector, _state, questions, _timeout):
+            from tests.test_task_routing import choose_route
+            return choose_route({"questions": questions}, backend="claude-code", profile="flash", effort="max")
+
+        router = TaskRouter({"backend": "opencode", "backends": {
+            "opencode": {"model": profiles["default"]},
+            "claude-code": {"type": "claude-code", "model": profiles["default"], "model_profiles": profiles}}},
+                            decide=decide)
+        goal = "@real-agent 用 Claude Code，供应商选 DeepSeek，模型用 DeepSeek Fixture，推理强度设为 max，请核对。"
+        route = router.select({}, goal)
+        self.assertEqual((route.first["public"]["backend"], route.first["public"]["vendor"],
+                          route.first["public"]["profile"]), ("claude-code", "DeepSeek", "flash"))
+        backend = self.backend(route.first["model"])
+        result = self.invoke(backend, provider, goal)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(backend.response(self.output)[0], "fixture complete")
         self.assertIn("guidance-tail-314", json.dumps(provider.requests[0][1]["system"]))
@@ -257,6 +278,61 @@ class NativeClaudeTests(unittest.TestCase):
         result = self.invoke(backend, provider, "Explain the finding, verify the fixture, and finish.")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(backend.response(self.output)[0], "\n\n".join((first, final, detail)))
+
+    def test_fixed_review_reads_the_pinned_manifest_in_all_three_native_sessions(self):
+        from real_agent import review_workflow
+        from real_agent.worker_baseline import WorkerBaseline
+        from real_agent.workspace import GitRepositoryCache, MergeRequestBaseline
+        from tests.gitsupport import Origin
+
+        repo = Origin(self.workspace)
+        base = repo.head
+        head = repo.commit({"bounds.py": "def double(value):\n    return value * 2\n"})
+        os.chdir(repo.work)
+        control = self.workspace / "control"
+        control.mkdir()
+        scratch = self.workspace / "scratch"
+        scratch.mkdir()
+        baseline = MergeRequestBaseline(1, 1, 1, "main", head, base_sha=base, start_sha=base)
+        WorkerBaseline(GitRepositoryCache(self.workspace / "cache"), repo.work / ".git", baseline
+                       ).publish_review_objects(control, "note-1")
+        observed = {}
+
+        def model(body):
+            messages = []
+            for message in body["messages"]:
+                content = message["content"]
+                messages.extend([content] if isinstance(content, str) else
+                                [block.get("text", "") for block in content if block.get("type") == "text"])
+            role = next((r for r in review_workflow.ROLES if any(f'"role": "{r}"' in text for text in messages)), None)
+            if role is None:
+                return [text_block("Unexpected request.")]
+            tool_results = [b for m in body["messages"] if isinstance(m["content"], list)
+                            for b in m["content"] if b.get("type") == "tool_result"]
+            if not tool_results:
+                manifest = next(scratch.glob("ra-review-*/evidence/manifest.json"))
+                return [tool_block("Read", {"file_path": str(manifest)})]
+            observed[role] = (body["model"], "bounds.py" in json.dumps(tool_results),
+                              {tool["name"] for tool in body.get("tools", [])})
+            key = "decisions" if role == "adjudicator" else "findings"
+            return [text_block(json.dumps({key: [], "limitations": []}))]
+
+        backend, _ = self.start(model)
+        spec = {"adapter": "claude-code", "goal": "Review this MR", "base": head,
+                "query_only": True, "review_objects": "note-1",
+                "merge_request": {"base_sha": base, "start_sha": base, "head_sha": head}, "model": backend.model}
+        before = time.monotonic()
+        with mock.patch.dict(os.environ, {"RA_CONTROL": str(control)}), mock.patch.object(tempfile, "tempdir", str(scratch)):
+            result = review_workflow.run(spec, before + 60, lambda *_args, **_fields: None)
+        self.assertEqual(result["status"], "complete", result)
+        self.assertEqual(set(observed), set(review_workflow.ROLES))
+        for selected_model, read_manifest, tools in observed.values():
+            self.assertEqual(selected_model, MODEL)
+            self.assertTrue(read_manifest)
+            self.assertIn("Read", tools)
+            self.assertTrue(tools.isdisjoint({"Bash", "Edit", "Write"}))
+        if self.timings:
+            print(f"CLAUDE_REVIEW wall_seconds={time.monotonic() - before:.3f} roles={len(observed)}")
 
     def test_native_gitlab_mcp_read_and_write_policy(self):
         from real_agent.agent_backend import GITLAB_READ_TOOLS, GITLAB_WRITE_TOOLS

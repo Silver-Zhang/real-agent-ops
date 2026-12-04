@@ -13,7 +13,7 @@ from .deployment import SITE, SETTINGS, CONTROL_STATE, ENV_KEY, control_uid, mr_
 from .local_runtime import _write_json
 from .retention_files import rotate_service_log, slot_files
 from .runtime_socket import RuntimeClient, RuntimeServer
-from .store import ACTIVE_STATES, MR_CLEANUP_COMPLETE as CLEANED, utc_now
+from .store import ACTIVE_STATES, MR_CLEANUP_COMPLETE as CLEANED, RETAINED_RESULT_SQL, utc_now
 from .workspace import MergeRequestBaseline
 
 SOCKET = Path(SETTINGS["RETENTION_SOCKET"])
@@ -116,13 +116,18 @@ class Retention:
     def finish(self, workspace, stamp):
         with closing(self.store._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("""UPDATE tasks SET workspace_retired=1, materials_expired_at=COALESCE(materials_expired_at, ?),
+            # A partially delivered inline review no longer needs its checkout.
+            # Its immutable outbox must survive until GitLab confirms the summary.
+            pending = ("state='needs_review' AND send_target IS NOT NULL AND "
+                       "coalesce(json_type(result_json,'$.review_delivery')='object',0)")
+            db.execute(f"""UPDATE tasks SET workspace_retired=1, materials_expired_at=coalesce(materials_expired_at,?),
+                           body='' WHERE workspace_key=? AND {pending}""", (stamp, workspace))
+            db.execute(f"""UPDATE tasks SET workspace_retired=1, materials_expired_at=COALESCE(materials_expired_at, ?),
                           body='', reply_body=NULL, send_target=NULL, send_rejected=0,
                           last_error=CASE WHEN state='needs_review' THEN last_error END,
-                          result_json=NULLIF(json_patch('{}',json_object(
-                            'kept_results',json_extract(result_json,'$.kept_results'),
-                            'publication',json_extract(result_json,'$.publication'))),'{}')
-                          WHERE workspace_key=? AND state IN ('replied','simulated','failed','needs_review')""", (stamp, workspace))
+                          result_json={RETAINED_RESULT_SQL}
+                          WHERE workspace_key=? AND state IN ('replied','simulated','failed','needs_review')
+                          AND NOT ({pending})""", (stamp, workspace))
             db.execute("DELETE FROM sessions WHERE session_key=? OR session_key IN "
                        "(SELECT session_key FROM tasks WHERE workspace_key=?)", (workspace, workspace))
             db.execute("DELETE FROM workspaces WHERE workspace_key=?", (workspace,))

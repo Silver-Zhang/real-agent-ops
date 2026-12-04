@@ -76,7 +76,7 @@ prepare_rootfs() {
         fail "OpenCode checksum does not match the release lock"
     install -d -o 0 -g 0 -m 0755 -- "$root/opt/real-agent/bin" "$root/opt/real-agent/lib/real_agent"
     local file name worker_config=$agent/deploy/worker
-    for file in __init__.py worker_runner.py agent_backend.py claude_backend.py sandbox_client.py compute_terminal.py gitlab.py worker_reply.py attachments.py; do
+    for file in __init__.py worker_runner.py auto_selector.py workflows.py review_workflow.py review_roles.py review_evidence.py agent_backend.py claude_backend.py sandbox_client.py compute_terminal.py gitlab.py worker_reply.py attachments.py; do
         install -o 0 -g 0 -m 0444 -- "$agent/real_agent/$file" "$root/opt/real-agent/lib/real_agent/$file"
     done
     install -d -o 0 -g 0 -m 0755 -- "$root/opt/real-agent/share/skills"

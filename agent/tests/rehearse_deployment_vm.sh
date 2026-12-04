@@ -70,7 +70,7 @@ if [[ -n ${RA_TEST_COMPUTE_DIR:-} ]]; then
     cp "$agent/tests/fixtures/deployment-vm/compute.sh" "$inputs/"
 fi
 PYTHONPATH="$agent/tests" python3 - "$inputs" "$legacy_model" <<'PYTHON'
-import os, sys
+import os, sys, tarfile
 from pathlib import Path
 from site_fixture import fixture_site, write_profile
 
@@ -91,7 +91,19 @@ if (inputs / "claude").is_file():
         "binary": "/opt/claude", "credential": "test-claude",
         "endpoint": site["gitlab"]["url"], "model": "claude-sonnet-4-6", "output_tokens": 2048,
     }
+with tarfile.open(inputs / "archives/two.tar") as archive:
+    control = archive.extractfile("agent/deploy/control/real-agent-control.service").read()
+if b"@DECISION_CREDENTIAL@" in control:
+    site["agent"]["opencode"].update(auto_selector_profile="decision", profiles={
+        "decision": {"model": "deepseek-flash", "credential": "test-decision"},
+    })
+    (inputs / "task-decision").touch()
 write_profile(inputs / "candidate.toml", site)
+# The baseline exercises a single fixture model using the original OpenCode schema.
+opencode = site["agent"]["opencode"]
+site["agent"]["opencode"] = {
+    key: opencode[key] for key in ("endpoint", "model", "context_tokens", "output_tokens", "credential")
+}
 site["gitlab"].pop("mcp_dry_run_enabled", None)
 if (inputs / "baseline-claude").is_file():
     site["agent"]["claude_code"]["binary"] = "/opt/baseline-claude"

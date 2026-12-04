@@ -97,6 +97,17 @@ git -C /var/lib/ra-fixture/repo rev-parse HEAD > /var/lib/ra-fixture/head
 git clone -q --bare /var/lib/ra-fixture/repo /opt/fixture.git
 git --git-dir=/opt/fixture.git update-ref refs/merge-requests/1/head "$(cat /var/lib/ra-fixture/head)"
 git --git-dir=/opt/fixture.git update-ref refs/heads/topic/publish "$(cat /var/lib/ra-fixture/head)"
+# Only workflow-capable candidates exercise the pair. Keep historical archive runs intact.
+if tar -tf /fixture/archives/two.tar agent/real_agent/review_workflow.py >/dev/null 2>&1; then
+    repo=/var/lib/ra-fixture/repo
+    git -C "$repo" switch -qc topic/review
+    printf '%s\n' 'Review the fixture change.' > "$repo/review.txt"
+    git -C "$repo" add review.txt
+    git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm 'Review pair'
+    git -C "$repo" push -q /opt/fixture.git HEAD:refs/heads/topic/review
+    git -C "$repo" switch -q main
+    touch /var/lib/ra-fixture/review-pair
+fi
 chown -R "$CONTROL_UID:$CONTROL_GID" /opt/fixture.git
 # A separate fixture Git service owns the remote. The Agent keeps ProtectSystem=strict.
 systemd-run --unit=fixture-git --uid="$CONTROL_USER" --collect --property=TimeoutStopSec=5s \
@@ -230,10 +241,12 @@ from pathlib import Path
 from urllib import request
 note, iid = int(sys.argv[1]), int(sys.argv[3])
 simulated = sys.argv[4] == "dry-run"
-prompt = ("workspace: none\n" if sys.argv[4]=="query" else "") + "@real-agent diagnose the CI trace"
+prompt = ("workspace: none\n" if sys.argv[4] == "query" and not Path("/fixture/task-decision").is_file() else "") + "@real-agent diagnose the CI trace"
+if sys.argv[4] == "query" and Path("/fixture/task-decision").is_file():
+    prompt += "，只查 GitLab。"
 expected = "fixture compiler failed at step 42"
 if simulated:
-    prompt = "workspace: none\n@real-agent ACCEPT_MCP_DRY_RUN"
+    prompt = "@real-agent ACCEPT_MCP_DRY_RUN"
     expected = "Fixture GitLab dry-run credentials verified"
 if note in (114, 115, 116):
     prompt = prompt.replace("diagnose the CI trace", "ACCEPT_MCP_PARALLEL" if note in (115, 116) else "ACCEPT_MCP")
@@ -241,32 +254,39 @@ if note in (114, 115, 116):
 if note == 119:
     prompt = prompt.replace("diagnose the CI trace", "ACCEPT_MCP_JOB")
 if note == 120:
-    prompt = "workspace: none\n@real-agent Create an issue titled MCP fixture issue in project 496."
+    prompt = "@real-agent Create an issue titled MCP fixture issue in project 496."
     expected = "fixture work item 913 created"
 if note == 121:
-    prompt = "workspace: none\n@real-agent ACCEPT_REVIEW_THREAD"
+    prompt = "@real-agent ACCEPT_REVIEW_THREAD"
     expected = "Fixture reviewer asked for the rollback evidence"
 if note == 122:
-    prompt = "workspace: none\n@real-agent Create an issue titled MCP fixture issue with lost receipt in project 496."
+    prompt = "@real-agent Create an issue titled MCP fixture issue with lost receipt in project 496."
     expected = "/lab/fixture/-/work_items/914"
 if note == 125:
-    prompt = "workspace: none\n@real-agent Create an issue titled MCP fixture issue with unconfirmed result in project 496."
+    prompt = "@real-agent Create an issue titled MCP fixture issue with unconfirmed result in project 496."
     expected = "fixture work item creation not confirmed"
 if note == 126:
     attachment = "/uploads/" + "1" * 32 + "/input.txt"
-    prompt = f"workspace: none\n@real-agent Read the attached input and return it with a verified line. [input.txt]({attachment})"
+    prompt = f"@real-agent Read the attached input and return it with a verified line. [input.txt]({attachment})"
     expected = "[result.txt](/uploads/" + "2" * 32 + "/result.txt)"
 if note == 123:
-    prompt = "workspace: none\n@real-agent ACCEPT_COMMAND_REPLY"
+    prompt = "@real-agent ACCEPT_COMMAND_REPLY"
     expected = "> ```sh\n> /workspace/bin/check --version\n> ```"
 if note == 117:
     prompt += " ACCEPT_REVOKED_MCP"
 if sys.argv[4] == "claude":
-    prompt = "@real-agent ACCEPT_CLAUDE_WORKER"
+    prompt = "@real-agent 恢复默认，ACCEPT_CLAUDE_WORKER"
     expected = "Claude Worker verified"
 if sys.argv[4] == "opencode-return":
-    prompt = "@real-agent ACCEPT_CLAUDE_RETURN"
+    prompt = "@real-agent 恢复默认，ACCEPT_CLAUDE_RETURN"
     expected = "OpenCode preserved Claude discussion"
+if sys.argv[4] == "decision":
+    prompt = "@real-agent 先在脑子里深挖一下，但沿用原来的执行设置。"
+if sys.argv[4] == "continue":
+    prompt = "@real-agent 继续"
+if sys.argv[4] == "review":
+    prompt = f"@real-agent 请审查这个 MR。REVIEW_PAIR_{note}"
+    expected = "MR 审查已完成"
 if note in (104, 105):
     prompt += f" NETWORK_PARALLEL_{note}"
     expected += f" ({note})"
@@ -286,7 +306,7 @@ if sys.argv[4] == "crash":
 if sys.argv[4].startswith("compile"):
     expected = "REAL_RESULT=" + sys.argv[4].removeprefix("compile")
     prompt = "@real-agent ACCEPT_COMPILE_" + expected.split("=")[1]
-branch = "topic/publish" if iid == 5 else "main"
+branch = {5: "topic/publish", 7: "topic/review", 8: "topic/review"}.get(iid, "main")
 thread = "a"*37 + f"{int(sys.argv[5]):03d}"
 body = {"object_kind":"note","event_type":"note","user":{"id":99,"username":"developer"},
         "project_id":496,"project":{"id":496,"path_with_namespace":"lab/fixture"},
@@ -374,6 +394,15 @@ if sys.argv[6] == "mcp":
     assert len(current) == 1 and current[0]["id"] == reply and current[0]["transport"] == "mcp", notes
     if note in (114, 118):
         assert recovered
+if sys.argv[4] == "review":
+    with sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True) as db:
+        data = json.loads(db.execute("SELECT result_json FROM tasks WHERE note_id=?", (note,)).fetchone()[0])
+    report = data["mr_review"]
+    assert report["workflow"] == "mr_review" and report["status"] == "complete", report
+    assert report["roles"] == dict.fromkeys(("correctness", "tests", "adjudicator"), "succeeded"), report
+    refs = report["diff_refs"]
+    assert refs["base_sha"] == Path("/var/lib/ra-fixture/head").read_text().strip() != refs["head_sha"], refs
+    assert data["task_route"]["backend"] == "opencode" and data["task_route"]["executed"], data["task_route"]
 assert send()["status"]=="duplicate"
 assert json.load(request.urlopen(req,timeout=5))["notes"] == notes
 print(f"RA_REHEARSAL_NOTE={note} reply={reply}", flush=True)
@@ -397,6 +426,9 @@ PY
 # Modern releases use these files. The legacy release reads its model key from control.env.
 install -d -m 0700 "$CONFIG_DIR/credentials"
 (umask 077; printf '%s\n' fixture-direct-key > "$CONFIG_DIR/credentials/test-model")
+if [[ -f /fixture/task-decision ]]; then
+    (umask 077; printf '%s\n' fixture-decision-key > "$CONFIG_DIR/credentials/test-decision")
+fi
 if [[ -f /fixture/claude ]]; then
     (umask 077; printf '%s\n' fixture-claude-key > "$CONFIG_DIR/credentials/test-claude")
 fi
@@ -504,6 +536,23 @@ if [[ -f /fixture/claude ]]; then
     test "$(runuser -u "$WORKER_USER" -- git -C "$claude_workspace" show :local.txt)" = staged
     echo RA_REHEARSAL_CLAUDE_WORKER=ok
 fi
+if [[ -f /fixture/task-decision ]]; then
+    note 1512 6 decision
+    restart_control
+    note 1513 6 continue 1512
+    printf '%s\n' explicit continuation | cmp - /var/lib/ra-fixture/decision-discussion
+    python3 -B - <<'PY'
+import json, os, sqlite3
+
+with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3?mode=ro", uri=True) as db:
+    rows = db.execute("SELECT result_json FROM tasks WHERE note_id IN (1512,1513) ORDER BY note_id")
+    first, following = (json.loads(row[0])["task_route"] for row in rows)
+    for route in (first, following):
+        assert route["executed"] and (route["backend"], route["effort"], route["selector"]) == (
+            "opencode", "high", "deepseek-flash"), route
+PY
+    echo RA_REHEARSAL_TASK_DECISION=ok
+fi
 if [[ -n ${mcp_token:-} ]]; then
     systemctl is-active real-agent-worker-reply.socket
     [[ $(systemctl show real-agent-control.service -p LoadCredential --value) != *gitlab-mcp-token* ]]
@@ -573,26 +622,32 @@ echo RA_REHEARSAL_CANARY=ok
 test ! -e "$CONTROL_STATE/tasks/repos"
 printf '%s\n' fixture-rotated-key > "$CONFIG_DIR/credentials/test-model"
 touch /var/lib/ra-fixture/key-rotated
-probe=$(mktemp -d /tmp/worker-slice-probe.XXXXXXXX)
-slice=real-agent-workers.slice
-# Recreate the idle slice in this disposable guest so kernel peaks cover this pair.
-systemctl restart "$slice"
-group=$(systemctl show "$slice" -p ControlGroup --value)
-test -n "$group"
-python3 -B /fixture/sample_worker_slice.py "/sys/fs/cgroup$group" "$probe" "${mcp_token:+mcp}" &
-sampling=$!
-for _ in {1..50}; do
-    [[ -e "$probe/ready" ]] && break
-    kill -0 "$sampling"
-    sleep .1
-done
-test -e "$probe/ready"
-note 104 2 &
-first_worker=$!
-note 105 3
-wait "$first_worker"
-touch "$probe/done"
-wait "$sampling"
+measure_pair() {
+    local mode=$1 first_note=$2 first_mr=$3 second_note=$4 second_mr=$5
+    local probe slice=real-agent-workers.slice group sampling first_worker task_type=normal status=0
+    [[ $mode != review ]] || task_type=review
+    probe=$(mktemp -d /tmp/worker-slice-probe.XXXXXXXX)
+    # Recreate the idle slice only inside the guest to isolate each pair's kernel peaks.
+    systemctl restart "$slice"
+    group=$(systemctl show "$slice" -p ControlGroup --value)
+    test -n "$group"
+    python3 -B /fixture/sample_worker_slice.py "/sys/fs/cgroup$group" "$probe" "$mode" &
+    sampling=$!
+    for _ in {1..50}; do
+        [[ -e "$probe/ready" ]] && break
+        kill -0 "$sampling"
+        sleep .1
+    done
+    test -e "$probe/ready"
+    note "$first_note" "$first_mr" "$task_type" &
+    first_worker=$!
+    note "$second_note" "$second_mr" "$task_type" || status=1
+    wait "$first_worker" || status=1
+    touch "$probe/done"
+    wait "$sampling" || status=1
+    return "$status"
+}
+measure_pair "${mcp_token:+mcp}" 104 2 105 3
 echo RA_REHEARSAL_PARALLEL_HTTPS=ok
 echo RA_REHEARSAL_MODEL_KEY_ROTATION=ok
 for mr in 2 3; do
@@ -609,6 +664,10 @@ for mr in 2 3; do
     ! runuser -u "$WORKER_USER" -- test -w "$path"
 done
 echo "RA_REHEARSAL_SHARED_PACK=$(stat -c 'inode=%i links=%h bytes=%s blocks=%b' "$path")"
+if [[ -e /var/lib/ra-fixture/review-pair ]]; then
+    measure_pair review 128 7 129 8
+    echo RA_REHEARSAL_PARALLEL_MR_REVIEWS=ok
+fi
 printf '%s\n' merged > /var/lib/ra-fixture/mr-4.state
 note 106 4
 test ! -e "$WORKER_WORKSPACES/496/mr-4/repo/.git"
@@ -800,6 +859,8 @@ from uuid import UUID
 with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3?mode=ro", uri=True) as db:
     rows = db.execute("SELECT note_id, reply_note_id FROM tasks WHERE note_id != 127 ORDER BY reply_note_id").fetchall()
     notes = [101, 1509, 1510, 1511] if Path("/fixture/claude").is_file() else [101]
+    if Path("/var/lib/ra-fixture/decision-discussion").is_file():
+        notes.extend([1512, 1513])
     def add_parallel(first, second):
         pair = [note for note, _ in rows[len(notes):len(notes) + 2]]
         assert set(pair) == {first, second}, pair
@@ -812,6 +873,8 @@ with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3
         notes.extend([119, 120, 121, 122, 125, 123, 126])
     notes.append(102)
     add_parallel(104, 105)
+    if Path("/var/lib/ra-fixture/review-pair").exists():
+        add_parallel(128, 129)
     notes.extend([106, 110, 1500])
     if Path("/fixture/compute").is_dir():
         assert db.execute("SELECT state, attempts FROM tasks WHERE note_id=124").fetchone() == ("failed", 1)

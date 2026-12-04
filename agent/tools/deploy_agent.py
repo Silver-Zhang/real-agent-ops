@@ -877,6 +877,8 @@ def main():
     if direct_model:
         for filename in model_credential_names(host.site["agent"]).values():
             check_credential(host.config / "credentials" / filename, "model credential")
+    if "jev" in host.site["agent"]:
+        check_credential(host.config / "credentials" / host.site["agent"]["jev"]["credential"], "decision model credential")
     if host.site["gitlab"].get("mcp_enabled"):
         check_credential(host.config / GITLAB_MCP_CREDENTIAL, "GitLab MCP credential")
     if host.site["gitlab"].get("mcp_dry_run_enabled"):

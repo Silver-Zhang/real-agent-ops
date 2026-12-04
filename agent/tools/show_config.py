@@ -21,7 +21,7 @@ try:
         import onboard_projects as control
     from real_agent.control_worker import compute_overrides, verify_backend
     from real_agent.opencode import OPENCODE_SHA256, OPENCODE_VERSION
-    from real_agent.site_settings import values
+    from real_agent.site_settings import public_model_name, values
 except (OSError, ValueError, TypeError, KeyError, RuntimeError):
     sys.exit("Cannot load release configuration.")
 
@@ -54,12 +54,13 @@ def report(profile, site, config):
     opencode = agent["opencode"]
     models = [opencode, *opencode.get("profiles", {}).values()]
     if "claude_code" in agent:
-        models.append(agent["claude_code"])
+        claude = agent["claude_code"]
+        models.extend((claude, *claude.get("profiles", {}).values()))
     for model in models:
         if "endpoint" in model:
             model["endpoint"] = origin(model["endpoint"])
         if "model" in model:
-            model["model"] = public_identifier(model["model"])
+            model["model"] = public_model_name(model["model"])
         model.pop("credential", None)
     site["control"]["allowed_projects"] = [public_identifier(p) for p in site["control"]["allowed_projects"]]
     images = {site["compute"]["image"], *site["compute"].get("allowed_images", [])}
@@ -84,6 +85,12 @@ def report(profile, site, config):
             "submodule_origins": [{"source": origin(url), "mirror": origin(mirror)}
                                  for url, mirror in item.get("submodule_remotes", {}).items()],
         }
+        if "reasoning_effort" in item:
+            projects[pid]["reasoning_effort"] = public_identifier(item["reasoning_effort"])
+        if backend == "claude-code" and "claude_code" in agent and (
+                "model_profile" in item or agent["claude_code"].get("profiles")):
+            selected = item.get("model_profile", agent["claude_code"].get("default_profile", "default"))
+            projects[pid]["model_profile"] = public_identifier(selected)
         if backend == "opencode":
             selected = item.get("model_profile", opencode.get("default_profile", "default"))
             projects[pid]["model_profile"] = public_identifier(selected)

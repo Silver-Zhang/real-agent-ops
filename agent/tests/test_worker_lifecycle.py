@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -20,6 +21,7 @@ from real_agent.control_worker import ControlWorkerExecutor
 from real_agent.worker_baseline import WorkerBaseline
 from real_agent.environments import Environments
 from real_agent.local_docker import ComputeLimits
+from real_agent.task_routing import runner_start_events
 from real_agent.retention import CLEANED, Retention
 from real_agent.retention_files import slot_files
 from real_agent.ingress import Ingress
@@ -27,7 +29,7 @@ from real_agent.gitlab import GitLabClient, GitLabError, RecordingTransport
 from real_agent.worker import Worker
 from real_agent.worker_execution import SystemWorker, WorkerChannel, WorkerExecutor
 from real_agent.worker_source import stable_capture
-from real_agent.workspace import WorkspaceBaselineError
+from real_agent.workspace import WorkspaceBaselineError, WorkspaceGitError
 from tests.test_service_layout import RELEASE, SETTINGS, render_unit
 from tests.gitsupport import Origin, git
 from tests.support import encoded, headers, make_config, note_payload
@@ -484,7 +486,7 @@ worker_runner.os.write = fixture_write
         config = make_config(allowed_projects=("98",), worker_settings={"projects": self.backend.projects})
         ingress = Ingress(config, self.store, gitlab=self.backend.gitlab)
         task = note_payload(note_id=1, project_id=98, project_path="lab/synthetic", iid=1,
-                            discussion_id="target-thread", body="@real-agent review this MR")
+                            discussion_id="target-thread", body="@real-agent what does fork-only contain in the source checkout?")
         self.assertEqual(ingress.handle_payload(task)[1]["status"], "queued")
         worker = Worker(store=self.store, executor=ControlWorkerExecutor(self.backend, lambda _: mr), gitlab=gitlab)
         self.assertTrue(worker.process_one())
@@ -527,7 +529,7 @@ worker_runner.os.write = fixture_write
         config = make_config(allowed_projects=("98",), worker_settings={"projects": self.backend.projects})
         ingress = Ingress(config, self.store, gitlab=self.backend.gitlab)
         task = note_payload(note_id=1, project_id=98, project_path="lab/synthetic", iid=1,
-                            discussion_id="target-thread")
+                            discussion_id="target-thread", body="@real-agent what does fork-only contain in the source checkout?")
         self.child = ("import json,sys\nfrom pathlib import Path\n"
                       "assert Path('fork-only').read_text()=='published for review'\n"
                       "assert json.load(sys.stdin)['merge_request']['source_project_id']==77\n"
@@ -550,6 +552,43 @@ worker_runner.os.write = fixture_write
         self.assertTrue(cleaned.get("applied"), cleaned)
         self.assertFalse(self.source.exists())
         self.assertTrue(repo.is_dir())
+
+    def test_cross_fork_review_artifact_returns_verified_logs_and_no_source_checkout(self):
+        self.route_as(self.backend, "review")
+        base = self.origin.head
+        head = self.origin.commit({"fork-only": "from the target MR ref"})
+        git("push", self.origin.url, "HEAD:refs/merge-requests/1/head", cwd=self.origin.work)
+        self.assertEqual(self.origin.branch_head(self.origin.branch), base)
+        self.backend.projects["98"]["allow_forks"] = True
+        mr = self.baseline(head_sha=head, source_project_id=77, use_target_mr_ref=True,
+                           base_sha=base, start_sha=base)
+        request = self.request()
+        request["baseline"] = asdict(mr)
+        request["task"]["body"] = "Please review this MR"
+        self.unit.activation.call.side_effect = lambda *_args, **_kwargs: self.observed.update(
+            ActiveState="inactive", SubState="dead")
+        self.child = (
+            "import json, sys\nfrom pathlib import Path\n"
+            "assert Path('source/fork-only').read_text() == 'from the target MR ref'\n"
+            "role = json.load(sys.stdin)['role']\n"
+            "answer = {'decisions' if role == 'adjudicator' else 'findings': [], 'limitations': []}\n"
+            "print(json.dumps(dict(type='text', sessionID='ses_role', part=dict(text=json.dumps(answer)))))\n"
+            "print(json.dumps(dict(type='step_finish', part=dict(reason='stop'))))\n")
+        result = self.backend.execute(request)
+        self.assertEqual(result["status"], "succeeded", result)
+        self.assertEqual(result["metadata"]["mr_review"]["status"], "complete", result)
+        self.assertEqual(result["metadata"]["mr_review"]["diff_refs"]["head_sha"], head)
+        self.assertFalse(self.backend.repo_cache.repo_path(77).exists())
+        self.assertFalse(any(self.source.iterdir()))
+        preview = self.backend.artifact(1)
+        for key in ("snapshot", "patch", "manifest", "evidence"):
+            self.assertIsNone(preview[key])
+        self.assertEqual(set(preview["query_logs"]), {"agent.stdout.log", "agent.stderr.log"})
+        with self.assertRaisesRegex(ValueError, "no source artifact"):
+            self.backend.artifact(1, member="source.tar")
+        (self.backend.directory(1) / "agent.stdout.log").write_text("changed")
+        with self.assertRaisesRegex(ValueError, "evidence verification failed"):
+            self.backend.artifact(1)
 
     def test_developer_access_revoked_in_queue_never_prepares_source(self):
         self.backend.projects["98"]["allow_developer_members"] = True
@@ -576,6 +615,40 @@ worker_runner.os.write = fixture_write
         directory = self.backend.directory(note)
         return [json.loads(line.removeprefix("RA_WORKER ")) for line in
                 (directory / "agent.stderr.log").read_text().splitlines() if line.startswith("RA_WORKER ")]
+
+    def test_noisy_git_and_session_probe_preserve_native_restart_event(self):
+        wrappers = self.tmp / "commands"
+        wrappers.mkdir()
+        real_git = shutil.which("git")
+        git("bundle", "create", str(self.control / "seed.bundle"), "HEAD", cwd=self.origin.work)
+        # Simulate commands that warn on thousands of paths before the CLI starts.
+        noisy = "import os, sys\nos.write(2, b'fixture warning' * 8000 + b'\\n')\n"
+        shim = wrappers / "git"
+        shim.write_text(f"#!{sys.executable}\n" + noisy + f"os.execv({real_git!r}, ['git', *sys.argv[1:]])\n")
+        shim.chmod(0o700)
+        cli = wrappers / "opencode"
+        cli.write_text(f"#!{sys.executable}\nimport sys\nif sys.argv[1] == 'session':\n"
+                       "    sys.stderr.write('session warning' * 8000)\n    print('[]')\n"
+                       "else:\n    assert '--session' not in sys.argv\n    sys.stdin.read()\n")
+        cli.chmod(0o700)
+        log = self.control / "worker.stderr"
+        env = {**os.environ, "PATH": str(wrappers) + os.pathsep + os.environ["PATH"],
+               "RA_CONTROL": str(self.control), "RA_OPENCODE": str(cli),
+               "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+        for initialize in (True, False):
+            with self.subTest(initialize=initialize):
+                spec = {"initialize": initialize, "base": self.origin.head, "adapter": "opencode", "goal": "fixture",
+                        "model": {"endpoint": "https://model.invalid", "model": "fixture", "context_tokens": 1024,
+                                  "output_tokens": 128, "timeout": 0},
+                        "continuation": {"previous_adapter": "opencode", "session": "ses_missing"}}
+                (self.control / "request.json").write_text(json.dumps(spec))
+                with log.open("wb") as stream:
+                    subprocess.run([sys.executable, "-B", "-m", "real_agent.worker_runner"],
+                                   cwd=self.source, env=env, stderr=stream, check=True, timeout=10)
+                start = runner_start_events(log)[-1]
+                self.assertEqual((start["stage"], start["backend"], start["resumed"]),
+                                 ("AGENT_STARTED", "opencode", False))
+                self.assertLess(log.stat().st_size, 65536)
 
     def test_runner_refuses_unrelated_history_before_cli(self):
         source = self.origin.work
@@ -820,6 +893,132 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.child = answer
         note(5)
 
+    def test_open_reviews_leave_first_slot_empty_and_preserve_conflicting_work_and_session(self):
+        base = self.origin.head
+        self.origin.commit({"main.c": "old source\n"})
+        self.origin.push()
+        self.backend.projects["98"]["source_profile"] = "large-review"
+        factory = self.backend.factory
+
+        def review_project(manager, jobs):
+            executor = factory(manager, jobs)
+            executor.source_profile = "large-review"
+            return executor
+
+        self.backend.factory = review_project
+        self.route_as(self.backend, lambda body: "review" if body == "@real-agent 请审查这个 MR" else "task")
+        self.unit.paths.side_effect = [FileNotFoundError(), (self.control, self.source)]
+        self.unit.activation.call.side_effect = lambda *_args, **_kwargs: self.observed.update(
+            ActiveState="inactive", SubState="dead")
+        ingress = Ingress(make_config(allowed_projects=("lab/synthetic",), dry_run=True), self.store)
+        consumer = Worker(store=self.store, executor=ControlWorkerExecutor(
+            self.backend, lambda _: self.baseline(base_sha=base, start_sha=base)), gitlab=None, dry_run=True)
+
+        def note(number, body):
+            event = note_payload(note_id=number, project_path="lab/synthetic", iid=1, discussion_id="thread", body=body)
+            self.assertEqual(ingress.handle_payload(event)[1]["status"], "queued")
+            self.assertTrue(consumer.process_one())
+            self.assertEqual(self.store.get_task(number).state, "simulated", self.backend.status(number))
+
+        def review_cli(expected):
+            return ("import json, os, sys\nfrom pathlib import Path\n"
+                    "request = json.loads((Path(os.environ['RA_CONTROL']) / 'request.json').read_text())\n"
+                    "assert request['query_only'] and not request['initialize'] and 'advance' not in request\n"
+                    "assert '--session' not in sys.argv\n"
+                    f"assert Path('source/main.c').read_text() == {expected!r}\n"
+                    "role = json.load(sys.stdin)['role']\n"
+                    "answer = {'decisions' if role == 'adjudicator' else 'findings':[], 'limitations':[]}\n"
+                    "print(json.dumps(dict(type='text',sessionID='ses_role',part=dict(text=json.dumps(answer)))))\n"
+                    "print(json.dumps(dict(type='step_finish',part=dict(reason='stop'))))\n")
+
+        self.child = review_cli("old source\n")
+        with mock.patch.object(self.backend, "reinitialize_missing_workspace", side_effect=AssertionError):
+            note(1, "@real-agent 请审查这个 MR")
+        self.unit.paths.side_effect = None
+        self.unit.activation.call.assert_any_call("prepare", key=self.key)
+        self.assertFalse(any(self.source.iterdir()))
+        self.assertFalse((self.control / "workspace.json").exists())
+
+        ordinary = ("print('{\"type\":\"text\",\"sessionID\":\"ses_native\",\"part\":{\"text\":\"done\"}}')\n"
+                    "print('{\"type\":\"step_finish\",\"part\":{\"reason\":\"stop\"}}')\n")
+        self.child = ("import subprocess\nfrom pathlib import Path\nPath('main.c').write_text('local edit\\n')\n"
+                      "subprocess.run(['git','add','main.c'],check=True)\n" + ordinary)
+        note(2, "@real-agent make our local change")
+        pointer = (self.control / "workspace.json").read_bytes()
+        original = git("rev-parse", "HEAD", cwd=self.source).stdout.strip()
+        before_index = (self.source / ".git/index").read_bytes()
+        self.origin.commit({"main.c": "conflicting upstream change\n", "generated.txt": "a" * (2 * 1024**2 + 1)})
+        self.origin.push()
+        self.child = review_cli("conflicting upstream change\n")
+        with mock.patch.object(self.backend, "reinitialize_missing_workspace", side_effect=AssertionError):
+            for n in (3, 4):
+                note(n, "@real-agent 请审查这个 MR")
+                journal = self.backend.status(n)
+                self.assertTrue(journal["result"]["metadata"]["review_baseline_verified"])
+                self.assertEqual(journal["result"]["metadata"]["mr_review"]["status"], "partial")
+                self.assertFalse(journal["result"]["metadata"]["workspace_verified"])
+                self.assertTrue(journal["query_logs"])
+                self.assertNotIn("workspace_reinitialized", journal)
+                self.assertFalse((self.backend.directory(n) / "source.tar").exists())
+                self.assertFalse((self.backend.directory(n) / "WORKSPACE-REVIEW.json").exists())
+        self.assertEqual((self.control / "workspace.json").read_bytes(), pointer)
+        self.assertEqual((self.source / ".git/index").read_bytes(), before_index)
+        self.assertEqual((self.source / "main.c").read_text(), "local edit\n")
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.source).stdout.strip(), original)
+        self.assertEqual(git("for-each-ref", "refs/real-agent/advance", cwd=self.source).stdout, "")
+        # A subsequent change against the new baseline retains the native session
+        # and resolves the conflict through the normal workspace-advance path.
+        self.child = ("import json, subprocess, sys\nfrom pathlib import Path\n"
+                      "assert sys.argv[sys.argv.index('--session')+1] == 'ses_native'\n"
+                      "task=json.load(sys.stdin)\nassert task['workspace_update']['apply_conflict']\n"
+                      "assert [p['note_id'] for p in task['previous_notes']] == [3,4]\n"
+                      "Path('main.c').write_text('resolved\\n')\n"
+                      "subprocess.run(['git','add','main.c'],check=True)\n" + ordinary)
+        note(5, "@real-agent continue making the change")
+        self.assertEqual(json.loads((self.control / "workspace.json").read_text())["note"], 5)
+
+    def test_insufficient_review_pack_space_does_not_block_workspace(self):
+        self.route_as(self.backend, "review")
+        request = self.request()
+        request["task"]["body"] = "@real-agent 请审查这个 MR"
+        request["baseline"].update(base_sha=self.origin.head, start_sha=self.origin.head)
+        with mock.patch("real_agent.worker_baseline.available_storage", return_value=0):
+            result = self.backend.execute(request)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["metadata"]["admission_reason"], "review_object_storage")
+        self.assertFalse(result["metadata"].get("cleanup_blocked"))
+        self.assertFalse(self.backend.blocked_workspaces)
+        self.assertFalse(any(self.control.iterdir()))
+        self.unit.start.assert_not_called()
+
+    def test_review_pack_timeout_releases_only_confirmed_clean_workspace(self):
+        self.route_as(self.backend, "review")
+        request = self.request()
+        request["task"]["body"] = "@real-agent 请审查这个 MR"
+        request["baseline"].update(base_sha=self.origin.head, start_sha=self.origin.head)
+        real_git = self.backend.repo_cache._git
+
+        def timeout(command, **kwargs):
+            if "pack-objects" in command:
+                raise WorkspaceGitError(command, -1, "timed out after 60s")
+            return real_git(command, **kwargs)
+
+        with mock.patch.object(self.backend.repo_cache, "_git", side_effect=timeout):
+            clean = self.backend.execute(request)
+            self.assertEqual(clean["metadata"]["admission_reason"], "review_objects_unavailable")
+            self.assertFalse(clean["metadata"].get("cleanup_blocked"))
+            self.assertFalse(self.backend.blocked_workspaces)
+            self.assertFalse(any(self.control.iterdir()))
+            self.assertFalse((self.backend.directory(1) / "EXECUTION-REVIEW.json").exists())
+            request["task"]["note_id"] = 2
+            with mock.patch("real_agent.worker_baseline.retire_review_objects", side_effect=OSError("busy")):
+                uncertain = self.backend.execute(request)
+            self.assertTrue(uncertain["metadata"]["cleanup_blocked"])
+            self.assertIn(self.identity().key, self.backend.blocked_workspaces)
+            self.assertTrue((self.control / "review-objects-note-2").exists())
+            self.assertTrue((self.backend.directory(2) / "EXECUTION-REVIEW.json").exists())
+        self.unit.start.assert_not_called()
+
     def test_advance_preserves_conflicting_both_versions_for_the_agent(self):
         ingress = Ingress(make_config(allowed_projects=("lab/synthetic",), dry_run=True), self.store)
         worker = Worker(store=self.store, executor=ControlWorkerExecutor(self.backend, lambda _: self.baseline()),
@@ -1029,9 +1228,11 @@ action = config['permission'].get('gitlab_save_work_item', 'deny')
 print(json.dumps(dict(type='text', part=dict(text='fixture ' + action))))
 print(json.dumps(dict(type='step_finish', part=dict(reason='stop'))))
 """
+        query_request = "@real-agent Create the fixture issue without a source checkout"
+        self.route_as(self.backend, lambda body: "gitlab" if body == query_request else "task")
         cases = (
             ("@real-agent Read the work items", False, "allow"),
-            ("workspace: none\n@real-agent Create the fixture issue", False, "allow"),
+            (query_request, False, "allow"),
             ("@real-agent Create the fixture issue", True, "deny"),
         )
         for note_id, (body, dry_run, expected) in enumerate(cases, 1):
@@ -1060,7 +1261,7 @@ for event in events:
     print(json.dumps(event))
 """
         payload = note_payload(note_id=1, project_id=98, project_path="lab/synthetic", iid=1, discussion_id="thread",
-                               body="@real-agent Review this change")
+                               body="@real-agent Explain what this change does")
         self.assertEqual(self.ingress.handle_payload(payload)[1]["status"], "queued")
         self.assertTrue(self.consumer.process_one())
         task = self.store.get_task(1)
@@ -1258,6 +1459,9 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
 
     def test_worker_requests_source_publication_and_replies_once_with_remote_sha(self):
         self.retention_fixture()
+        # Even when the classifier labels the approval as an ordinary task,
+        # the original standalone authorization and frozen proposal still apply.
+        self.route_as(self.backend, "task")
         self.unit.uid = os.getuid()
         before = self.origin.branch_head(self.origin.branch)
         self.backend.task_store = self.store
@@ -1662,7 +1866,14 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
     def test_control_restart_releases_lease_after_task_cleanup_was_blocked(self):
         self.assert_restart_releases_lease("cleanup_blocked")
 
-    def assert_restart_releases_lease(self, status):
+    def test_control_restart_only_retires_quiescent_notes_review_objects(self):
+        self.assert_restart_releases_lease("running", review_stopped=True)
+
+    def test_control_restart_preserves_review_objects_of_unconfirmed_worker(self):
+        self.unit.status.side_effect = OSError("Worker status unavailable")
+        self.assert_restart_releases_lease("running", review_stopped=False)
+
+    def assert_restart_releases_lease(self, status, review_stopped=None):
         self.runtime.environments.close()
         env = Environments(self.runtime, self.compute, shared_workspaces=self.source,
                            max_environments=1, max_lease_seconds=0, watch=False)
@@ -1680,7 +1891,12 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
             job.mkdir()
             (job / "state.json").write_text(json.dumps({"status": status, "request": self.request()}))
             marker = job / "EXECUTION-REVIEW.json"
-            marker.write_text(json.dumps({"reason": "Worker and compute lease not finalized", "slot": self.key}))
+            info = {"reason": "Worker and compute lease not finalized", "slot": self.key}
+            if review_stopped is not None:
+                info["review_objects"] = "note-1"
+                for name in ("review-objects-note-1", "review-objects-note-2"):
+                    (self.control / name).mkdir(mode=0o750)
+            marker.write_text(json.dumps(info))
             self.backend.close()
             restarted = TaskManager(self.backend.root, self.backend.projects, self.client,
                                     self.backend.factory, launcher=self.unit)
@@ -1689,6 +1905,9 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
             state = env.call(self.key, "note-1", "status")
             self.assertEqual((state["status"], state["lease"]), ("destroyed", None))
             self.assertEqual(result.read_text(), "finished before interruption")
+            if review_stopped is not None:
+                self.assertEqual((self.control / "review-objects-note-1").exists(), not review_stopped)
+                self.assertTrue((self.control / "review-objects-note-2").is_dir())
             self.assertTrue(marker.is_file())
             self.assertIn(self.identity().key, restarted.blocked_workspaces)
             with self.assertRaisesRegex(ValueError, "environment lease fenced"):

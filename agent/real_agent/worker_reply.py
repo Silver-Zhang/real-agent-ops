@@ -26,10 +26,16 @@ class WorkerReply:
         return self.gitlab.token_user_id()
 
     def send(self, task, body):
+        return self._request(task, {"discussion_id": task.discussion_id, "body": body})
+
+    def send_diff_note(self, task, body, head_sha, anchor):
+        return self._request(task, {"operation": "create_diff_note", "body": body,
+                             "head_sha": head_sha, "anchor": anchor})
+
+    def _request(self, task, payload):
         try:
             request = {"project_id": task.project_id, "iid": task.noteable_iid,
-                       "discussion_id": task.discussion_id, "body": body,
-                       "expected_user_id": self.expected_user_id}
+                       "expected_user_id": self.expected_user_id, **payload}
         except GitLabError as exc:
             raise GitLabReplyNotSent(str(exc)) from exc
 
@@ -45,6 +51,8 @@ class WorkerReply:
             connection.sendall(json.dumps(request).encode() + b"\n")
             with connection.makefile("rb") as stream:
                 result = json.loads(stream.readline(1024))
+        if payload.get("operation") == "create_diff_note" and result.get("submitted") is True:
+            return result.get("discussion_id")  # A lookup hint, never a delivery receipt.
         if type(result.get("reply_id")) is int and result["reply_id"] > 0:
             return result["reply_id"]
         if isinstance(result.get("refused"), str):
@@ -65,14 +73,17 @@ def main():
                           Path(os.environ["CREDENTIALS_DIRECTORY"]) / "gitlab-mcp-token",
                           request.pop("expected_user_id"), float(os.environ["RA_GITLAB_HTTP_TIMEOUT"]))
         try:
-            note_id = client.reply(**request)
+            if request.pop("operation", "reply") == "create_diff_note":
+                discussion_id = client.create_diff_note(**request)
+                result = {"submitted": True, "discussion_id": discussion_id}
+            else:
+                note_id = client.reply(**request)
+                print(f"GitLab MCP save_note returned reply {note_id}", file=sys.stderr)
+                result = {"reply_id": note_id}
         except GitLabError as exc:
             print(f"GitLab MCP reply failed (status={exc.status}): {exc}", file=sys.stderr)
             result = ({"refused": str(exc)} if isinstance(exc, GitLabReplyRefused)
                       else {"rejected": reply_rejected(exc)})
-        else:
-            print(f"GitLab MCP save_note returned reply {note_id}", file=sys.stderr)
-            result = {"reply_id": note_id}
         connection.sendall(json.dumps(result).encode() + b"\n")
 
 

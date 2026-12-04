@@ -25,11 +25,14 @@ from .executor import ExecutionArtifacts, ExecutionResult, ExecutionStatus
 from .local_docker import STANDARD_IMAGE
 from .local_runtime import _write_json
 from .publication import Publication, PublicationRefused
+from .workflows import REGISTERED
 from .runtime_socket import RuntimeClient, RuntimeServer, receive, send
 from .source_limits import check_source_profile
 from .storage import available_storage
 from .worker_source import stable_capture
+from .task_routing import runner_start_events
 from .worker_launch import unit_name
+from .worker_baseline import ReviewObjectPreparationError, ReviewObjectStorageError, retire_review_objects
 from .workspace import MergeRequestBaseline, WorkspaceIdentity
 
 WORKER_LOG_LIMIT = SITE["resources"]["worker"]["retained_log_mib"] * 1024**2
@@ -74,9 +77,9 @@ class SystemWorker:
             control = self.control_path(key)
         except FileNotFoundError:
             return False
-        return (control / "workspace.json").is_file() and not any(
-            os.path.lexists(control / name) for name in
-            ("request.json", "seed.bundle", "job.sock", "worker.stdout", "worker.stderr"))
+        return ((control / "workspace.json").is_file() and not any(control.glob("review-objects-note-*"))
+                and not any(os.path.lexists(control / name) for name in
+                            ("request.json", "seed.bundle", "job.sock", "worker.stdout", "worker.stderr")))
 
     def prepare_repo(self, key):
         try:
@@ -202,12 +205,13 @@ class WorkerExecutor:
     """A note owns a systemd Worker and acquires compute on its first command."""
 
     def __init__(self, baseline, runtime, jobs, launcher, model=None, *, adapters=("opencode",),
-                 default_adapter="opencode", compute_image=STANDARD_IMAGE,
+                 default_adapter="opencode", route=None, compute_image=STANDARD_IMAGE,
                  compute_limits=None, source_profile="default", dependencies=None, repair_build=False):
         self.baseline, self.runtime, self.jobs = baseline, runtime, Path(jobs)
         self.launcher, self.model = launcher, model
         self.adapters = frozenset(adapters)
         self.default_adapter = default_adapter
+        self.route = route
         self.dependencies = dependencies
         self.repair_build = repair_build
         self.dependency_manifest = {}
@@ -380,8 +384,7 @@ class WorkerExecutor:
         context_data = json.loads(context.task.body)
         goal = context_data["current_goal"]
         if self.query_only:
-            first, _, rest = goal.partition("\n")
-            return {"base": self.baseline.mr.head_sha, "goal": rest if first == "workspace: none" else goal,
+            return {"base": self.baseline.mr.head_sha, "goal": goal,
                     "adapter": self.default_adapter, "initialize": False, "query_only": True,
                     "previous_notes": context_data.get("previous_notes", [])}, "temporary"
         predecessor = context_data.get("workspace_predecessor")
@@ -526,7 +529,9 @@ class WorkerExecutor:
 
     def execute(self, context):
         task = context.task
-        self.query_only = self.baseline.mr.without_checkout(json.loads(task.body)["current_goal"])
+        envelope = json.loads(task.body)
+        workflow_name = envelope.get("workflow")
+        self.query_only = bool(workflow_name or envelope.get("query_only") or self.baseline.mr.closed)
         self.identity = WorkspaceIdentity(task.project_id, task.noteable_type, task.noteable_iid)
         if self.identity.noteable_type != "MergeRequest":
             return ExecutionResult(status=ExecutionStatus.FAILED, error="Worker currently supports MR workspaces")
@@ -536,7 +541,7 @@ class WorkerExecutor:
         try:
             if not self.query_only and self.source_profile != "default":
                 self.gitlinks = evidence.baseline_gitlinks(self.baseline, source_profile=self.source_profile)
-            if json.loads(task.body).get("workspace_reinitialized") == "repo":
+            if not self.query_only and envelope.get("workspace_reinitialized") == "repo":
                 self.policy(context, None)
                 self.launcher.prepare_repo(self.key)
             try:
@@ -554,6 +559,16 @@ class WorkerExecutor:
             info = source.stat()
             self.source_identity = (info.st_dev, info.st_ino)
             spec, mode = self.policy(context, control)
+            if workflow_name:
+                workflow = REGISTERED[workflow_name]
+                spec["workflow"] = workflow_name
+                spec["continuation"] = None
+                mr = self.baseline.mr
+                spec["review_objects"] = self.lease
+                spec["merge_request"] = {"base_sha": mr.base_sha, "start_sha": mr.start_sha,
+                                         "head_sha": mr.head_sha}
+            if self.route:
+                spec.update(self.route.worker_fields())
             native = native_backend(spec["adapter"], self.model)
             spec["task_mode"] = task.mode
             if native:
@@ -574,24 +589,32 @@ class WorkerExecutor:
             return ExecutionResult(status=ExecutionStatus.FAILED, error="Worker slot, baseline or continuation refused",
                                    metadata={"admission_reason": reason})
         marker = directory / "EXECUTION-REVIEW.json"
-        _write_json(marker, {"reason": "Worker and compute lease not finalized", "slot": self.key})
+        _write_json(marker, {"reason": "Worker and compute lease not finalized", "slot": self.key,
+                             **({"review_objects": self.lease} if spec.get("review_objects") else {})})
         cleanup = []
         server = thread = None
         start_attempted = False
         seed_written = False
+        review_prepared = False
         start_confirmed = False
+        start_events = []
         body, session, compute, truncated_logs = "", None, [], []
         kept_results = []
         keep_pending = False
         reply_incomplete = False
+        workflow_result = None
         status = ExecutionStatus.FAILED
         error = "Worker execution failed"
+        admission_reason = None
         unit_exit = None
         stdout_path, stderr_path = control / "worker.stdout", control / "worker.stderr"
         try:
-            if stdout_path.exists() or stderr_path.exists():
-                raise ValueError("pending Worker logs require review")
-            if not self.query_only and (self.initializing or "advance" in spec):
+            if stdout_path.exists() or stderr_path.exists() or any(control.glob("review-objects-note-*")):
+                raise ValueError("pending Worker logs or review objects require review")
+            if spec.get("review_objects"):
+                self.baseline.publish_review_objects(control, self.lease, deadline=context.deadline_monotonic)
+                review_prepared = True
+            elif not self.query_only and (self.initializing or "advance" in spec):
                 release_root = Path(__file__).resolve().parents[1] / "worker-root"
                 shared = source / ".git/objects/shared"
                 if ((self.initializing or shared.is_dir()) and isinstance(self.launcher, SystemWorker)
@@ -649,6 +672,12 @@ class WorkerExecutor:
                 status, error = ExecutionStatus.CANCELED, "Worker canceled"
             elif context.expired():
                 status, error = ExecutionStatus.TIMED_OUT, "Worker deadline exceeded"
+        except ReviewObjectStorageError:
+            admission_reason = "review_object_storage"
+            error = "insufficient storage to prepare the verified review objects"
+        except ReviewObjectPreparationError:
+            admission_reason = "review_objects_unavailable"
+            error = "could not prepare the confirmed review objects"
         except Exception:
             if not start_attempted:
                 # Setup may have found an older active unit or pending logs.
@@ -676,20 +705,21 @@ class WorkerExecutor:
                 thread.join(5)
                 if thread.is_alive():
                     cleanup.append("channel-join")
+            if self.stopped and (self.route or spec.get("continuation")):
+                start_events = runner_start_events(stderr_path)
             if self.stopped and status is ExecutionStatus.SUCCEEDED and not cleanup:
                 previous = spec.get("continuation") or {}
                 expected = previous.get("session") if previous.get("previous_adapter") == spec["adapter"] else None
                 try:
-                    if expected and native:
-                        with stderr_path.open() as stream:
-                            for line in stream:
-                                if line.startswith("RA_WORKER "):
-                                    event = json.loads(line.removeprefix("RA_WORKER "))
-                                    if event["stage"] == "AGENT_STARTED":
-                                        if event.get("resumed") is False:
-                                            expected = None
-                                        break
-                    body, session = backend.response(stdout_path, expected)
+                    if expected and native and any(e.get("stage") == "AGENT_STARTED" and e.get("resumed") is False
+                                                   for e in start_events):
+                        expected = None
+                    if workflow_name:
+                        workflow_result = workflow.read_result(
+                            stdout_path, spec.get("merge_request", {"head_sha": spec["base"]}))
+                        body = workflow.summary(workflow_result)
+                    else:
+                        body, session = backend.response(stdout_path, expected)
                 except IncompleteReply as exc:
                     body, reply_incomplete = exc.body, True
                 except (OSError, ValueError, AttributeError, KeyError, TypeError):
@@ -710,6 +740,8 @@ class WorkerExecutor:
                     attempt("worker-log", retain)
             if self.stopped and not cleanup and not self.query_only:
                 self.pending_pointer = control / "workspace.json", pointer
+            if review_prepared and (self.stopped or not start_attempted):
+                attempt("review-object-cleanup", lambda: retire_review_objects(control, self.lease))
             if self.stopped:
                 def retire_handoff():
                     if seed_written or self.fallback_seed:
@@ -749,17 +781,20 @@ class WorkerExecutor:
         unit_diagnostic = {"worker_unit_exit": {field: unit_exit[field] for field in
                             ("ActiveState", "SubState", "Result", "ExecMainCode", "ExecMainStatus")
                             if field in unit_exit}} if unit_exit else {}
+        route_metadata = self.route.metadata(start_events) if self.route else {}
         if cleanup:
             return ExecutionResult(status=ExecutionStatus.FAILED, error="Worker cleanup requires review",
-                                   metadata={"cleanup_blocked": True, "cleanup_failures": cleanup, **unit_diagnostic})
+                                   metadata={"cleanup_blocked": True, "cleanup_failures": cleanup, **route_metadata, **unit_diagnostic})
         return ExecutionResult(body=body, status=status, error=error, executor_session_id=session,
                                artifacts=ExecutionArtifacts(commit_sha=spec["base"]),
-                               metadata={"executor": "worker-cli",
+                               metadata={"executor": "worker-cli", **route_metadata,
                                          "adapter": spec["adapter"], "workspace": self.key, "mode": mode,
                                          "compute_unavailable": self.lease_attempted and not self.lease_acquired,
                                          "truncated_worker_logs": truncated_logs,
                                          **({"reply_incomplete": True} if reply_incomplete else {}),
                                          "compute_results": compute,
+                                         **({workflow_name: workflow_result} if workflow_result is not None else {}),
+                                         **({"admission_reason": admission_reason} if admission_reason else {}),
                                          **({"admission_reason": "keep_pending"} if keep_pending else {}),
                                          **({"kept_results": kept_results} if kept_results else {}), **({"compute_dependencies": self.dependency_manifest}
                                                                      if self.dependency_manifest else {}), **unit_diagnostic})
