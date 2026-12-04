@@ -13,6 +13,7 @@ from .site_settings import CLAUDE_EFFORTS, OPENCODE_EFFORTS, automatic_profile, 
 
 
 ROUTE_FIELDS = ("backend", "profile", "provider", "model", "vendor", "effort")
+NATIVE_CLIS = {"opencode": "OpenCode", "claude-code": "Claude Code"}
 CHOICE_MODES = {
     "keep": "Keep this field unchanged, or use its configured value if there is no prior selection.",
     "project": "The author explicitly asks to restore this field or the full configuration to project defaults.",
@@ -137,10 +138,11 @@ class TaskRouter:
         self.profiles = {}
         self.defaults = {}
         for name, entry in settings["backends"].items():
-            model = entry.get("model") if name in ("opencode", "claude-code") and entry.get("type") != "text-command" else None
+            model = entry.get("model") if name in NATIVE_CLIS and entry.get("type") != "text-command" else None
             self.profiles[name] = entry.get("model_profiles", {"default": model}) if model else {None: None}
             self.defaults[name] = model.get("profile", "default") if model else None
-        self.cli_options = {f"cli:{name}" if name in CHOICE_MODES else name: name for name in self.profiles}
+        self.cli_options = {f"cli:{name}" if name in CHOICE_MODES else name: name
+                            for name in self.profiles | NATIVE_CLIS}
         self.connections = {}
         self.named_models = {}
         self.efforts = {"provider-default": "Use the selected model's own default effort."}
@@ -183,11 +185,15 @@ class TaskRouter:
             previous = None
         current_backend = previous["backend"] if previous else defaults["backend"]
         backend_value = decision["cli"]
+        if backend_value == "unavailable":
+            raise RouteError("你指定的 CLI 无法识别或在当前站点不可用。")
         backend = (current_backend if backend_value == "keep"
                    else defaults["backend"] if backend_value == "project"
                    else self.cli_options[backend_value])
         if backend not in self.profiles:
-            raise RouteError("所选 CLI 已不在登记清单中。请重新指定。")
+            raise RouteError(f"你指定的 {NATIVE_CLIS.get(backend, backend)} 在当前站点不可用。")
+        if "unavailable" in decision.values():
+            raise RouteError("未找到兼容的 CLI、模型和强度，或选型要求不明确。请说明希望使用的配置。")
         profiles = self.profiles[backend]
         project_backend = backend == defaults["backend"]
         preferred = defaults["profile"] if project_backend and not defaults["auto_model"] else self.defaults[backend]
@@ -261,11 +267,13 @@ class TaskRouter:
                                       "task, continuation or change of just one field, choose discussion.",
                      "criteria": {"discussion": "Keep the discussion baseline or use project defaults in a new discussion.",
                                   "project": "Restore all project defaults before applying any explicit overrides."}},
-            "cli": {"instructions": "Choose a CLI ONLY if the author explicitly names it as a new execution "
-                                    "setting. Else keep. Use project for explicit reset. A model or task change "
-                                    "alone must leave the CLI unchanged. If the user asks to return to project "
-                                    "configuration as a whole, reset the omitted fields too.",
-                    "criteria": {**CHOICE_MODES, **self.cli_options}},
+            "cli": {"instructions": "Return the exact CLI the author explicitly requests, even if it is absent "
+                                    "from the model connections or incompatible with the requested model or effort. "
+                                    "The platform checks availability. If the requested CLI is not listed, choose "
+                                    "unavailable. Use keep only if the author leaves the CLI unchanged. Use project "
+                                    "for an explicit reset of the CLI or the whole project configuration.",
+                    "criteria": {**CHOICE_MODES, **{key: NATIVE_CLIS.get(name, name)
+                                                   for key, name in self.cli_options.items()}}},
             "model": {"instructions": "This field is independent of CLI and effort. If the author explicitly names "
                                       "a model, use its exact listed model ID, even when they also say to keep everything "
                                       "else. For example choose deepseek-flash when they say DeepSeek Flash, "
@@ -334,8 +342,6 @@ class TaskRouter:
                 or any(not isinstance(value, str) or value not in questions[key]["criteria"] for key, value in decision.items())):
             logging.getLogger(__name__).warning("Decision model request failed: invalid_decision")
             raise RouteError("任务分流返回了无效结果。请重新发起任务。")
-        if "unavailable" in decision.values():
-            raise RouteError("未找到兼容的 CLI、模型和强度，或选型要求不明确。请说明希望使用的配置。")
         route = self.resolve(decision, defaults, previous)
         action = decision["action"]
         if action == "review":
