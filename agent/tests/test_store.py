@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 import threading
@@ -9,6 +10,7 @@ import time
 import unittest
 
 from real_agent.store import (
+    RETAINED_RESULT_SQL,
     STATE_FAILED,
     STATE_NEEDS_REVIEW,
     STATE_QUEUED,
@@ -60,6 +62,25 @@ class StoreTests(unittest.TestCase):
         self.assertIsNone(self.store.claim_next(3, 496))
         self.assertEqual(self.store.get_task(1).state, "queued")
         self.assertEqual(self.store.claim_next(3).note_id, 1)
+
+    def test_route_survives_restart_and_receipt_retention_and_stays_in_one_live_mr_discussion(self):
+        task = dict(project_id=98, noteable_type="MergeRequest", noteable_iid=893, discussion_id=DISCUSSION_A,
+                    mode="live", note_id=20)
+        route = {"backend": "opencode", "profile": "default", "model": "flash", "effort": "low", "executed": True}
+        for n, mode, scope in ((8, "live", {}), (10, "live", {}), (11, "dry_run", {}),
+                               (12, "live", {"discussion_id": "b" * 40}), (13, "live", {"iid": 2}),
+                               (14, "live", {"project_id": 999}), (15, "live", {}), (21, "live", {})):
+            enqueue(self.store, mode=mode, note_id=n, **scope)
+            recorded = {**route, "effort": "low" if n == 10 else "high", "executed": n != 15}
+            self.store.fail(n, "fixture", json.dumps({"task_route": recorded}))
+        # An older delivery is finalized late. Preferences follow note order, not the time of the retry.
+        self.store.fail(8, "late", json.dumps({"task_route": {**route, "effort": "high"}}))
+        with sqlite3.connect(self.store.path) as db:
+            db.execute(f"UPDATE tasks SET workspace_retired=1, result_json={RETAINED_RESULT_SQL} WHERE note_id=10")
+        self.assertEqual(Store(self.store.path).discussion_route(task), route)
+        self.assertIsNone(self.store.discussion_route({**task, "noteable_type": "Issue"}))
+        self.assertIsNone(self.store.discussion_route({**task, "discussion_id": "c" * 40}))
+        self.assertIsNone(self.store.discussion_route({**task, "note_id": 8}))
 
     def test_enqueue_is_idempotent_per_note(self):
         self.assertTrue(enqueue(self.store, note_id=1))

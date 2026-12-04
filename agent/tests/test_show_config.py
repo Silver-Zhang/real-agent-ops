@@ -120,12 +120,15 @@ class PublicConfigurationTests(unittest.TestCase):
                 endpoint="https://model.example/base-path-secret", credential="base-credential-secret",
                 default_profile="review",
                 profiles={"review": {"endpoint": "https://review.example:9443/review-path-secret",
-                                     "model": "vendor/review", "credential": "review-credential-secret"},
+                                     "model": "vendor/review:free", "credential": "review-credential-secret"},
                           "inherited": {"model": "vendor/inherited"}},
             )
             site["agent"]["claude_code"] = {
                 "binary": "/opt/claude-fixture", "endpoint": "https://claude.example/claude-path-secret",
                 "credential": "claude-credential-secret", "model": "claude-fixture", "output_tokens": 2048,
+                "default_profile": "flash",
+                "profiles": {"flash": {"vendor": "DeepSeek", "model": "deepseek-flash", "credential": "named-secret",
+                                       "endpoint": "https://flash.example/path-secret"}},
             }
             write_profile(profile, site)
             project = {"path": "group/project", "remote": "https://git.example/group/project.git"}
@@ -142,11 +145,14 @@ class PublicConfigurationTests(unittest.TestCase):
             models = report["deployment"]["agent"]
             self.assertEqual(models["opencode"]["endpoint"], "https://model.example")
             self.assertEqual(models["opencode"]["profiles"]["review"]["endpoint"], "https://review.example:9443")
+            self.assertEqual(models["opencode"]["profiles"]["review"]["model"], "vendor/review:free")
             self.assertEqual(models["opencode"]["profiles"]["inherited"], {"model": "vendor/inherited"})
             self.assertEqual(models["claude_code"]["endpoint"], "https://claude.example")
             self.assertEqual(report["projects"]["1"]["model_profile"], "review")
             self.assertEqual(report["projects"]["2"]["model_profile"], "inherited")
-            self.assertNotIn("model_profile", report["projects"]["3"])
+            self.assertEqual(report["projects"]["3"]["model_profile"], "flash")
+            self.assertEqual(models["claude_code"]["profiles"]["flash"],
+                             {"model": "deepseek-flash", "endpoint": "https://flash.example", "vendor": "DeepSeek"})
             lock = json.loads((show_config.RELEASE / "real_agent/claude.lock.json").read_text())
             self.assertEqual(report["backends"]["claude-code"], {
                 "verified": True, "binary": config.worker_settings["backends"]["claude-code"]["binary"],

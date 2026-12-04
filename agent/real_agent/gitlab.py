@@ -14,7 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Mapping, Protocol
 from uuid import uuid4
 
@@ -22,6 +22,7 @@ from uuid import uuid4
 Transport = Callable[[str, str, Mapping[str, str], bytes, float], tuple[int, bytes]]
 DEVELOPER_ACCESS = 30  # GitLab API access_level for a Developer.
 MCP_PROTOCOL_VERSION = "2025-06-18"
+MCP_NOTE_MAX_LENGTH = 1024 * 1024
 # GitLab 19.5.8 rejects quick actions in save_note before invoking the mutation.
 QUICK_ACTION = re.compile(r"^[^\S\n]*/\w", re.MULTILINE | re.ASCII)
 QUICK_ACTION_ERROR = "Validation error: Quick actions (commands starting with /) are not allowed in note body"
@@ -67,6 +68,10 @@ class GitLabSourceAccessError(GitLabError):
 
 class GitLabPreflightTransient(GitLabError):
     """A read-only preflight may succeed on retry."""
+
+
+class GitLabReviewPositionError(GitLabError):
+    """A published review marker belongs to a different diff position."""
 
 
 class GitLabReplyNotSent(GitLabError):
@@ -147,7 +152,8 @@ class GitLabClient:
             raise GitLabError("GitLab merge request identity mismatch")
         return data["state"]
 
-    def baseline(self, identity, *, allow_forks=False, require_diff=False, use_target_mr_ref=False, deadline=None):
+    def baseline(self, identity, *, allow_forks=False, require_diff=False, use_target_mr_ref=False,
+                 require_current_head=False, deadline=None):
         """Trusted control-side metadata. Never forward this client's token."""
         from .workspace import MergeRequestBaseline
         def get(path):
@@ -176,7 +182,8 @@ class GitLabClient:
                 refs = data.get("diff_refs") or {}
                 head = refs.get("head_sha")
                 pinned = head and refs.get("base_sha") and refs.get("start_sha")
-                if pinned and data.get("sha") in (None, head):
+                current = data.get("sha")
+                if pinned and (current == head or current is None and not require_current_head):
                     break
                 if not require_diff and not refs and data.get("sha"):
                     break
@@ -295,6 +302,56 @@ class GitLabClient:
             raise GitLabError("ambiguous discussion receipts")
         return found[0] if found else None
 
+    def confirmed_diff_note(self, task, body, refs, anchor, *, uid, stop_event, discussion_id=None):
+        """Read a returned discussion directly, or find a lost receipt by its marker."""
+        marker = body.rsplit("\n", 1)[-1]
+        expected = {"position_type": "text", "old_line": None, "new_line": None, **refs, **anchor}
+        receipt = None
+
+        def inspect(notes):
+            nonlocal receipt
+            for note in notes:
+                if note.get("author", {}).get("id") != uid or marker not in (note.get("body") or ""):
+                    continue
+                pos = note.get("original_position") or note.get("position") or {}
+                if (note.get("body") != body or note.get("type") != "DiffNote"
+                        or any(pos.get(key) != value for key, value in expected.items())):
+                    raise GitLabReviewPositionError("review note text or diff position differs")
+                if receipt is not None or type(note["id"]) is not int or note["id"] <= task.note_id:
+                    raise GitLabError("ambiguous review receipts")
+                receipt = note["id"]
+
+        if discussion_id and not stop_event.is_set():
+            try:
+                inspect(self.discussion(replace(task, discussion_id=discussion_id)))
+            except GitLabError as exc:
+                if exc.status != 404:
+                    raise
+            if receipt is not None:
+                return receipt
+        url = (f"{self.base_url.rstrip('/')}/api/v4/projects/{task.project_id}"
+               f"/merge_requests/{task.noteable_iid}/discussions")
+        headers = {"PRIVATE-TOKEN": self.token}
+        seen = set()
+        page = 1
+        while True:
+            if stop_event.is_set():
+                raise GitLabPreflightTransient("review receipt lookup interrupted")
+            status, raw = self.transport("GET", f"{url}?per_page=100&page={page}", headers, b"", self.timeout)
+            if status != 200:
+                raise GitLabError("review discussion lookup failed", status=status)
+            discussions = json.loads(raw)
+            if not isinstance(discussions, list):
+                raise GitLabError("invalid review discussion page")
+            for discussion in discussions:
+                if discussion["id"] in seen:
+                    raise GitLabError("unstable review discussion pagination")
+                seen.add(discussion["id"])
+                inspect(discussion["notes"])
+            if len(discussions) < 100:
+                return receipt
+            page += 1
+
     def reply_to_discussion(self, *, project_id: int, noteable: str, iid: int,
                             discussion_id: str, body: str) -> int:
         """Post ``body`` as a reply inside ``discussion_id``; return the note id.
@@ -358,13 +415,15 @@ class GitLabMCP:
 
     def _mcp_tool(self, headers, name, arguments):
         result = self._mcp_request(headers, "tools/call", {"name": name, "arguments": arguments})
-        if name == "save_note" and result.get("isError") is True:
+        if name in ("save_note", "save_merge_request_review") and result.get("isError") is True:
             # GitLab 19.5.8 omits its internal error reason on the wire. Match
             # only known pre-write errors and log fixed, credential-free text.
             for text, reason in MCP_REPLY_REFUSALS.items():
                 if result.get("content") == [{"type": "text", "text": text}]:
                     raise GitLabReplyRefused(reason)
         data = result.get("structuredContent")
+        if name == "save_merge_request_review" and result.get("isError") is False and data is None:
+            return {}  # A text-only MCP success still requires position readback.
         if result.get("isError") is not False or not isinstance(data, dict):
             raise GitLabError("GitLab MCP tool did not confirm success")
         return data
@@ -393,13 +452,34 @@ class GitLabMCP:
             raise GitLabError("GitLab MCP and REST credentials have different owners")
         return headers
 
-    def reply(self, project_id, iid, discussion_id, body):
+    def _delivery_headers(self):
         try:
-            headers = self._mcp_headers()
+            return self._mcp_headers()
         except GitLabReplyRefused:
             raise
         except GitLabError as exc:
             raise GitLabReplyNotSent(str(exc), status=exc.status) from exc
+
+    def create_diff_note(self, project_id, iid, body, head_sha, anchor):
+        # 19.5.8 accepts paths, lines and sha but does not accept explicit base
+        # and start refs here. Control verifies the original position on readback.
+        if not isinstance(anchor, dict) or not {"old_path", "new_path"} <= anchor.keys() <= {
+            "old_path", "new_path", "old_line", "new_line"
+        } or not ({"old_line", "new_line"} & anchor.keys()):
+            raise GitLabReplyRefused("review Worker received an invalid diff anchor")
+        data = self._mcp_tool(self._delivery_headers(), "save_merge_request_review", {
+            "method": "create_diff_note", "project_id": str(project_id), "merge_request_iid": iid,
+            "body": body, "sha": head_sha, **anchor,
+        })
+        note = data.get("note")
+        discussion = note.get("discussion") if isinstance(note, dict) else None
+        gid = discussion.get("id") if isinstance(discussion, dict) else None
+        if isinstance(gid, str) and re.fullmatch(r"gid://gitlab/Discussion/[a-f0-9]{40}", gid):
+            return gid.rsplit("/", 1)[1]
+        return None
+
+    def reply(self, project_id, iid, discussion_id, body):
+        headers = self._delivery_headers()
         discussion_gid = "gid://gitlab/Discussion/" + discussion_id
         data = self._mcp_tool(headers, "save_note", {
             "project_id": str(project_id), "merge_request_iid": iid,

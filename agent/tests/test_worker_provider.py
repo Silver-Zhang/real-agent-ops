@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 from real_agent.agent_backend import OpenCodeBackend
+from real_agent.task_routing import TaskRouter
 from tests.test_opencode import LocalProvider, event_stream
 
 
@@ -88,10 +89,19 @@ class DirectModelTests(unittest.TestCase):
         self.addCleanup(upstream.close)
         (self.credentials / "model-api-key-review").write_text("fixture-review-key\n")
         settings = {**self.settings, "endpoint": upstream.endpoint, "model": "example/alternative",
-                    "profile": "review", "provider": "openai-compatible", "effort": "high",
+                    "profile": "review", "provider": "openai-compatible",
                     "credential_id": "model-api-key-review"}
-        argv, env = OpenCodeBackend(settings).launch(None)
-        result = subprocess.run(argv, env=env, cwd=self.root, input="Answer briefly.", text=True,
+        def decide(_selector, _state, questions, _timeout):
+            from tests.test_task_routing import choose_route
+            return choose_route({"questions": questions}, backend="opencode", profile="review", effort="high")
+
+        router = TaskRouter({"backend": "opencode", "backends": {"opencode": {
+            "model": self.settings, "model_profiles": {"default": self.settings, "review": settings}}}},
+                            decide=decide)
+        goal = "@real-agent 用 OpenCode 跑 example/alternative，推理强度设为 high，请核对。"
+        route = router.select({}, goal)
+        argv, env = OpenCodeBackend(route.first["model"]).launch(None)
+        result = subprocess.run(argv, env=env, cwd=self.root, input=goal, text=True,
                                 capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("selected model complete", result.stdout)

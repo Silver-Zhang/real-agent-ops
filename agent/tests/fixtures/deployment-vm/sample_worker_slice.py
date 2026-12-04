@@ -19,6 +19,7 @@ def populated(group):
 group, probe = map(Path, sys.argv[1:3])
 workers = threads = 0
 reply_overlap = False
+overlap_samples = 0
 cpu_peak = 0.0
 started = previous = time.monotonic()
 before_cpu = counters(group / "cpu.stat")
@@ -28,6 +29,7 @@ while not (probe / "done").exists():
     time.sleep(.1)
     active = sum(populated(unit) for unit in group.glob("real-agent-worker@*.service"))
     workers = max(workers, active)
+    overlap_samples += active >= 2
     reply_overlap |= bool(active and any(populated(unit) for unit in group.glob("real-agent-worker-reply@*.service")))
     threads = max(threads, int((group / "pids.current").read_text()))
     now = time.monotonic()
@@ -53,8 +55,10 @@ result = {
     "memory_oom_kill": memory["oom_kill"],
     "pids_limit_events": counters(group / "pids.events")["max"],
     "max_parallel_workers": workers,
+    "parallel_samples_100ms": overlap_samples,
     "analysis_and_reply_overlap": reply_overlap,
 }
-print("RA_REHEARSAL_WORKER_SLICE=" + json.dumps(result, sort_keys=True), flush=True)
+label = "RA_REHEARSAL_REVIEW_SLICE" if sys.argv[3] == "review" else "RA_REHEARSAL_WORKER_SLICE"
+print(label + "=" + json.dumps(result, sort_keys=True), flush=True)
 assert workers == 2, result
-assert not sys.argv[3] or reply_overlap, result
+assert sys.argv[3] != "mcp" or reply_overlap, result

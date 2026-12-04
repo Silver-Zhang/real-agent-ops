@@ -130,7 +130,9 @@ python3 -B -m real_agent.compute_terminal run /bin/sh -ec '
 echo 'Verified previous build cache'
 """)
         fixture.chmod(0o755)
-        for name in ("__init__.py", "agent_backend.py", "sandbox_client.py", "worker_runner.py", "compute_terminal.py"):
+        for name in ("__init__.py", "agent_backend.py", "sandbox_client.py", "worker_runner.py",
+                     "compute_terminal.py", "workflows.py", "review_workflow.py", "review_evidence.py",
+                     "review_roles.py", "auto_selector.py"):
             source = Path(__file__).parents[1] / "real_agent" / name
             shutil.copyfile(source, lib / name)
 
@@ -163,7 +165,7 @@ echo 'Verified previous build cache'
                 "--volume", f"{self.adapters}:/opt/real-agent/adapters:ro",
                 "--volume", f"{self.root / 'share'}:/opt/real-agent/share:ro", "--volume", f"{home}:/home/agent",
                 "--volume", f"{self.binary}:/opencode:ro",
-                "--env", "CREDENTIALS_DIRECTORY=/agent",
+                "--env", "CREDENTIALS_DIRECTORY=/agent", "--env", "PWD=/workspace",
                 "--env", "PYTHONPATH=/agent", "--env", "RA_OPENCODE=/opencode",
                 "--env", "PATH=/agent:/usr/bin:/bin",
                 "--env", "RA_JOB_SOCKET=/control/job.sock", "--env", "HOME=/home/agent",
@@ -196,6 +198,89 @@ class RealWorkerTests(PipelineFixture):
         self.addCleanup(upstream.close)
         return {"model": "model", "endpoint": upstream.endpoint, "context_tokens": 131072,
                 "output_tokens": 8192, "timeout": 0}
+
+    def test_review_uses_pinned_diff_and_only_reports_adjudicated_findings(self):
+        root = Path(os.environ["RA_TEST_OCI_ROOT"])
+        podman = PodmanFixture(["/usr/bin/podman", "--root", str(root / "store"), "--runroot", str(root / "run")])
+        launcher = OCIWorker(self.tmp / "worker", podman, Path(os.environ["RA_TEST_OPENCODE_BIN"]))
+        original = "def lookup(items, index):\n    if index < 0:\n        return None\n    if index < len(items):\n        return items[index]\n"
+        base = self.origin.commit({"lookup.py": original})
+        self.origin.commit({"lookup.py": original.replace("index < 0", "index <= -1").replace("< len", "<= len")})
+        self.origin.push()
+        correct = dict(title="Upper bound includes the first invalid index", body="index == len(items) raises IndexError.",
+                       path="lookup.py", line=4, side="new", severity="high", evidence="index <= len(items)")
+        decoy = dict(correct, title="Negative indices are accepted", line=2, evidence="index <= -1")
+        observed = {}
+        read_results = {}
+
+        def verify_reads():
+            self.assertEqual(set(read_results), {"correctness", "tests", "adjudicator"})
+            for role in ("correctness", "tests"):
+                self.assertIn('"new_path": "lookup.py"', read_results[role])
+            self.assertIn("if index <= len(items):", read_results["adjudicator"])
+
+        def model(body):
+            if not body.get("tools"):
+                return event_stream(text="Review fixture")
+            user = next(message for message in body["messages"] if message["role"] == "user")
+            task = json.loads(user["content"])
+            role = task["role"]
+            replies = [message["content"] for message in body["messages"] if message["role"] == "tool"]
+            if not replies:
+                path = "source/lookup.py" if role == "adjudicator" else "manifest.json"
+                return event_stream(tool=("read", {"filePath": path}))
+            read_results[role] = replies[-1]
+            observed[role] = (body["model"], body.get("reasoning_effort"), task["diff_refs"]["head_sha"])
+            if role == "adjudicator":
+                decisions = []
+                for item in task["candidates"]:
+                    true_issue = item["line"] == 4 and "<= len(items)" in item["original_line"]
+                    decisions.append({"id": item["id"], "verdict": "accept" if true_issue else "reject",
+                                      "reason": "Compared with the committed condition.", **correct,
+                                      "verification": {"path": item["path"], "side": item["side"],
+                                                       "line": item["line"], "quote": item["original_line"]}})
+                return event_stream(text=json.dumps({"decisions": decisions, "limitations": []}))
+            findings = [correct] if role == "correctness" else [decoy]
+            return event_stream(text=json.dumps({"findings": findings, "limitations": []}))
+
+        settings = {**self.provider_settings(model), "model": "model-selected", "effort": "high"}
+        backend = self.broker(lambda source, jobs: WorkerExecutor(source, self.client, jobs, launcher, settings),
+                              worker_workspace=True)
+        request = self.request()
+        self.route_as(backend, "review")
+        request["task"]["body"] = "@real-agent 请审核这个 MR，重点看边界条件。"
+        request["baseline"].update(base_sha=base, start_sha=base)
+        request["timeout"] = 90
+        start = time.monotonic()
+        result = backend.execute(request)
+        open_seconds = time.monotonic() - start
+        self.assertEqual(result["status"], "succeeded", result)
+        report = result["metadata"]["mr_review"]
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual([(item["path"], item["line"]) for item in report["findings"]], [("lookup.py", 4)])
+        expected = ("model-selected", "high", self.origin.head)
+        self.assertEqual(observed, dict.fromkeys(("correctness", "tests", "adjudicator"), expected))
+        verify_reads()
+        self.assertEqual(backend.execute(request), result)
+
+        # GitLab retains the MR head ref when its source branch disappears.
+        # Its review reads the task's object pack, independently of the checkout.
+        git("update-ref", "refs/merge-requests/1/head", self.origin.head, cwd=self.origin.bare)
+        git("update-ref", "-d", "refs/heads/" + self.origin.branch, cwd=self.origin.bare)
+        _control, checkout = launcher.paths("98-mr-1")
+        (checkout / "lookup.py").write_text("# unrelated local edits\n")
+        request["task"]["note_id"] = 2
+        request["baseline"]["closed"] = True
+        read_results.clear()
+        start = time.monotonic()
+        historical = backend.execute(request)
+        self.assertEqual(historical["status"], "succeeded", historical)
+        self.assertTrue(historical["metadata"]["review_baseline_verified"])
+        self.assertEqual(historical["metadata"]["mr_review"]["findings"], report["findings"])
+        verify_reads()
+        self.assertEqual((checkout / "lookup.py").read_text(), "# unrelated local edits\n")
+        if os.getenv("RA_TEST_REVIEW_TIMINGS") == "1":
+            print(f"OPENCODE_REVIEW open_seconds={open_seconds:.3f} closed_seconds={time.monotonic() - start:.3f}")
 
     def test_native_subagent_can_read_and_parent_replies_to_a_goal_only(self):
         root = Path(os.environ["RA_TEST_OCI_ROOT"])
@@ -433,6 +518,8 @@ printf 'plain response from workspace %s' "$(pwd)"
             with mock.patch.dict(settings, backend="unregistered"), self.assertRaisesRegex(ConfigError, "not registered"):
                 control_worker.build_worker_executor(config)
             executor = control_worker.build_worker_executor(config)
+        executor.manager.task_router.decide = lambda *_: {"base": "discussion", "cli": "keep", "model": "keep", "effort": "keep",
+                                                            "auto_effort": "low", "action": "task", "review_mode": "inline"}
         self.addCleanup(executor.close)
         store = make_store(str(self.tmp / "text-control"))
         payload = note_payload(note_id=99, project_id=98, project_path="lab/synthetic", iid=1,

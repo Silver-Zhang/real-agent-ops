@@ -196,9 +196,6 @@ class MergeRequestBaseline:
     use_target_mr_ref: bool = False
     closed: bool = False
 
-    def without_checkout(self, body: str) -> bool:
-        return self.closed or body.splitlines()[:1] == ["workspace: none"]
-
     def __post_init__(self) -> None:
         for name, value in (("project_id", self.project_id), ("iid", self.iid),
                             ("source_project_id", self.source_project_id)):

@@ -154,6 +154,16 @@ class IngressTests(unittest.TestCase):
         self.assertEqual(body["reason"], "no_mention")
         self.assertIsNone(self.store.get_task(115))
 
+    def test_same_discussion_followups_still_require_an_addressed_comment(self):
+        self.assertEqual(self.post(note_payload(note_id=700, body="@real-agent 用 Claude Code"))[1]["status"], "queued")
+        for note, text in ((701, "继续"), (702, "恢复默认"), (703, "> @real-agent 继续\n\n这只是引用。")):
+            outcome = self.post(note_payload(note_id=note, body=text), hdrs=headers(delivery=str(note)))[1]
+            self.assertEqual(outcome["reason"], "no_mention")
+            self.assertIsNone(self.store.get_task(note))
+        task = note_payload(note_id=704, body="@real-agent 继续")
+        self.assertEqual(self.post(task, hdrs=headers(delivery="new"))[1]["status"], "queued")
+        self.assertEqual(self.post(task, hdrs=headers(delivery="redelivery"))[1]["status"], "duplicate")
+
     def test_mention_of_someone_else_is_ignored(self):
         status, body = self.post(note_payload(note_id=116, body="@alice please review"))
         self.assertEqual(body["reason"], "no_mention")

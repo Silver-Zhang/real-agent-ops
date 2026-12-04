@@ -19,6 +19,7 @@ _FENCED_CODE = re.compile(r"(?ms)^[ \t]*(```|~~~).*?^[ \t]*\1[ \t]*$")
 _INLINE_CODE = re.compile(r"`[^`\n]*`")
 # Lines that quote someone else's text.
 _BLOCKQUOTE = re.compile(r"(?m)^[ \t]*>.*$")
+_ADDRESSED_QUOTE = re.compile(r"(?m)^[ \t]*@[A-Za-z0-9_.-]+[ \t]+>.*$")
 # Bare URLs; an "@" inside a link is not an address.
 _URL = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
 
@@ -27,6 +28,12 @@ _URL = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
 # (a different account) does not.
 _CANDIDATE = re.compile(r"@([A-Za-z0-9_.-]+)")
 _TRAILING = ".,:;!?)\"'"
+
+
+def strip_quoted_blocks(text: str) -> str:
+    """Remove quoted paragraphs and fenced examples from a decision request."""
+    visible = _BLOCKQUOTE.sub(" ", _FENCED_CODE.sub(" ", text))
+    return _ADDRESSED_QUOTE.sub(" ", visible)
 
 
 def strip_noise(text: str) -> str:

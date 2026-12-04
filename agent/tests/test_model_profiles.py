@@ -5,7 +5,7 @@ import unittest
 from real_agent.config import ConfigError
 from real_agent.control_worker import parse_settings
 from real_agent.deployment import SITE
-from real_agent.site_settings import model_credential_names, opencode_profiles, values
+from real_agent.site_settings import decision_connection, model_credential_names, model_profiles, opencode_profiles, values
 
 
 class OpenCodeModelProfilesTests(unittest.TestCase):
@@ -38,6 +38,20 @@ class OpenCodeModelProfilesTests(unittest.TestCase):
                           "opencode-review-key": "review-key"})
         self.assertIn("LoadCredential=opencode-review-key:", layout["MODEL_CREDENTIAL_UNITS"])
 
+    def test_jev_is_optional_and_only_accepts_a_site_https_endpoint_and_credential_filename(self):
+        self.assertNotIn("jev-api-key", values(self.site)["MODEL_CREDENTIAL_UNITS"])
+        config = {"endpoint": "https://jev.invalid/v1", "model": "jev-fixture", "credential": "site-jev"}
+        self.agent["jev"] = config
+        self.assertNotIn("site-jev", values(self.site)["MODEL_CREDENTIAL_UNITS"])
+        self.assertTrue(values(self.site)["DECISION_CREDENTIAL"].endswith("/credentials/site-jev"))
+        self.assertEqual(decision_connection(self.agent), ({"endpoint": "https://jev.invalid/v1", "model": "jev-fixture",
+                         "protocol": "jev", "credential_id": "task-decision-key"}, "site-jev"))
+        for change in ({"credential": "../site-jev"}, {"endpoint": "http://jev.invalid"},
+                       {"model": ""}, {"api_key": "synthetic"}):
+            self.agent["jev"] = {**config, **change}
+            with self.assertRaises(ValueError):
+                values(self.site)
+
     def test_rejects_undefined_model_profile_and_unrecognised_options(self):
         project = {"path": "lab/project", "remote": "https://gitlab.invalid/lab/project.git"}
         for adapter, name in (("opencode", "missing"), ("text-worker", "review")):
@@ -58,6 +72,20 @@ class OpenCodeModelProfilesTests(unittest.TestCase):
                 self.open_code["profiles"]["invalid"] = overrides
                 with self.assertRaises(ValueError):
                     values(self.site)
+
+    def test_project_auto_preserves_a_legacy_connection_with_that_name(self):
+        project = {"path": "lab/project", "remote": "https://gitlab.invalid/lab/project.git"}
+        self.open_code["profiles"]["auto"] = {"model": "historic-model", "allowed_efforts": ["low"]}
+        values(self.site)
+        def parse(profile, effort):
+            return parse_settings(json.dumps({"projects": {"42": {
+                **project, "model_profile": profile, "reasoning_effort": effort}}}), self.site)
+        self.assertEqual(parse("auto", "low")["projects"]["42"]["model_profile"], "auto")
+        with self.assertRaises(ConfigError):
+            parse("auto", "high")
+        self.assertEqual(parse("Auto", "high")["projects"]["42"]["model_profile"], "Auto")
+        del self.open_code["profiles"]["auto"]
+        self.assertEqual(parse("auto", "high")["projects"]["42"]["model_profile"], "auto")
 
     def test_explicit_project_default_and_named_profile(self):
         project = {"path": "lab/project", "remote": "https://gitlab.invalid/lab/project.git"}
@@ -80,6 +108,28 @@ class OpenCodeModelProfilesTests(unittest.TestCase):
                     candidate["agent"][backend][key] = invalid
                     with self.assertRaisesRegex(ValueError, "endpoint or model|credential filename"):
                         values(candidate)
+
+    def test_claude_named_connections_have_separate_models_credentials_and_project_defaults(self):
+        self.agent["claude_code"] = {
+            "binary": "/opt/fixtures/claude", "endpoint": "https://first.invalid", "model": "first",
+            "vendor": "Lab", "output_tokens": 2048, "default_profile": "second",
+            "profiles": {"second": {"endpoint": "https://second.invalid", "vendor": "DeepSeek", "model": "flash",
+                                    "allowed_efforts": ["low", "high"], "credential": "second-key"}}}
+        project = {"path": "lab/project", "remote": "https://gitlab.invalid/lab/project.git",
+                   "backend": "claude-code", "model_profile": "second", "reasoning_effort": "high"}
+        parsed = parse_settings(json.dumps({"projects": {"1": project}}), self.site)
+        self.assertEqual(parsed["projects"]["1"], project)
+        with self.assertRaises(ConfigError):
+            parse_settings(json.dumps({"projects": {"1": {**project, "reasoning_effort": "max"}}}), self.site)
+        models = model_profiles(self.agent, "claude_code", 9)
+        self.assertEqual(models["second"]["model"], "flash")
+        self.assertEqual(models["second"]["credential_id"], "claude-profile-second-key")
+        self.assertEqual(model_credential_names(self.agent)["claude-profile-second-key"], "second-key")
+        self.assertIn("LoadCredential=claude-profile-second-key:", values(self.site)["MODEL_CREDENTIAL_UNITS"])
+        self.assertNotIn("profile", models["default"])
+        self.agent["claude_code"]["profiles"]["second"]["vendor"] = "https://bad.invalid"
+        with self.assertRaises(ValueError):
+            values(self.site)
 
     def test_named_profile_credential_id_must_fit_the_filesystem(self):
         self.open_code["profiles"]["review"]["credential"] = "k" * (255 - len("opencode-"))

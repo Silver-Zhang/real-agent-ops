@@ -46,7 +46,7 @@ class OpenCodeBackend:
         self.model = model
         self.gitlab_write = gitlab_write
 
-    def launch(self, session):
+    def launch(self, session, *, review_dir=None, session_home=None):
         settings = self.model
         model = {"id": settings["model"], "name": settings["model"],
                  "limit": {"context": settings["context_tokens"], "output": settings["output_tokens"]}}
@@ -71,7 +71,7 @@ class OpenCodeBackend:
                                     "options": options, "models": {"model": model}}},
         }
         credentials = os.environ.get("CREDENTIALS_DIRECTORY")
-        if credentials and (Path(credentials) / "gitlab-mcp-token").is_file():
+        if review_dir is None and credentials and (Path(credentials) / "gitlab-mcp-token").is_file():
             tools = GITLAB_READ_TOOLS + GITLAB_WRITE_TOOLS if self.gitlab_write else GITLAB_READ_TOOLS
             config["mcp"] = {"gitlab": {
                 "type": "remote", "url": os.environ["RA_GITLAB_BASE_URL"] + "/api/v4/mcp", "oauth": False,
@@ -84,12 +84,18 @@ class OpenCodeBackend:
             config["permission"].update({f"gitlab_{tool}": "allow" for tool in tools})
         # Keep project executable config/plugins disabled. Select only the
         # documented rule file and skill directories in this MR explicitly.
-        workspace = Path.cwd()
+        workspace = review_dir or Path.cwd()
         instructions = [str(path) for path in (SHARED / "AGENTS.md", workspace / "AGENTS.md") if path.is_file()]
         skills = [str(path) for path in (SHARED / "skills", workspace / ".opencode/skills") if path.is_dir()]
         config.update(instructions=instructions, skills={"paths": skills})
+        if review_dir is not None:
+            config.update(instructions=[], skills={"paths": []},
+                          permission={"*": "deny", "read": "allow", "glob": "allow", "grep": "allow",
+                                      "external_directory": "deny"})
         argv = [os.environ.get("RA_OPENCODE", "/opt/real-agent/opencode"), "run", "--pure",
                 "--format", "json", "--model", model_id]
+        if review_dir is not None:
+            argv.extend(["--dir", str(review_dir)])
         if effort is not None:
             argv.extend(["--variant", effort])
         if session is not None:
@@ -103,6 +109,8 @@ class OpenCodeBackend:
                "OPENCODE_DISABLE_MODELS_FETCH": "true", "OPENCODE_DISABLE_AUTOUPDATE": "true",
                "OPENCODE_DISABLE_PROJECT_CONFIG": "true"}
         env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] = str(settings["output_tokens"])
+        if session_home is not None:
+            env.update(private_home(session_home))
         if profile:
             data_home = Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share")
             env["XDG_DATA_HOME"] = str(data_home / "real-agent/models" / profile)
@@ -115,7 +123,7 @@ class OpenCodeBackend:
     @staticmethod
     def session_exists(binary, session, env, timeout):
         listing = subprocess.check_output([binary, "session", "list", "--format=json", "--pure"],
-                                          env=env, timeout=timeout)
+                                          env=env, stderr=subprocess.DEVNULL, timeout=timeout)
         return any(item["id"] == session for item in json.loads(listing or b"[]"))
 
     @classmethod
@@ -174,19 +182,23 @@ class TextCommandBackend:
     def __init__(self, name):
         self.executable = Path("/opt/real-agent/adapters") / name
 
-    def launch(self, session):
+    def launch(self, session, *, review_dir=None, session_home=None):
         if self.executable.is_symlink() or not self.executable.is_file() or not os.access(self.executable, os.X_OK):
             raise FileNotFoundError("configured backend executable missing")
-        home = Path.home() / "backends" / self.executable.name
+        home = session_home or (Path.home() / "backends" / self.executable.name)
         home.mkdir(mode=0o700, parents=True, exist_ok=True)
-        env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
-               "XDG_DATA_HOME": str(home / ".local/share"), "XDG_STATE_HOME": str(home / ".local/state"),
-               "XDG_CACHE_HOME": str(home / ".cache")}
+        env = {**os.environ, **private_home(home)}
         return [str(self.executable)], env
 
     @staticmethod
     def response(path, expected_session=None):
         return path.read_bytes().decode().rstrip("\r\n"), None
+
+
+def private_home(home):
+    return {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_DATA_HOME": str(home / ".local/share"), "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_CACHE_HOME": str(home / ".cache")}
 
 
 def native_backend(name, model=None):

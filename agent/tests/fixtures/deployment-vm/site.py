@@ -21,6 +21,8 @@ work_items = []
 lock = threading.Lock()
 parallel_workers = threading.Barrier(2, timeout=35)
 parallel_reply_started = threading.Event()
+review_readers = set()
+review_ready = threading.Condition()
 error = "fixture compiler failed at step 42"
 review_comment = "Fixture reviewer asked for the rollback evidence"
 issue_title = "MCP fixture issue"
@@ -71,7 +73,7 @@ class Site(BaseHTTPRequestHandler):
             iid = int(route.rsplit("/", 1)[1])
             statefile = Path(f"/var/lib/ra-fixture/mr-{iid}.state")
             state = statefile.read_text().strip() if statefile.is_file() else "opened"
-            branch = "topic/publish" if iid == 5 else "main"
+            branch = {5: "topic/publish", 7: "topic/review", 8: "topic/review"}.get(iid, "main")
             tip = subprocess.check_output(["git", "-c", "safe.directory=/opt/fixture.git", "--git-dir=/opt/fixture.git",
                                            "rev-parse", "refs/heads/" + branch], text=True).strip()
             return self.reply({"id": 122 + iid, "iid": iid, "state": state, "source_branch": branch,
@@ -89,6 +91,33 @@ class Site(BaseHTTPRequestHandler):
             return self.reply({})
         self.reply({}, 404)
 
+    def task_decision(self, payload):
+        assert payload["response_format"] == {"type": "json_object"} and "tools" not in payload
+        data = json.loads(payload["messages"][1]["content"])
+        state = data["state"]
+        comment = state["comment"]
+        base = "project" if "恢复默认" in comment else "discussion"
+        decision = {"base": base, "cli": "keep", "model": "keep", "effort": "keep", "auto_effort": "low",
+                    "action": "task", "review_mode": "inline"}
+        action = "task"
+        if comment == "@real-agent 先在脑子里深挖一下，但沿用原来的执行设置。":
+            decision["effort"] = "high"
+        elif comment == "@real-agent 继续":
+            assert state["previous"]["effort"] == "high"
+        if "REVIEW_PAIR_" in comment:
+            action = "review"
+        elif comment == "@real-agent 我同意发布。":
+            action = "confirm_publication"
+        elif "只查 GitLab" in comment or any(marker in comment for marker in (
+                "ACCEPT_MCP_DRY_RUN", "ACCEPT_REVIEW_THREAD", "Create an issue titled",
+                "Read the attached input", "ACCEPT_COMMAND_REPLY")):
+            action = "gitlab"
+        if comment in ("@real-agent 先在脑子里深挖一下，但沿用原来的执行设置。", "@real-agent 继续"):
+            marker = "explicit" if "深挖" in comment else "continuation"
+            with Path("/var/lib/ra-fixture/decision-discussion").open("a") as stream:
+                print(marker, file=stream)
+        return self.reply({"choices": [{"message": {"content": json.dumps({**decision, "action": action})}}]})
+
     def do_POST(self):
         raw = self.rfile.read(int(self.headers["Content-Length"]))
         if self.path == attachment_url + "/uploads":
@@ -104,6 +133,10 @@ class Site(BaseHTTPRequestHandler):
             uploaded_attachment.write_bytes(part.get_payload(decode=True))
             return self.reply({"markdown": f"[result.txt]({reply_attachment})"}, 201)
         payload = json.loads(raw)
+        if self.path == "/chat/completions" and payload.get("model") == "deepseek-flash":
+            if self.headers.get("Authorization") != "Bearer fixture-decision-key":
+                return self.reply({}, 401)
+            return self.task_decision(payload)
         if urlsplit(self.path).path == "/v1/messages" and Path("/fixture/claude").is_file():
             return self.claude_message(payload, raw)
         if self.path == "/api/v4/mcp":
@@ -257,9 +290,12 @@ class Site(BaseHTTPRequestHandler):
         goal = messages[0].get("content", "") if messages and messages[0].get("role") == "user" else ""
         context = {}
         history = []
+        role = None
         if isinstance(goal, str) and goal.startswith("{"):
             prompt = json.loads(goal)
-            goal, context = prompt["current_goal"], prompt.get("gitlab_context", {})
+            role = prompt.get("role")
+            goal = prompt["user_request"] if role else prompt["current_goal"]
+            context = prompt.get("gitlab_context", {})
             history = prompt.get("previous_notes", [])
         goal = str(goal)
         build = "ACCEPT_COMPILE" in goal
@@ -280,7 +316,25 @@ class Site(BaseHTTPRequestHandler):
         keep = "ACCEPT_KEEP" in goal
         write = "Create an issue titled " + issue_title in goal
         lost_title = next((title for title in (lost_issue_title, unconfirmed_issue_title) if title in goal), None)
-        if "ACCEPT_COMMAND_REPLY" in goal:
+        review = re.search(r"REVIEW_PAIR_(128|129)", goal)
+        if role and review and any(t["function"]["name"] == "read" for t in payload.get("tools", [])):
+            observations = [row.get("content") for row in messages if row.get("role") == "tool"]
+            if not observations:
+                reason = "tool_calls"
+                delta["tool_calls"] = [{"index": 0, "id": "read-review-manifest", "type": "function",
+                    "function": {"name": "read", "arguments": json.dumps({"filePath": "manifest.json"})}}]
+            else:
+                assert "review.txt" in str(observations[-1]), observations
+                if role in ("correctness", "tests"):
+                    # All four native reviewers must have read their pinned manifests concurrently.
+                    with review_ready:
+                        review_readers.add((int(review[1]), role))
+                        review_ready.notify_all()
+                        assert review_ready.wait_for(lambda: len(review_readers) == 4, timeout=35), review_readers
+                assert role in ("correctness", "tests", "adjudicator"), role
+                field = "decisions" if role == "adjudicator" else "findings"
+                delta["content"] = json.dumps({field: [], "limitations": []})
+        elif "ACCEPT_COMMAND_REPLY" in goal:
             delta["content"] = "Run the fixture command:\n\n```sh\n/workspace/bin/check --version\n```"
         elif "ACCEPT_CLAUDE_RETURN" in goal and has_tool:
             assert [item["note_id"] for item in history] == [1509, 1510], history

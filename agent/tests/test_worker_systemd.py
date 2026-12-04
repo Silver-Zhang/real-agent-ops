@@ -151,6 +151,16 @@ assert all(int(status[key].strip(), 16) == 0 for key in ("CapEff", "CapPrm", "Ca
 assert status["NoNewPrivs"].strip() == "1"
 assert not Path("/proc/sys").exists()
 if Path("/workspace/fixture-failed-exit").exists():
+    import json
+    import tempfile
+    from real_agent.review_evidence import pinned_repo
+
+    objects = Path("/control/review-objects-note-42")
+    assert {p.name for p in objects.iterdir()} == {"refs.json", "pack"}
+    refs = json.loads((objects / "refs.json").read_text())
+    with tempfile.TemporaryDirectory() as scratch:
+        repo = pinned_repo(Path(scratch), refs, None, objects=objects)
+        assert subprocess.check_output(["git", "-C", str(repo), "show", "HEAD:review.txt"]) == b"pinned"
     raise SystemExit(231)
 if Path("/workspace/second-project-marker").exists():
     print("second Worker running", flush=True)
@@ -527,10 +537,13 @@ subprocess.run([sys.executable, "-c", verify_failed], env=environment, check=Tru
 PILOT_PROBE = """
 import os
 import stat
+import tempfile
 import time
 from pathlib import Path
 from real_agent.deployment import RUNTIME_SOCKET
 from real_agent.runtime_socket import RuntimeClient
+from real_agent.worker_baseline import WorkerBaseline
+from real_agent.workspace import GitRepositoryCache, MergeRequestBaseline
 
 assert (os.getuid(), os.getgid()) == (@CONTROL_UID@, @CONTROL_GID@)
 assert @RPC_GID@ in os.getgroups()
@@ -546,6 +559,20 @@ for _ in range(80):
     time.sleep(.1)
 else:
     raise AssertionError("runtime socket did not start")
+
+# Control's private /tmp and the writable channel are separate mounts. The
+# Worker later reads this pack from its read-only /control under its own UID.
+with tempfile.TemporaryDirectory() as scratch:
+    repo = Path(scratch)
+    cache = GitRepositoryCache(repo / "cache")
+    cache._git(["init", "-q"], cwd=repo)
+    (repo / "review.txt").write_text("pinned")
+    cache._git(["add", "review.txt"], cwd=repo)
+    cache._git(["commit", "-qm", "review source"], cwd=repo)
+    head = cache._rev_parse(repo, "HEAD")
+    mr = MergeRequestBaseline(496, 2, 496, "main", head, base_sha=head, start_sha=head)
+    WorkerBaseline(cache, repo / ".git", mr).publish_review_objects(
+        Path("@CONTROL_STATE@/channels/496/mr-2"), "note-42")
 """
 
 RUNTIME_PROBE = """

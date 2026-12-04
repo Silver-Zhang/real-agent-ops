@@ -35,6 +35,9 @@
 | [worker_execution.py](worker_execution.py) | 启动隔离的 Agent 进程，校验任务的计算和发布请求 |
 | [worker_runner.py](worker_runner.py) | 在 Worker 中同步源码、调用后端并汇报执行结果 |
 | [agent_backend.py](agent_backend.py) | 构造 OpenCode 或文本后端的启动配置并解析输出 |
+| [task_routing.py](task_routing.py)、[auto_selector.py](auto_selector.py) | 判断模型读取当前评论和讨论选型，Control 校验决策后调度 Worker |
+| [workflows.py](workflows.py)、[review_workflow.py](review_workflow.py) | 登记固定流程，在同一个 Worker 内执行 MR 审核与裁决 |
+| [review_delivery.py](review_delivery.py) | 按核验过的差异位置投递行内意见，记录回执后汇总回原讨论 |
 | [sandbox_client.py](sandbox_client.py) | Worker 的任务通道客户端 |
 | [worker_source.py](worker_source.py) | 从 Worker 工作区核验并采集源码与 Git 状态 |
 

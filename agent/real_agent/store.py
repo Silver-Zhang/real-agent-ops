@@ -33,6 +33,17 @@ STATE_NEEDS_REVIEW = "needs_review"
 ACTIVE_STATES = (STATE_QUEUED, STATE_RUNNING, STATE_SENDING)
 MR_CLEANUP_COMPLETE = 2
 
+# Retire source, report text and conversation while keeping the receipts needed
+# after cleanup. json_patch drops the absent fields instead of retaining nulls.
+RETIRED_REVIEW_SQL = "workspace_retired=1 AND json_type(result_json,'$.review_delivery')='object'"
+RETAINED_RESULT_SQL = """NULLIF(json_patch('{}',json_object(
+    'kept_results',json_extract(result_json,'$.kept_results'),
+    'publication',json_extract(result_json,'$.publication'),
+    'task_route',CASE WHEN json_type(result_json,'$.task_route.executed')='true'
+                      THEN json_extract(result_json,'$.task_route') END,
+    'review_receipts',coalesce(json_extract(result_json,'$.review_delivery.receipts'),
+                               json_extract(result_json,'$.review_receipts')))),'{}')"""
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
@@ -467,6 +478,30 @@ class Store:
         finally:
             conn.close()
 
+    def save_review_delivery(self, note_id, progress, *, summary=None, incomplete=False):
+        """Checkpoint inline receipts, atomically switching to the final reply when ready."""
+        with closing(self._connect()) as db:
+            updated = db.execute("""UPDATE tasks SET
+                result_json=json_set(result_json, '$.review_delivery',json(?)),
+                reply_body=coalesce(?,reply_body),
+                send_target=CASE WHEN ? THEN 'needs_review' ELSE send_target END, updated_at=?
+                WHERE note_id=? AND state='sending' AND json_extract(result_json,'$.review_delivery.stage')='inline'""",
+                (json.dumps(progress), summary, incomplete, utc_now(), note_id))
+            if updated.rowcount != 1:
+                raise RuntimeError("review delivery is no longer owned by this sender")
+
+    def claim_review_delivery(self, note_id):
+        """Claim a parked inline journal for readback or continuation by one consumer."""
+        with closing(self._connect()) as db:
+            return db.execute("""UPDATE tasks SET state='sending', updated_at=?
+                WHERE note_id=? AND state='needs_review' AND send_target IS NOT NULL AND reply_note_id IS NULL
+                AND json_extract(result_json,'$.review_delivery.stage')='inline'
+                AND NOT EXISTS (SELECT 1 FROM workspace_cleanup c WHERE c.workspace_key=tasks.workspace_key
+                                AND c.retiring<>?)
+                AND NOT EXISTS (SELECT 1 FROM tasks busy WHERE busy.workspace_key=tasks.workspace_key
+                                AND busy.state IN ('running','sending'))""",
+                (utc_now(), note_id, MR_CLEANUP_COMPLETE)).rowcount == 1
+
     def mark_replied(self, note_id: int, reply_note_id: int | None) -> None:
         conn = self._connect()
         try:
@@ -504,7 +539,9 @@ class Store:
         """Record a permanent refusal with no remote write or pending send."""
         conn = self._connect()
         try:
-            conn.execute("""UPDATE tasks SET state='needs_review', send_target=NULL,
+            conn.execute(f"""UPDATE tasks SET state='needs_review', send_target=NULL,
+                            reply_body=CASE WHEN {RETIRED_REVIEW_SQL} THEN NULL ELSE reply_body END,
+                            result_json=CASE WHEN {RETIRED_REVIEW_SQL} THEN {RETAINED_RESULT_SQL} ELSE result_json END,
                             send_rejected=0, last_error=?, updated_at=?
                             WHERE note_id=? AND state='sending' AND send_target IS NOT NULL""",
                          (error, utc_now(), note_id))
@@ -565,7 +602,9 @@ class Store:
 
             updated = conn.execute(
                 "UPDATE tasks SET state = ?, reply_note_id = ?, send_target = NULL, send_rejected = 0, updated_at = ?, "
-                "finished_at = ?, result_json = COALESCE(?, result_json) "
+                f"finished_at = ?, result_json = CASE WHEN {RETIRED_REVIEW_SQL} "
+                f"THEN {RETAINED_RESULT_SQL} ELSE COALESCE(?,result_json) END, "
+                f"reply_body = CASE WHEN {RETIRED_REVIEW_SQL} THEN NULL ELSE reply_body END "
                 "WHERE note_id = ? AND state = ?",
                 (target, reply_note_id, now, now, result_json, note_id,
                  STATE_NEEDS_REVIEW if reconciled else STATE_SENDING),
@@ -673,6 +712,21 @@ class Store:
 
     # -- context ----------------------------------------------------------
 
+    def discussion_route(self, task):
+        """Use the last actually started route before this MR note, including after cleanup."""
+        if task["noteable_type"] != "MergeRequest" or not task["discussion_id"]:
+            return None
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """SELECT json_extract(result_json,'$.task_route') FROM tasks
+                   WHERE project_id=? AND noteable_type=? AND noteable_iid=? AND discussion_id=?
+                     AND mode=? AND note_id<? AND json_type(result_json,'$.task_route.executed')='true'
+                   ORDER BY note_id DESC LIMIT 1""",
+                (task["project_id"], task["noteable_type"], task["noteable_iid"],
+                 task["discussion_id"], task["mode"], task["note_id"]),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
     def latest_discussion_reply(self, task):
         """Only the latest delivered response can be the subject of an approval."""
         with closing(self._connect()) as conn:
@@ -699,15 +753,25 @@ class Store:
                        (state IN ('failed','sending','needs_review') AND json_extract(result_json, '$.workspace_verified')=1))
                    ORDER BY COALESCE(started_at,finished_at,created_at) DESC, note_id DESC LIMIT 1""",
                 scope).fetchone()
-            turns = conn.execute(
-                """SELECT note_id FROM tasks WHERE project_id=? AND noteable_type=? AND noteable_iid=?
-                   AND COALESCE(json_extract(result_json, '$.history_source'), '') IN ('','gitlab-query','publication')
-                   AND workspace_retired=0 AND context_expired_at IS NULL AND materials_expired_at IS NULL
-                   AND discussion_id=? AND (state='replied' OR (state='simulated' AND ?='dry_run')
-                       OR (state='failed' AND json_extract(result_json, '$.workspace_verified')=1))
-                   ORDER BY COALESCE(started_at,finished_at,created_at) DESC, note_id DESC LIMIT 2""",
-                (*scope, task.discussion_id, task.mode)).fetchall()
-            return tuple(row["note_id"] for row in reversed(turns)), workspace["note_id"] if workspace else None
+            turn_scope = """FROM tasks WHERE project_id=? AND noteable_type=? AND noteable_iid=?
+                         AND COALESCE(json_extract(result_json, '$.history_source'), '') IN ('','gitlab-query','publication')
+                         AND workspace_retired=0 AND context_expired_at IS NULL AND materials_expired_at IS NULL
+                         AND discussion_id=? AND (state='replied' OR (state='simulated' AND ?='dry_run')
+                             OR (state='failed' AND json_extract(result_json, '$.workspace_verified')=1))"""
+            recent = " ORDER BY COALESCE(started_at,finished_at,created_at) DESC, note_id DESC"
+            params = (*scope, task.discussion_id, task.mode)
+            is_review = "coalesce(json_extract(result_json, '$.review_baseline_verified'), 0)=1"
+            turns = conn.execute(f"SELECT note_id, {is_review} AS isolated_review {turn_scope}{recent} LIMIT 2",
+                                 params).fetchall()
+            notes = [row["note_id"] for row in reversed(turns)]
+            if len(turns) == 2 and all(row["isolated_review"] for row in turns):
+                # Carry the ordinary CLI predecessor through consecutive isolated reviews.
+                # The broker still sends only the two latest discussion turns in the prompt.
+                previous = conn.execute(f"SELECT note_id {turn_scope} AND NOT ({is_review}){recent} LIMIT 1",
+                                        params).fetchone()
+                if previous:
+                    notes.insert(0, previous["note_id"])
+            return tuple(notes), workspace["note_id"] if workspace else None
         finally:
             conn.close()
 

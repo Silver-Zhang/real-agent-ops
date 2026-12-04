@@ -31,6 +31,7 @@ retention_calendar = "daily"              # systemd OnCalendar，触发已结束
 backend = "opencode"                      # 默认 Worker 后端；已登记的项目可单独选择已安装的后端
 # 二进制版本、下载地址与校验值由 agent/real_agent/opencode.lock.json 固定，随代码发布。
 [agent.opencode]
+vendor = "DeepSeek"                       # 评论可用的公开供应商名称
 endpoint = "https://api.deepseek.com"     # 兼容 Chat Completions 的 HTTPS 服务地址
 model = "deepseek-flash"                  # 提供方公布的模型标识
 credential = "model-api-key"              # 配置目录下 credentials/ 中的密钥文件名
@@ -38,9 +39,12 @@ context_tokens = 1048576                  # 模型支持的上下文长度（tok
 output_tokens = 393216                    # 单次回复的输出上限（token）
 # provider = "openai-compatible"          # 可选 openai-compatible、openai、anthropic
 # effort = "high"                          # 按对应 provider 和上游模型的支持设置
+# allowed_efforts = ["high"]               # 可列出上游已验证的强度，[] 表示仅用模型原始默认
+# auto_selector_profile = "default"        # 为所有已接单评论指定判断模型配置
 # default_profile = "review"               # 可选站点默认，省略时使用本节配置
 
 # [agent.opencode.profiles.review]
+# vendor = "Anthropic"
 # provider = "anthropic"
 # endpoint = "https://api.anthropic.com/v1"
 # model = "claude-sonnet-4-6"
@@ -50,12 +54,26 @@ output_tokens = 393216                    # 单次回复的输出上限（token�
 # effort = "high"
 
 # [agent.claude_code]
+# vendor = "DeepSeek"
 # binary = "/data/real-agent-compute/build-inputs/claude-2.1.333"
 # endpoint = "https://api.deepseek.com/anthropic"
 # model = "deepseek-flash"
 # credential = "claude-api-key"
 # output_tokens = 32768
 # effort = "high"
+
+# [agent.claude_code.profiles.lab]
+# vendor = "Lab Gateway"
+# endpoint = "https://models.example.invalid/anthropic"
+# model = "lab-review"
+# credential = "lab-review-key"
+# allowed_efforts = ["low", "high"]
+
+# 用 Jev 理解已接单评论时启用本节。credential 是站点 credentials 目录下的文件名。
+# [agent.jev]
+# endpoint = "https://api.typesafe.ai/v1"
+# model = "jev-latest"
+# credential = "jev-api-key"
 
 [compute]
 # 从本机已批准的计算镜像取 RepoDigest；替换镜像时同时核对仓库和摘要。

@@ -26,7 +26,9 @@ from .executor import (
     SupportsCancel,
 )
 from .gitlab import GitLabClient, GitLabError, GitLabReplyRefused, QUICK_ACTION, reply_rejected
+from .review_delivery import ReviewDelivery, review_summary
 from .store import Store, Task
+from .task_presentation import route_footer
 from .workspace import (
     WorkspaceBaselineError,
     WorkspaceConfigError,
@@ -219,30 +221,56 @@ class Worker(threading.Thread):
                                  result=result)
             return
 
-        payload = _result_json(result)
         if self.dry_run or task.mode == "dry_run":
-            self.store.begin_send(task.note_id, result.body)
-            self.store.mark_simulated(task.note_id, result_json=payload)
+            footer = route_footer(result.metadata.get("task_route"))
+            self.store.begin_send(task.note_id, result.body + ("\n\n" + footer if footer else ""))
+            self.store.mark_simulated(task.note_id, result_json=json.dumps(_result_fields(result), ensure_ascii=False))
         else:
             self._deliver(task, result.body, "replied", result)
         if self.on_task_done and (self.store.get_task(task.note_id).state in ("replied", "simulated")):
             self.on_task_done(task, result)
 
     def _deliver(self, task, body, target, result, error=None):
-        if (task.noteable_type == "MergeRequest" and result is not None
-                and result.metadata.get("workspace_verified") is True and result.artifacts.commit_sha):
-            body += f"\n\n本次 MR 基线提交 `{result.artifacts.commit_sha}`"
+        metadata = result.metadata if result else {}
+        verified = metadata.get("workspace_verified") is True or metadata.get("review_baseline_verified") is True
+        payload = _result_fields(result) if result else None
+        report = metadata.get("mr_review")
+        if (task.noteable_type == "MergeRequest" and target == "replied" and isinstance(report, dict)
+                and report.get("workflow") == "mr_review" and report.get("version") == 1
+                and report.get("status") in ("complete", "partial")):
+            refs = report.get("diff_refs") or {}
+            if (verified and isinstance(refs, dict) and result.artifacts.commit_sha
+                    and result.artifacts.commit_sha == refs.get("head_sha")):
+                payload["review_delivery"] = {"stage": "inline", "attempted": False, "receipts": [],
+                                              "summary_only": metadata.get("review_summary_only", True)}
+            else:
+                target = "needs_review"
+                body += "\n\n行内投递未完成。审查记录与已核实的 MR 提交不一致。"
         if self.reply_worker is not None and task.api_noteable == "merge_requests" and QUICK_ACTION.search(body):
             # Block prefixes pass GitLab's raw-text check without changing fenced code.
             body = "\n".join(f"> {line}" if line else ">" for line in body.split("\n"))
+        footer = route_footer(metadata.get("task_route"))
+        if footer:
+            body += "\n\n" + footer
+        if task.noteable_type == "MergeRequest" and verified and result.artifacts.commit_sha:
+            body += f"\n\n本次 MR 基线提交 `{result.artifacts.commit_sha}`"
         # The marker is part of the persisted POST. It distinguishes repeated
         # identical answers in the same GitLab discussion after a lost receipt.
         outgoing = f"{body}\n\n<!-- real-agent:note-{task.note_id} -->"
+        if isinstance(report, dict) and "review_delivery" not in payload:
+            # Summary-only reviews also need their original-thread receipt after MR cleanup.
+            payload["review_delivery"] = {"stage": "summary", "receipts": []}
+            outgoing = review_summary(outgoing, payload)
         if self.store.begin_send(task.note_id, outgoing, target=target,
-                                 result_json=_result_json(result) if result else None, error=error):
+                                 result_json=json.dumps(payload, ensure_ascii=False) if payload else None, error=error):
             self._send_prepared(self.store.get_task(task.note_id))
 
     def _send_prepared(self, task):
+        if _inline_pending(task):
+            delivery = ReviewDelivery(self.store, self.gitlab, self.reply_worker, self.stop_event)
+            task = delivery.prepare_summary(task)
+            if task is None:
+                return
         try:
             reply_id = self._post_reply(task, task.reply_body)
             if type(reply_id) is not int or reply_id <= 0:
@@ -264,6 +292,10 @@ class Worker(threading.Thread):
 
     def reconcile_deliveries(self):
         for task in self.store.pending_deliveries():
+            if _inline_pending(task):
+                if self.store.claim_review_delivery(task.note_id):
+                    self._send_prepared(self.store.get_task(task.note_id))
+                continue
             try:
                 receipt = self.gitlab.confirmed_reply(task, task.reply_body)
             except Exception:
@@ -324,7 +356,7 @@ class Worker(threading.Thread):
     def _finish_failure(self, task, error, *, target, result=None):
         if self.dry_run or task.mode == "dry_run":
             save = self.store.mark_needs_review if target == "needs_review" else self.store.fail
-            save(task.note_id, error, result_json=_result_json(result) if result else None)
+            save(task.note_id, error, result_json=json.dumps(_result_fields(result), ensure_ascii=False) if result else None)
             return
         # Only publish reply text explicitly recovered and verified by the Worker.
         reasons = {
@@ -332,6 +364,8 @@ class Worker(threading.Thread):
             "backend_not_authorized": "所选执行后端未在本项目启用。",
             "baseline_changed": "MR 基线已变化，已保留原工作区。",
             "baseline_unverified": "当前 MR 源提交未经确认。",
+            "review_objects_unavailable": "未能准备已核实版本的审查材料，Worker 尚未启动。",
+            "review_object_storage": "Control 可用存储不足，未能准备本次审查的 Git 对象。",
             "workspace_changed": "当前源码与上次核实的记录不同，已保留现场。",
             "workspace_predecessor_mismatch": "工作区与上次确认的任务不一致。",
             "prior_evidence_unverified": "前序任务的证据无法核实。",
@@ -344,6 +378,8 @@ class Worker(threading.Thread):
             source_project = result.metadata.get("source_project_id")
             if type(source_project) is int and source_project > 0:
                 reason = f"Agent 账户无法读取 GitLab 源项目 {source_project}，请核实仓库读取权限和项目是否仍存在。"
+        if result and result.metadata.get("route_error"):
+            reason = result.metadata["route_error"]
         partial = ""
         if target == "failed" and result and result.metadata.get("reply_incomplete"):
             reason = "Agent 未生成完整回复。"
@@ -379,8 +415,15 @@ def _with_duration(result: ExecutionResult, elapsed_ms: int) -> ExecutionResult:
     )
 
 
-def _result_json(result: ExecutionResult) -> str:
+def _inline_pending(task):
+    return (json.loads(task.result_json or "{}").get("review_delivery") or {}).get("stage") == "inline"
+
+
+def _result_fields(result: ExecutionResult) -> dict:
     value = result.as_dict()
+    for key in ("task_route", "route_error", "mr_review", "review_baseline_verified"):
+        if key in result.metadata:
+            value[key] = result.metadata[key]
     if result.metadata.get("history_source") in ("gitlab-query", "publication"):
         value["history_source"] = result.metadata["history_source"]
     if result.metadata.get("publication_proposal"):
@@ -391,4 +434,4 @@ def _result_json(result: ExecutionResult) -> str:
         value["publication"] = result.metadata["publication"]
     if result.metadata.get("workspace_verified"):
         value["workspace_verified"] = True
-    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return value

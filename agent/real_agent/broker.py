@@ -19,12 +19,13 @@ from .deployment import SITE
 from .executor import ExecutionArtifacts, ExecutionContext, ExecutionResult, ExecutionStatus
 from . import evidence
 from .gitlab import GitLabError
+from .task_routing import RouteError
 from .job_tools import recover_edits
 from .local_runtime import TERMINAL, _write_json
 from .publication import Publication, PublicationRefused, confirm_interrupted, confirms_publication, publish
 from .storage import TASK_START_RESERVE_BYTES, StorageBudget, StorageExceeded, available_storage
 from .store import Store, Task
-from .worker_baseline import WorkerBaseline
+from .worker_baseline import WorkerBaseline, retire_review_objects
 from .workspace import (GitRepositoryCache, MergeRequestBaseline, WorkspaceBaselineError,
                         WorkspaceGitError, WorkspaceIdentity, WorkspaceManager)
 
@@ -74,7 +75,7 @@ class TaskManager:
     def __init__(self, root, projects, runtime_client, executor_factory, *, worker_workspace=True, agent_commit=None,
                  max_workers=SITE["resources"]["worker_policy"]["max_workers"],
                  max_timeout=SITE["resources"]["worker_policy"]["executor_timeout_seconds"], launcher=None, gitlab=None,
-                 repo_cache_root=None, task_store=None, bot_username=SITE["gitlab"]["bot_username"]):
+                 repo_cache_root=None, task_store=None, bot_username=SITE["gitlab"]["bot_username"], task_router=None):
         self.root, self.projects, self.client, self.factory = Path(root), projects, runtime_client, executor_factory
         self.agent_commit = agent_commit
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -92,6 +93,7 @@ class TaskManager:
         self.max_timeout = max_timeout
         self.launcher, self.gitlab = launcher, gitlab
         self.task_store = task_store
+        self.task_router = task_router
         self.bot_username = bot_username
         self.blocked_workspaces = set()
         self.poisoned = False
@@ -159,6 +161,10 @@ class TaskManager:
                         key = f"{identity.project_id}-mr-{identity.iid}"
                         try:
                             self.launcher.stop(key)
+                            marker = json.loads((path.parent / "EXECUTION-REVIEW.json").read_text())
+                            if isinstance(marker, dict) and marker.get("review_objects") == path.parent.name:
+                                control = self.launcher.paths(key)[0]
+                                retire_review_objects(control, path.parent.name)
                         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                             logging.getLogger(__name__).warning("Could not confirm interrupted Worker stop for %s: %s",
                                                                 key, exc)
@@ -399,6 +405,11 @@ class TaskManager:
         if state["status"] not in ("completed", "interrupted", "cleanup_blocked"):
             raise ValueError("artifact not finalized")
         manifest, patch = self.verify_artifact(self.directory(note_id), state)
+        if state.get("query_logs") or state.get("publication_approval"):
+            if member is not None:
+                raise ValueError("task has no source artifact")
+            return {"workspace": identity.key, "snapshot": None, "patch": None, "manifest": None, "evidence": None,
+                    "query_logs": state.get("query_logs"), "scope": "task without a source checkout"}
         if member is not None:
             if member not in ("source.tar", "changes.patch", "evidence.json") or type(offset) is not int or offset < 0:
                 raise ValueError("invalid evidence cursor")
@@ -521,16 +532,52 @@ class TaskManager:
                 state["source_profile"] = profile
             _write_json(directory / "state.json", state)
             active = self.active_tasks[task["note_id"]] = ActiveTask(identity.key)
-        if (self.repo_cache is not None and self.task_store is not None and self.gitlab is not None
-                and task["mode"] == "live" and confirms_publication(task["body"], self.bot_username)):
+        admitted = time.monotonic()
+        route = None
+        if self.task_router is not None:
+            try:
+                previous_route = self.task_store.discussion_route(task) if self.task_store else None
+                route = self.task_router.select(
+                    project, task["body"], previous_route,
+                    merge_request=identity.noteable_type == "MergeRequest", closed=baseline.closed,
+                    has_history=bool(request.get("prior", {}).get("discussion_notes")),
+                    timeout=min(10, (timeout - 1) / 4) if timeout else 10,
+                )
+                if active.canceling.is_set():
+                    raise RouteError("任务在分流期间已取消。")
+                authorization = (self.repo_cache is not None and self.task_store is not None
+                                 and self.gitlab is not None and task["mode"] == "live"
+                                 and confirms_publication(task["body"], self.bot_username))
+                if route.action == "confirm_publication" and not authorization:
+                    raise RouteError("请原发起人在原讨论单独点名 Agent 并回复同意发布。")
+                state["task_action"] = "confirm_publication" if authorization else route.action
+            except Exception as exc:
+                message = str(exc) if isinstance(exc, RouteError) else "任务分流初始化失败。请重新发起任务。"
+                if not isinstance(exc, RouteError):
+                    logging.getLogger(__name__).warning("Task routing could not start: %s", type(exc).__name__)
+                result = encode_result(ExecutionResult(
+                    status=ExecutionStatus.CANCELED if active.canceling.is_set() else ExecutionStatus.FAILED,
+                    error="task route unavailable",
+                    metadata={"admission_reason": "task_route_unavailable", "route_error": message}))
+                with self.lock:
+                    _write_json(directory / "state.json", {**state, "status": "completed", "result": result})
+                    del self.active_tasks[task["note_id"]]
+                return result
+        if state.get("task_action") == "confirm_publication":
             return self.approve_publication(active, baseline, directory, task, state)
         result = ExecutionResult(status=ExecutionStatus.FAILED, error="broker preparation failed")
-        query_only = self.repo_cache is not None and baseline.without_checkout(task["body"])
-        admitted = time.monotonic()
+        workflow = route.workflow if route and self.repo_cache is not None else None
+        query_only = self.repo_cache is not None and (workflow is not None or baseline.closed
+                                                      or bool(route and route.action in ("gitlab", "catalog")))
         source = self.manager
         workspace = None
         try:
-            if query_only:
+            if workflow:
+                # Verify open MRs against the usual source. A closed MR may only
+                # retain the target project's MR head ref after source deletion.
+                source = WorkerBaseline.prepare(self.repo_cache, identity, baseline, project["remote"],
+                                                review_mr_ref=baseline.closed)
+            elif query_only:
                 source = WorkerBaseline(self.repo_cache, self.repo_cache.repo_path(baseline.cache_project_id), baseline)
             elif self.repo_cache is not None:
                 source = WorkerBaseline.prepare(self.repo_cache, identity, baseline, project["remote"])
@@ -583,14 +630,22 @@ class TaskManager:
                             continue
                     history.append({"note_id": original["note_id"], "goal": original["body"].encode()[:4096].decode("utf-8", "ignore"),
                                     "response": outcome["body"].encode()[:4096].decode("utf-8", "ignore")})
+                    if previous.get("query_logs") and outcome.get("metadata", {}).get("review_baseline_verified"):
+                        continue  # Fresh review role sessions never replace the ordinary discussion CLI.
                     session = {"note": original["note_id"], "previous_adapter": outcome.get("metadata", {}).get("adapter"),
                                "session": outcome.get("executor_session_id")}
+                    if route and outcome.get("metadata", {}).get("session_binding") != route.first["binding"]:
+                        session = None
             if unavailable:
                 history_budget = timeout - (time.monotonic() - admitted) if timeout else 3
                 published = self.published_history(task, unavailable, history_budget)
                 by_note = {item["note_id"]: item for item in history + published}
                 history = [by_note[note] for note in prior["discussion_notes"] if note in by_note]
             envelope = {"previous_notes": history[-2:], "current_goal": task["body"], "discussion_session": session}
+            if query_only:
+                envelope["query_only"] = True
+            if workflow:
+                envelope["workflow"] = workflow
             if unavailable and any(note not in by_note for note in unavailable):
                 envelope["discussion_history_incomplete"] = True
             if reinitialized:
@@ -605,13 +660,15 @@ class TaskManager:
             context = ExecutionContext(task=context_task, session=None, workspace=workspace,
                                        turn=1, timeout_seconds=request["timeout"], started_monotonic=admitted)
             with self.lock:
-                active.executor = self.factory(source, self.jobs)
+                active.executor = self.factory(source, self.jobs, route) if route else self.factory(source, self.jobs)
                 if active.canceling.is_set():
                     raise ValueError("canceled before sandbox admission")
                 state["status"] = "running"
                 _write_json(directory / "state.json", state)
             _write_json(directory / "BROKER-REVIEW.json", {"reason": "executor outcome/cleanup not confirmed"})
             result = active.executor.execute(context)
+            if workflow:
+                result = replace(result, metadata={**result.metadata, "review_summary_only": route.action == "review_summary"})
             with self.lock:
                 if not result.metadata.get("cleanup_blocked") and not active.cleanup_uncertain:
                     (directory / "BROKER-REVIEW.json").unlink()
@@ -636,6 +693,8 @@ class TaskManager:
                 if query_only:
                     if result.status is ExecutionStatus.SUCCEEDED:
                         state["query_logs"] = query_logs(directory)
+                        if workflow and result.metadata.get("mr_review"):
+                            result.metadata["review_baseline_verified"] = True
                     result = replace(result, executor_session_id=None, metadata={**result.metadata,
                                      "history_source": "gitlab-query"})
                 elif self.repo_cache is not None and source is None:

@@ -76,13 +76,18 @@ def remaining(deadline):
 
 
 def run_agent(spec, deadline):
+    if spec.get("workflow"):
+        from .workflows import REGISTERED
+        outcome = REGISTERED[spec["workflow"]].run(spec, deadline, report)
+        print(json.dumps(outcome, ensure_ascii=False, separators=(",", ":")), flush=True)
+        return 0, False
     name = spec["adapter"]
     backend = backend_for(name, spec.get("model"), gitlab_write=spec.get("gitlab_write") is True)
     continuation = spec.get("continuation") or {}
     session = continuation.get("session") if continuation.get("previous_adapter") == name else None
     history = spec.get("previous_notes") or []
     context = {key: spec[key] for key in ("gitlab_context", "merge_request", "workspace_update",
-                                        "discussion_history_incomplete")
+                                        "discussion_history_incomplete", "routing_catalog")
                if key in spec}
     remaining(deadline)
     argv, env = backend.launch(session)
@@ -93,8 +98,8 @@ def run_agent(spec, deadline):
         context["session_restarted"] = "The native session is missing. Use the available discussion history."
     prompt = json.dumps({**context, "previous_notes": history, "current_goal": spec["goal"]},
                         ensure_ascii=False) if history or context else spec["goal"]
-    report("AGENT_STARTED", backend=name, resumed=session is not None)
     with subprocess.Popen(argv, stdin=subprocess.PIPE, env=env) as child:
+        report("AGENT_STARTED", backend=name, resumed=session is not None)
         timed_out = False
         try:
             child.communicate(input=prompt.encode(), timeout=remaining(deadline))
@@ -110,11 +115,14 @@ def run_agent(spec, deadline):
 
 def sync_baseline(control, spec, deadline):
     """Import a confirmed seed while preserving earlier commits and local files."""
+    # Reserve the runner's bounded startup log for its own events. A checkout
+    # or stash can print a warning for every path before the CLI is launched.
     def git(*args, check=True):
         return subprocess.run(["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null",
                                "-c", "core.fsmonitor=false", "-c", "pack.threads=1",
                                "-c", "submodule.recurse=false", *args],
-                              check=check, stdout=subprocess.PIPE, text=True, timeout=remaining(deadline))
+                              check=check, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, timeout=remaining(deadline))
 
     base = spec["base"]
     use_bundle = True
@@ -125,7 +133,7 @@ def sync_baseline(control, spec, deadline):
         shared.mkdir(parents=True, exist_ok=True)
         # The trusted manager may insert immutable packs into this one directory.
         subprocess.run(["/usr/bin/setfacl", "-m", f"u:{spec['object_owner']}:rwx", str(shared)],
-                       check=True, timeout=remaining(deadline))
+                       check=True, stderr=subprocess.DEVNULL, timeout=remaining(deadline))
         installed = call({"kind": "install-objects"})
         use_bundle = installed.get("bundle") is True
         if not use_bundle:
@@ -207,7 +215,7 @@ def main():
             if initialize:
                 if any(Path.cwd().iterdir()):
                     raise ValueError("new Worker workspace is not empty")
-                subprocess.run(["git", "init", "-q"], check=True)
+                subprocess.run(["git", "init", "-q"], check=True, stderr=subprocess.DEVNULL, timeout=remaining(deadline))
             elif git_dir.is_symlink() or not git_dir.is_dir():
                 raise ValueError("existing Worker repository is missing")
             report("GIT_INITIALIZED", reused=not initialize)
@@ -216,7 +224,8 @@ def main():
                 sync_baseline(control, spec, deadline)
             else:
                 subprocess.run(["git", "--no-replace-objects", "--git-dir=.git", "merge-base",
-                                "--is-ancestor", spec["base"], "HEAD"], check=True)
+                                "--is-ancestor", spec["base"], "HEAD"], check=True,
+                               stderr=subprocess.DEVNULL, timeout=remaining(deadline))
             report("BASELINE_VERIFIED", source="seed" if initialize or "advance" in spec else "verified_ancestor")
         stage = "cli"
         returncode, timed_out = run_agent(spec, deadline)
