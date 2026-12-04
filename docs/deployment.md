@@ -15,6 +15,19 @@ sudo python3 -B "$release/tools/show_config.py"
 
 报告中的 `release_commit` 是当前 Control 发布提交，`backends` 显示 CLI 的锁定版本与摘要。旧版可通过 `cat "$release/RELEASE_COMMIT"` 核对发布提交。CLI 升级更改对应锁文件，以同一候选归档验收和切换。站点配置一并随发布生成快照，准备好模型配置和凭据后再首次暂存该提交。 [后端版本锁与配置](agent-configuration.md#升级-cli-和增加后端)
 
+### Server 29 模型配置
+
+使用 [Server 29 模型配置](../agent/deploy/sites/server29/agent.toml) 管理默认 CLI、供应商、可选模型、默认强度和判断模型。按现有 MR 流程发布。Server 29 上的 `/etc/real-agent-platform/deployment.toml` 继续提供账号、目录、网络和资源设置，其旧 `[agent]` 供旧发布和旧版工具兼容。受管发布以归档中的整段 `[agent]` 为准。其他站点没有对应配置文件时，沿用各自的宿主配置。
+
+预检使用目标归档的模型配置，核对宿主 `credentials/` 中的文件及权限。部署把站点模型配置原样装入发布目录，校验内容与归档一致，输出 SHA-256。运行中的 Control 从同一版本读取它。回退会恢复所选发布的配置，保留现役和回退版引用的凭据文件。启用这套流程前，从候选归档同步宿主的 `real-agent-deploy` 和 `site_settings.py`，然后走现有预检。[宿主工具与预览](#预览变更)
+
+核对 Server 29 实际安装的文件摘要。
+
+```bash
+release=$(systemctl show real-agent-control.service -p WorkingDirectory --value)
+sha256sum "$release/deploy/sites/server29/agent.toml"
+```
+
 ## Server 29 自动发布
 
 项目的 `main` 仅通过 MR 更新，并要求流水线成功。默认分支的受保护 Runner 通过回归和演练后，把同一流水线的 `release-archive` 交给 `deploy-production`。部署作业和 CI VM 上的测试串行执行。

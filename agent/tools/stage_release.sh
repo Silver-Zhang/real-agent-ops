@@ -25,7 +25,7 @@ done
 [[ $(sha256sum < "$archive" | cut -d ' ' -f 1) == "$digest" ]] || die "archive checksum mismatch"
 [[ $(git get-tar-commit-id < "$archive") == "$commit" ]] || die "unexpected Git provenance"
 profile=${RA_SITE_PROFILE:-}
-layout=$(tar -xOf "$archive" agent/real_agent/site_settings.py | python3 - "$profile" shell)
+layout=$(tar -xOf "$archive" agent/real_agent/site_settings.py | python3 - "$profile" shell "$archive")
 eval "$layout"
 root=$RELEASE_HOME
 release=$RELEASES/$commit
@@ -48,7 +48,12 @@ cp -R "$stage/agent/tools" "$stage/product/"
 cp -R "$stage/agent/deploy" "$stage/product/"
 deploy=$stage/product/deploy
 active_profile=$stage/product/deployment.toml
-install -m 0444 -- "$PROFILE" "$active_profile"
+if [[ -f $deploy/sites/$SITE_HOSTNAME/agent.toml ]]; then
+    { printf 'managed_agent = true\n'; cat -- "$PROFILE"; } > "$active_profile"
+    chmod 0444 "$active_profile"
+else
+    install -m 0444 -- "$PROFILE" "$active_profile"
+fi
 render() {
     python3 "$stage/agent/real_agent/site_settings.py" "$active_profile" render "$commit" "$1"
 }
