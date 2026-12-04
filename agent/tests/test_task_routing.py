@@ -171,7 +171,8 @@ class TaskRoutingTests(unittest.TestCase):
         seen = []
         def decide(_selector, state, questions, _timeout):
             seen.append(state)
-            self.assertEqual(set(questions["cli"]["criteria"]), {"keep", "project", "unavailable", "text-cli"})
+            self.assertEqual(set(questions["cli"]["criteria"]),
+                             {"keep", "project", "unavailable", "text-cli", "opencode", "claude-code"})
             return decision_for(action="gitlab")
         plan = TaskRouter(cfg, decide=decide).select({}, "@real-agent Which pipeline ran?")
         self.assertEqual(plan.action, "gitlab")
@@ -326,6 +327,35 @@ class TaskRoutingTests(unittest.TestCase):
 
 
 class BrokerRoutingTests(PipelineFixture):
+    def test_explicit_claude_on_opencode_only_site_reports_unavailable_without_starting_worker(self):
+        comment = "@real-agent 使用claude code，默认模型。xhigh强度。重新回答一遍"
+        cfg = settings()
+        del cfg["backends"]["claude-code"]
+        cfg["backends"]["opencode"]["model"]["allowed_efforts"].append("xhigh")
+
+        def decide(_selector, state, questions, _timeout):
+            self.assertEqual(state["comment"], comment)
+            if "claude-code" not in questions["cli"]["criteria"]:
+                return decision_for(effort="xhigh")
+            return decision_for(cli="claude-code", model="unavailable", effort="xhigh")
+
+        engine = Mock()
+        engine.execute.return_value = ExecutionResult(body="unexpected fallback")
+        factory = Mock(return_value=engine)
+        broker = self.broker(factory)
+        selector = Mock(side_effect=decide)
+        broker.task_router = TaskRouter(cfg, decide=selector)
+        request = self.request()
+        request["task"]["body"] = comment
+
+        result = broker.execute(request)
+        factory.assert_not_called()
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["metadata"]["route_error"], "你指定的 Claude Code 在当前站点不可用。")
+        self.assertEqual(broker.execute(request), result)
+        selector.assert_called_once()
+        self.assertFalse(broker.active_tasks)
+
     def test_discussion_selection_preserves_native_session_and_classifies_a_duplicate_once(self):
         contexts = []
         calls = []
