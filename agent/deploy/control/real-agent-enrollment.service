@@ -1,0 +1,12 @@
+[Unit]
+Description=Enroll REAL Agent in invited personal GitLab projects
+
+[Service]
+Type=oneshot
+# Use the active release, including after a deployment or rollback.
+ExecStart=:/bin/sh -ec '\
+    release=$(/usr/bin/systemctl show real-agent-control.service -p WorkingDirectory --value); \
+    [ -n "$release" ] && [ -f "$release/units/real-agent-enrollment.service" ] || exit 0; \
+    exec /usr/bin/python3 -I -B "$release/tools/onboard_projects.py" --discover --apply'
+NoNewPrivileges=yes
+ProtectHome=yes
