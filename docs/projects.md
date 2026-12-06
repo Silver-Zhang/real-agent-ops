@@ -1,8 +1,33 @@
 # 项目接入与配置
 
-项目所有者或组负责人确定开放的 MR 范围和成员权限，由 Agent 主机管理员执行接入。
+个人项目支持由项目负责人在 GitLab 网页自行开通。群组项目和需要指定 MR 范围的项目沿用管理员接入。
 
-## 接入一个项目
+## 自助开通个人项目
+
+打开个人项目的 **管理 → 成员 → 邀请成员**，将 `@real-agent` 直接邀请为 **Developer**。启用自助接入的站点每五分钟检查一次邀请，复用或创建评论 Webhook，并在 Control 空闲时批量登记。开通后，项目中 Developer 及以上成员可在任意 MR 评论里手动 `@real-agent`。跨 fork 的工作区授权按项目设置。
+
+### 站点首次启用
+
+1. 在站点 `<config_dir>/credentials/gitlab-enrollment-token` 准备独立的 GitLab 管理凭据。文件由 root 持有，权限为 `0600`。凭据要能读取和创建参与项目的 Webhook，包括私有仓库。发现项目、核对直接成员资格和读源码使用 Control 的 Agent 身份。
+2. 从现役发布运行只读预览，确认当前直接邀请、站点项目限制和计划使用的 Webhook。首次预览会列出符合条件的历史邀请，启用前确认这批项目的范围。
+
+   ```bash
+   release=$(systemctl show real-agent-control.service -p WorkingDirectory --value)
+   sudo python3 -I -B "$release/tools/onboard_projects.py" --discover --dry-run
+   ```
+
+3. 安装现役发布中的两个 unit，启用定时接入。unit 每次读取当前发布目录，后续升级沿用同一个定时器。
+
+   ```bash
+   sudo install -m 0644 "$release/units/real-agent-enrollment.service" \
+     "$release/units/real-agent-enrollment.timer" /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now real-agent-enrollment.timer
+   ```
+
+4. 用一个新邀请的个人项目验收真实 MR 评论。用 `journalctl -u real-agent-enrollment.service` 查看接入结果。Control 忙时下一轮重试。若切换到早于自助接入的版本，定时器会跳过接入。已完成项目的撤回见[撤回项目接入](#撤回项目接入)。
+
+## 管理员接入
 
 1. 确认项目完整路径、要开放的 MR，以及同项目和跨 fork 的范围。确认机器人可读取该项目、核对成员权限并在原讨论回复。
 2. 对需要开放**全部 MR**、允许 **Developer 及以上成员**发起任务的项目，可在 Agent 主机执行下面的接入预览。用实际项目首页地址替换示例。程序从站点 `deployment.toml` 读取 Webhook 地址，并提示从终端无回显输入具备权限的 GitLab API 凭据。

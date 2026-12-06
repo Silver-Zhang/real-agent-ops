@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Preview or apply REAL Agent enrollment for explicit GitLab project links."""
+"""Enroll explicit GitLab projects or discover direct Developer invitations."""
 
 import argparse
 from contextlib import closing, nullcontext
@@ -24,16 +24,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from real_agent.config import Config, ConfigError
 from real_agent.control_worker import parse_settings, read_settings
 from real_agent.deployment import CONTROL_UID
-from real_agent.gitlab import DEVELOPER_ACCESS, GitLabClient, GitLabError, urllib_transport
-if __package__:
-    from .deploy_agent import DeploymentError, SITE_PROFILE, read_site
-else:
-    from deploy_agent import DeploymentError, SITE_PROFILE, read_site
+from real_agent.gitlab import DEVELOPER_ACCESS, GitLabClient, GitLabError, member_has_role, urllib_transport
+from tools.deploy_agent import Deployment, DeploymentError, SITE_PROFILE, check_credential, read_site
 
 
 CONTROL = "real-agent-control.service"
-HOOKS_PER_PAGE = 100  # GitLab REST pagination maximum.
+PER_PAGE = 100  # GitLab REST pagination maximum.
 MAX_HOOK_PAGES = 100  # Bound work when a project has an unexpectedly large hook registry.
+OPERATOR_CREDENTIAL = "gitlab-enrollment-token"
+PROJECT_ERRORS = (ValueError, GitLabError, OSError, subprocess.CalledProcessError)
 
 
 def project_path(link, gitlab):
@@ -69,9 +68,9 @@ class GitLab:
         route = f"/projects/{project}/hooks"
         matches = []
         for page in range(1, MAX_HOOK_PAGES + 1):
-            rows = self.request(route, query={"page": page, "per_page": HOOKS_PER_PAGE})
+            rows = self.request(route, query={"page": page, "per_page": PER_PAGE})
             matches.extend(hook for hook in rows if hook["url"] == callback)
-            if len(rows) < HOOKS_PER_PAGE:
+            if len(rows) < PER_PAGE:
                 break
         else:
             raise ValueError(f"project {project} hook pagination did not finish")
@@ -86,6 +85,24 @@ class GitLab:
         return GitLabClient(self.base, self.token, timeout=self.timeout, transport=self.transport).project_member_has_role(
             project, bot, minimum=DEVELOPER_ACCESS)
 
+    def has_developer_invitation(self, project, bot):
+        member = self.request(f"/projects/{project}/members/{bot}", missing=True)
+        return bool(member and member.get("access_level") == DEVELOPER_ACCESS
+                    and member_has_role(member, bot, DEVELOPER_ACCESS))
+
+    def developer_projects(self):
+        after = 0
+        while True:
+            rows = self.request("/projects", query={"membership": "true", "min_access_level": DEVELOPER_ACCESS,
+                                "archived": "false", "pagination": "keyset", "order_by": "id", "sort": "asc",
+                                "per_page": PER_PAGE, "id_after": after})
+            yield from rows
+            if len(rows) < PER_PAGE:
+                return
+            if rows[-1]["id"] <= after:
+                raise ValueError("GitLab project pagination did not advance")
+            after = rows[-1]["id"]
+
 
 @dataclass(frozen=True)
 class Enrollment:
@@ -96,6 +113,35 @@ class Enrollment:
     developer_needed: bool
 
 
+def project_entry(project, requested, existing, reader, allowed_projects, *, allow_forks):
+    key = str(project["id"])
+    path = project["path_with_namespace"]
+    namespace = project["namespace"]
+    if (path.casefold() != requested.casefold() or namespace["full_path"] != path.rpartition("/")[0]
+            or namespace["kind"] not in {"user", "group"} or project["archived"]
+            or project.get("merge_requests_access_level") == "disabled"):
+        raise ValueError(f"project link is redirected, archived, or has no MR access: {requested}")
+    if allowed_projects and key not in allowed_projects and path not in allowed_projects:
+        raise ValueError(f"add {path} ({key}) to control.allowed_projects before enrollment")
+    remote = reader.base + "/" + path + ".git"
+    if project["http_url_to_repo"] != remote:
+        raise ValueError(f"unexpected clone URL for {path}")
+
+    if existing is None:
+        entry = {"path": path, "remote": remote, "allow_forks": allow_forks}
+        if project.get("default_branch") and reader.request(
+                f"/projects/{key}/repository/files/.gitmodules", method="HEAD",
+                missing=True, query={"ref": project["default_branch"]}):
+            entry["source_profile"] = "large-review"
+    else:
+        if (existing["path"], existing["remote"]) != (path, remote):
+            raise ValueError(f"registered project identity differs for {path} ({key})")
+        entry = dict(existing)
+    entry["allow_developer_members"] = True
+    entry.pop("merge_requests", None)
+    return entry
+
+
 def plan_projects(links, settings, operator, bot, callback, allowed_projects):
     candidate = deepcopy(settings)
     entries = candidate["projects"]
@@ -104,49 +150,61 @@ def plan_projects(links, settings, operator, bot, callback, allowed_projects):
         requested = project_path(link, operator.base)
         project = operator.request("/projects/" + quote(requested, safe=""))
         project_id = project["id"]
-        path = project["path_with_namespace"]
-        namespace = project["namespace"]
-        category = namespace["kind"]
-        if (path.casefold() != requested.casefold() or namespace["full_path"] != path.rpartition("/")[0]
-                or category not in {"user", "group"} or project["archived"]
-                or project.get("merge_requests_access_level") == "disabled"):
-            raise ValueError(f"project link is redirected, archived, or has no MR access: {requested}")
+        key = str(project_id)
+        entry = project_entry(project, requested, entries.get(key), operator,
+                              allowed_projects, allow_forks=True)
         if project_id in plans:
             continue
-        key = str(project_id)
-        if allowed_projects and key not in allowed_projects and path not in allowed_projects:
-            raise ValueError(f"add {path} ({key}) to control.allowed_projects before enrollment")
-        remote = operator.base + "/" + path + ".git"
-        if project["http_url_to_repo"] != remote:
-            raise ValueError(f"unexpected clone URL for {path}")
-        entry = entries.get(key)
-        if entry is None:
-            entry = entries[key] = {"path": path, "remote": remote, "allow_forks": True}
-            if project.get("default_branch") and operator.request(
-                    f"/projects/{key}/repository/files/.gitmodules", method="HEAD",
-                    missing=True, query={"ref": project["default_branch"]}):
-                entry["source_profile"] = "large-review"
-        elif (entry["path"], entry["remote"]) != (path, remote):
-            raise ValueError(f"registered project identity differs for {path} ({key})")
-        entry["allow_developer_members"] = True
-        entry.pop("merge_requests", None)
+        entries[key] = entry
         hook = operator.hooks(project_id, callback)
-        plans[project_id] = Enrollment(project_id, path, category, hook,
+        plans[project_id] = Enrollment(project_id, project["path_with_namespace"], project["namespace"]["kind"], hook,
                                        not operator.has_developer(project_id, bot))
     return list(plans.values()), candidate
 
 
-def prepare_project(plan, operator, reader, bot, callback, secret, prepare):
+def plan_invitations(settings, operator, reader, bot, callback, allowed_projects):
+    candidate = deepcopy(settings)
+    entries = candidate["projects"]
+    plans = []
+    for project in reader.developer_projects():
+        pid = project["id"]
+        key = str(pid)
+        path = project["path_with_namespace"]
+        if (key in entries or project["namespace"]["kind"] != "user" or project["archived"]
+                or project.get("merge_requests_access_level") == "disabled"
+                or (allowed_projects and key not in allowed_projects and path not in allowed_projects)):
+            continue
+        try:
+            if not reader.has_developer_invitation(pid, bot):
+                continue
+            requested = project_path(reader.base + "/" + path, reader.base)
+            entry = project_entry(project, requested, None, reader, allowed_projects, allow_forks=False)
+            hook = operator.hooks(pid, callback)
+        except PROJECT_ERRORS as exc:
+            print(f"Project {pid}: enrollment deferred: {exc}", file=sys.stderr)
+            continue
+        entries[key] = entry
+        plans.append(Enrollment(pid, path, "user", hook, False))
+    return plans, candidate
+
+
+def prepare_project(plan, operator, reader, bot, callback, secret, prepare, *, invited=False):
     project = plan.project
-    if not operator.has_developer(project, bot):
+    if invited:
+        current = reader.request(f"/projects/{project}", missing=True)
+        if (not current or current["path_with_namespace"] != plan.path or current["namespace"]["kind"] != "user"
+                or current["archived"] or current.get("merge_requests_access_level") == "disabled"
+                or not reader.has_developer_invitation(project, bot)):
+            raise ValueError("a direct Developer invitation on the same personal project is required")
+    elif not operator.has_developer(project, bot):
         route = f"/projects/{project}/members"
         direct = operator.request(f"{route}/{bot}", missing=True)
         if direct is None:
             operator.request(route, method="POST", data={"user_id": bot, "access_level": DEVELOPER_ACCESS})
         elif direct["access_level"] < DEVELOPER_ACCESS:
             operator.request(f"{route}/{bot}", method="PUT", data={"access_level": DEVELOPER_ACCESS})
-    if not operator.has_developer(project, bot):
-        raise ValueError(f"{plan.path}: bot does not have an active Developer or higher role")
+        if not operator.has_developer(project, bot):
+            raise ValueError(f"{plan.path}: bot does not have an active Developer or higher role")
     reader.request(f"/projects/{project}/repository/branches", query={"per_page": 1})
     reader.request(f"/projects/{project}/members/all", query={"per_page": 1})
     prepare(project)
@@ -205,13 +263,17 @@ def write_settings(target, data, info):
         os.fsync(stream.fileno())
 
 
-def activate(config, path, original, stage, health_url):
+def activate(config, path, original, stage, health_url, *, automatic=False):
     require_idle(config.db_path)
     if path.read_bytes() != original:
         raise ValueError("worker.json changed after planning; preview again")
-    backup = Path(tempfile.mkdtemp(prefix=".enrollment-backup-", dir=path.parent)) / path.name
+    if automatic:
+        backup = stage.with_name("previous-worker.json")
+    else:
+        backup = Path(tempfile.mkdtemp(prefix=".enrollment-backup-", dir=path.parent)) / path.name
     write_settings(backup, original, path.stat())
-    print(f"Previous worker settings: {backup}", flush=True)
+    if not automatic:
+        print(f"Previous worker settings: {backup}", flush=True)
     replaced = False
     try:
         service("stop")
@@ -251,7 +313,12 @@ def enroll(args, env, config, path):
     callback = site["webhook_url"]
     original = path.read_bytes()
     previous_settings = parse_settings(original, site)
-    token = getpass("GitLab project operator API token: ")
+    if args.discover:
+        credential = path.parent / "credentials" / OPERATOR_CREDENTIAL
+        check_credential(credential, "GitLab enrollment credential")
+        token = credential.read_text().strip()
+    else:
+        token = getpass("GitLab project operator API token: ")
     if not token:
         raise ValueError("GitLab operator authentication is required")
     operator = GitLab(config.gitlab_base_url, token, timeout=config.http_timeout)
@@ -260,17 +327,41 @@ def enroll(args, env, config, path):
     bot = identity["id"]
     if identity["username"] != config.bot_username or config.bot_user_id not in (None, bot):
         raise ValueError("running Control's GitLab credential does not match the configured bot")
-    plans, settings = plan_projects(args.links, previous_settings, operator, bot, callback, config.enrollment_projects)
+    if args.discover:
+        plans, settings = plan_invitations(previous_settings, operator, reader, bot, callback,
+                                           config.enrollment_projects)
+    else:
+        plans, settings = plan_projects(args.links, previous_settings, operator, bot, callback,
+                                        config.enrollment_projects)
+    if args.discover and args.apply and not plans:
+        return
     for plan in plans:
         profile = settings["projects"][str(plan.project)].get("source_profile", "default")
         print(f"{plan.project} {plan.path} [{plan.category}] "
               f"bot={'set Developer' if plan.developer_needed else 'reuse'} "
               f"hook={plan.hook if plan.hook else 'create'} profile={profile}", flush=True)
     print(f"{len(plans)} project(s), Developer and above, all MRs", flush=True)
-    if not args.apply:
+    if not args.apply or not plans:
         return
 
+    with (Deployment(site).lock() if args.discover else nullcontext()):
+        if args.discover:
+            control_environment(release=Path(__file__).resolve().parents[1])
+        prepared = apply_plans(plans, settings, previous_settings, original, path, site,
+                               config, operator, reader, bot, automatic=args.discover)
+        if not prepared:
+            return
+        active = Config.from_env(control_environment())
+        if any(not active.project_allowed(plan.path, plan.project) or not active.developer_members(plan.project)
+               or "merge_requests" in active.worker_settings["projects"][str(plan.project)] for plan in prepared):
+            raise ValueError("Control readback does not match the expected project assignments")
+        print("Control configuration active; verify a real MR comment for end-to-end acceptance.")
+
+
+def apply_plans(plans, settings, previous_settings, original, path, site, config, operator, reader, bot, *, automatic):
     require_idle(config.db_path)
+    if path.read_bytes() != original:
+        raise ValueError("worker.json changed after planning; preview again")
     release = Path(service("show", "-p", "WorkingDirectory", "--value"))
     snapshot = release / "deployment.toml"
     if read_site(snapshot) != site:
@@ -278,32 +369,48 @@ def enroll(args, env, config, path):
     prepare = release / "tools" / "prepare.sh"
     with tempfile.TemporaryDirectory(prefix=".enrollment-", dir=path.parent) as temporary:
         stage = Path(temporary) / path.name
-        write_settings(stage, (json.dumps(settings, indent=2, ensure_ascii=False) + "\n").encode(), path.stat())
-        read_settings(str(stage), site)
+        stage_settings(stage, settings, path, site)
+        prepared = []
         for plan in plans:
-            hook = prepare_project(plan, operator, reader, bot, callback, config.webhook_secret,
-                                   lambda pid: subprocess.run(
-                                       [str(prepare), "project", str(pid), "--traversal-acl"], check=True,
-                                       env={**os.environ, "RA_SITE_PROFILE": str(snapshot)}))
+            try:
+                hook = prepare_project(plan, operator, reader, bot, site["webhook_url"], config.webhook_secret,
+                                       lambda pid: subprocess.run(
+                                           [str(prepare), "project", str(pid), "--traversal-acl"], check=True,
+                                           env={**os.environ, "RA_SITE_PROFILE": str(snapshot)}),
+                                       invited=automatic)
+            except PROJECT_ERRORS as exc:
+                if not automatic:
+                    raise
+                print(f"Project {plan.project}: enrollment deferred: {exc}", file=sys.stderr)
+                del settings["projects"][str(plan.project)]
+                continue
+            prepared.append(plan)
             print(f"{plan.path}: repository readable, comment hook {hook}, directories ready", flush=True)
         if settings != previous_settings:
-            activate(config, path, original, stage, site["health_url"])
-    active = Config.from_env(control_environment())
-    if any(not active.project_allowed(plan.path, plan.project) or not active.developer_members(plan.project)
-           or "merge_requests" in active.worker_settings["projects"][str(plan.project)] for plan in plans):
-        raise ValueError("Control readback does not match the expected project assignments")
-    print("Control configuration active; verify a real MR comment for end-to-end acceptance.")
+            if len(prepared) != len(plans):
+                stage.unlink()
+                stage_settings(stage, settings, path, site)
+            activate(config, path, original, stage, site["health_url"], automatic=automatic)
+    return prepared
+
+
+def stage_settings(stage, settings, path, site):
+    write_settings(stage, (json.dumps(settings, indent=2, ensure_ascii=False) + "\n").encode(), path.stat())
+    read_settings(str(stage), site)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("links", nargs="+", help="project URLs on the configured GitLab")
+    parser.add_argument("links", nargs="*", help="project URLs on the configured GitLab")
+    parser.add_argument("--discover", action="store_true", help="discover personal project invitations")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="preview enrollment (default)")
     mode.add_argument("--apply", action="store_true", help="apply enrollment and reload Control if needed")
     args = parser.parse_args()
-    if os.geteuid() != 0 or not sys.stdin.isatty():
-        parser.exit(1, "Run from a root-authorized terminal on the REAL Agent host.\n")
+    if bool(args.links) == args.discover:
+        parser.error("specify project links or --discover")
+    if os.geteuid() != 0 or (not args.discover and not sys.stdin.isatty()):
+        parser.exit(1, "Run as root on the REAL Agent host; explicit links require a terminal.\n")
     try:
         run(args)
     except (ConfigError, DeploymentError, GitLabError, OSError, ValueError, KeyError, TypeError, sqlite3.Error,

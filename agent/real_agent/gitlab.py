@@ -104,6 +104,17 @@ def urllib_transport(method: str, url: str, headers: Mapping[str, str],
         raise GitLabPreflightTransient("GitLab connection unavailable") from None
 
 
+def member_has_role(member, user_id, minimum):
+    expires = member.get("expires_at")
+    expires = datetime.fromisoformat(expires).date() if expires else None
+    access = member.get("access_level")
+    return (member.get("id") == user_id and member.get("state") == "active"
+            and not member.get("locked", False)
+            and member.get("membership_state", "active") == "active"
+            and type(access) is int and access >= minimum
+            and (expires is None or expires > datetime.now(timezone.utc).date()))
+
+
 @dataclass
 class GitLabClient:
     """Read GitLab context and reply inside an existing discussion."""
@@ -128,17 +139,9 @@ class GitLabClient:
         if status != 200:
             raise GitLabError("GitLab project membership check failed", status=status)
         try:
-            member = json.loads(raw)
-            expires = member.get("expires_at")
-            expires = datetime.fromisoformat(expires).date() if expires else None
+            return member_has_role(json.loads(raw), user_id, minimum)
         except (ValueError, TypeError, AttributeError):
             raise GitLabError("GitLab membership response is invalid") from None
-        access = member.get("access_level")
-        return (member.get("id") == user_id and member.get("state") == "active"
-                and not member.get("locked", False)
-                and member.get("membership_state", "active") == "active"
-                and type(access) is int and access >= minimum
-                and (expires is None or expires > datetime.now(timezone.utc).date()))
 
     def merge_request_state(self, project_id, iid):
         if not self.token:

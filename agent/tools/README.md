@@ -8,7 +8,7 @@
 | [stage_release.sh](stage_release.sh) | 部署主机，由部署工具调用 | 校验归档，生成发布目录、Worker RootFS 和 systemd 单元 |
 | [prepare.sh](prepare.sh) | 部署主机或隔离构建环境 | `rootfs` 安装 Worker 组件，`project` 准备项目目录和 ACL，`dependency-cache` 准备共享依赖缓存 |
 | [show_config.py](show_config.py) | 当前 Control 发布，管理员终端 | 查看站点配置、项目授权、计算预算和后端校验结果 |
-| [onboard_projects.py](onboard_projects.py) | 部署主机，管理员终端 | 预览或接入 GitLab 项目，配置角色、Webhook 和 Worker 登记 |
+| [onboard_projects.py](onboard_projects.py) | 部署主机，管理员终端或自助接入定时器 | 预览或接入 GitLab 项目，配置评论 Webhook 和 Worker 登记 |
 | [publish_task.py](publish_task.py) | 部署主机，管理员终端 | 根据一条已核实的任务和指定文件创建独立的 Draft MR |
 | [share_archives.py](share_archives.py) | 部署主机，Control 数据所有者 | 校验任务源码归档，应用时以硬链接合并字节相同的归档 |
 | [migrate_control.py](migrate_control.py) | 旧版迁移窗口，由相应数据所有者执行 | 用 `--host` 指定已批准主机，检查、迁移或回退旧状态目录 |
