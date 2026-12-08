@@ -23,6 +23,13 @@ def _get(env: Mapping[str, str], name: str, default: str = "") -> str:
     return default if value is None else value.strip()
 
 
+def _progress_key(env: Mapping[str, str]) -> str:
+    key = _get(env, "RA_PROGRESS_KEY")
+    if key and (not 32 <= len(key) <= 128 or not key.isascii() or not key.isalnum()):
+        raise ConfigError("RA_PROGRESS_KEY must contain 32 to 128 ASCII letters or digits")
+    return key
+
+
 def _get_int(env: Mapping[str, str], name: str, default: int) -> int:
     raw = _get(env, name)
     if not raw:
@@ -74,6 +81,7 @@ class Config:
     """Immutable service configuration."""
 
     webhook_secret: str
+    progress_key: str = field(default="", repr=False, compare=False)
     gitlab_base_url: str = SETTINGS["GITLAB_URL"]
     gitlab_token: str = ""
     bot_username: str = SETTINGS["GITLAB_BOT_USERNAME"]
@@ -136,6 +144,7 @@ class Config:
         allow_any = sources == ("*",)
         return cls(
             webhook_secret=secret,
+            progress_key=_progress_key(env),
             gitlab_base_url=base_url.rstrip("/"),
             gitlab_token=_get(env, "RA_GITLAB_TOKEN"),
             bot_username=_get(env, "RA_BOT_USERNAME", SETTINGS["GITLAB_BOT_USERNAME"]),
@@ -209,6 +218,7 @@ class Config:
 
         return cls(
             webhook_secret=secret, gitlab_token=_get(env, "RA_GITLAB_TOKEN"),
+            progress_key=_progress_key(env),
             gitlab_base_url=layout["GITLAB_URL"], bot_username=layout["GITLAB_BOT_USERNAME"],
             bot_user_id=bot_id or old_bot_id or None, allowed_projects=allowed,
             enrollment_projects=projects, allowed_author_ids=authors or old_authors,

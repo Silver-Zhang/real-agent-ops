@@ -1,0 +1,117 @@
+--- a/config/routes/merge_requests.rb
++++ b/config/routes/merge_requests.rb
+@@ -12,6 +12,19 @@
+     post :remove_wip
+     post :assign_related_issues
+     get :discussions, format: :json
++    get :real_agent, to: 'merge_requests/real_agent#show', defaults: { format: :json }
++    post 'real_agent/stop', to: 'merge_requests/real_agent#stop', as: :real_agent_stop,
++      defaults: { format: :json }
++    get 'real_agent/discussions', to: 'merge_requests/real_agent#discussions', as: :real_agent_discussions,
++      defaults: { format: :json }
++    get 'real_agent/thread', to: 'merge_requests/real_agent#thread', as: :real_agent_thread,
++      defaults: { format: :json }
++    post 'real_agent/pause', to: 'merge_requests/real_agent#pause', as: :real_agent_pause,
++      defaults: { format: :json }
++    post 'real_agent/resume', to: 'merge_requests/real_agent#resume', as: :real_agent_resume,
++      defaults: { format: :json }
++    post 'real_agent/retry', to: 'merge_requests/real_agent#retry', as: :real_agent_retry,
++      defaults: { format: :json }
+     post :rebase
+     get :test_reports
+     get :exposed_artifacts
+--- a/app/views/projects/merge_requests/_page.html.haml
++++ b/app/views/projects/merge_requests/_page.html.haml
+@@ -98,6 +98,7 @@
+     .mr-loading-status
+       .loading.hide
+         = gl_loading_icon(size: 'lg')
++  = render 'projects/merge_requests/real_agent'
+
+ - if @merge_request.commit_to_revert
+   = render "projects/commit/change", type: 'revert', commit: @merge_request.commit_to_revert
+--- a/app/assets/javascripts/pages/projects/merge_requests/page.js
++++ b/app/assets/javascripts/pages/projects/merge_requests/page.js
+@@ -2,6 +2,8 @@
+ import VueApollo from 'vue-apollo';
+ import { parseBoolean } from '@gitlab/frontend-utils';
+ import initMrNotes from 'ee_else_ce/mr_notes';
++import { createAlert } from '~/alert';
++import { s__ } from '~/locale';
+ import initReportsTabCount from '~/merge_requests/reports/tab_count';
+ import { start as startCodeReviewMessaging } from '~/code_review/signals';
+ import diffsEventHub from '~/diffs/event_hub';
+@@ -140,6 +142,14 @@
+ };
+
+ export function initMrPage(createRapidDiffsApp) {
++  if (document.querySelector('[data-real-agent-panel]')) {
++    import('~/real_agent')
++      .then(({ default: mountRealAgent }) => mountRealAgent())
++      .catch(() => {
++        createAlert({ message: s__('MergeRequest|Failed to load REAL Agent') });
++      });
++  }
++
+   const mergeRequest = initMrNotes(createRapidDiffsApp);
+   initShow();
+   initReportsTabCount();
+--- a/app/assets/javascripts/notes/components/noteable_note.vue
++++ b/app/assets/javascripts/notes/components/noteable_note.vue
+@@ -4,6 +4,7 @@
+ import { escape } from 'lodash-es';
+ import { mapState, mapActions } from 'pinia';
+ import { getIdFromGraphQLId } from '~/graphql_shared/utils';
++import RealAgentThreadEntryButton from '~/real_agent/thread_entry_button.vue';
+ import SafeHtml from '~/vue_shared/directives/safe_html';
+ import { confirmAction } from '~/lib/utils/confirm_via_gl_modal/confirm_via_gl_modal';
+ import { createAlert } from '~/alert';
+@@ -31,6 +32,7 @@
+ export default {
+   name: 'NoteableNote',
+   components: {
++    RealAgentThreadEntryButton,
+     GlSprintf,
+     NoteHeader,
+     NoteActions,
+@@ -538,6 +540,10 @@
+             />
+           </template>
+         </note-header>
++        <real-agent-thread-entry-button
++          v-if="!note.isDraft && note.noteable_type === 'MergeRequest'"
++          :note-id="note.id"
++        />
+         <note-actions
+           :author="author"
+           :author-id="authorId"
+--- a/app/assets/javascripts/rapid_diffs/app/discussions/noteable_note.vue
++++ b/app/assets/javascripts/rapid_diffs/app/discussions/noteable_note.vue
+@@ -2,6 +2,7 @@
+ import { GlAvatarLink, GlAvatar, GlSprintf, GlLink } from '@gitlab/ui';
+ import { defineAsyncComponent } from 'vue';
+ import { getIdFromGraphQLId } from '~/graphql_shared/utils';
++import RealAgentThreadEntryButton from '~/real_agent/thread_entry_button.vue';
+ import { confirmAction } from '~/lib/utils/confirm_via_gl_modal/confirm_via_gl_modal';
+ import { createAlert } from '~/alert';
+ import { ignoreWhilePending } from '~/lib/utils/ignore_while_pending';
+@@ -20,6 +21,7 @@
+ export default {
+   name: 'NoteableNote',
+   components: {
++    RealAgentThreadEntryButton,
+     NoteHeader,
+     NoteActions,
+     NoteBody,
+@@ -306,6 +308,11 @@
+               />
+             </template>
+           </note-header>
++          <real-agent-thread-entry-button
++            v-if="!isDraft && note.noteable_type === 'MergeRequest'"
++            :note-id="note.id"
++            class="gl-ml-auto gl-mt-1"
++          />
+           <note-actions
+             class="gl-pt-1"
+             :author-id="authorId"

@@ -10,6 +10,41 @@ import tempfile
 from .agent_backend import GITLAB_READ_TOOLS, GITLAB_WRITE_TOOLS, IncompleteReply, PROGRESS_PREFIX, SHARED
 
 
+UPSTREAM_STREAM_ERROR = re.compile(
+    r"(?:API Error:\s*)?upstream stream (?:idle for [0-9][0-9.hmsµ]*s|disconnected: [^\r\n]+)"
+)
+PROVIDER_HTTP_ERROR = re.compile(
+    r"(?:Failed to authenticate\. )?API Error: (?:Request rejected \((?P<rejected>\d{3})\) · |(?P<status>\d{3})\s+)"
+    r"(?P<detail>.+)", re.DOTALL
+)
+QUOTA_ERRORS = (
+    "enforced_spend_limit_reached", "insufficient_quota", "insufficient_balance",
+    "quota exhausted", "insufficient balance",
+    "monthly api usage threshold", "you have reached your api usage limits",
+    "you have reached your specified api usage limits",
+    "you have reached your specified workspace api usage limits",
+)
+READ_TOOLS = ("Read", "Glob", "Grep")
+RETRY_READ_TOOLS = {*READ_TOOLS, *(f"mcp__gitlab__{tool}" for tool in GITLAB_READ_TOOLS)}
+
+
+def provider_failure(message):
+    if UPSTREAM_STREAM_ERROR.fullmatch(message):
+        return "stream"
+    match = PROVIDER_HTTP_ERROR.fullmatch(message)
+    if not match:
+        return None
+    status = match["status"] or match["rejected"]
+    if status in ("401", "403"):
+        return "auth"
+    detail = match["detail"].casefold()
+    if status == "402" or (status in ("400", "429") and any(reason in detail for reason in QUOTA_ERRORS)):
+        return "quota"
+    if status == "429":
+        return "rate_limit"
+    return None
+
+
 def worker_guidance(workspace):
     shared = SHARED / "AGENTS.md"
     parts = [shared.read_text(encoding="utf-8")] if shared.is_file() else []
@@ -97,7 +132,7 @@ class ClaudeCodeBackend:
             raise ValueError("invalid native session path")
         return path.is_file()
 
-    def launch(self, session, *, review_dir=None, session_home=None):
+    def launch(self, session, *, review_dir=None, session_home=None, recovery_read_only=False):
         settings = self.model
         credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
         credential_id = settings.get("credential_id", "claude-api-key")
@@ -154,15 +189,16 @@ class ClaudeCodeBackend:
                 prompt.write(guidance)
             argv.extend(["--append-system-prompt-file", prompt.name])
 
-        allowed = ["Bash", "Read", "Edit", "Write", "Glob", "Grep"]
+        allowed = ["Bash", "Edit", "Write", *READ_TOOLS]
         token = credentials / "gitlab-mcp-token"
-        if review_dir is not None:
-            allowed = ["Read", "Glob", "Grep"]
+        if review_dir is not None or recovery_read_only:
+            allowed = list(READ_TOOLS)
             argv.extend(["--tools", ",".join(allowed)])
         if review_dir is None and token.is_file():
-            tools = GITLAB_READ_TOOLS + GITLAB_WRITE_TOOLS if self.gitlab_write else GITLAB_READ_TOOLS
+            gitlab_write = self.gitlab_write and not recovery_read_only
+            tools = GITLAB_READ_TOOLS + GITLAB_WRITE_TOOLS if gitlab_write else GITLAB_READ_TOOLS
             allowed.extend(f"mcp__gitlab__{tool}" for tool in tools)
-            if not self.gitlab_write:
+            if not gitlab_write:
                 argv.extend(["--disallowedTools", ",".join(f"mcp__gitlab__{tool}" for tool in GITLAB_WRITE_TOOLS)])
             server = {
                 "type": "http", "url": os.environ["RA_GITLAB_BASE_URL"] + "/api/v4/mcp",
@@ -184,10 +220,52 @@ class ClaudeCodeBackend:
         return argv, env
 
     @classmethod
-    def response(cls, path, expected_session=None):
+    def failure(cls, path, limit, *, offset=0):
+        """Recognize the last attempt's provider error and potential writes."""
+        with path.open("rb") as stream:
+            stream.seek(offset)
+            output = stream.read(limit + 1)
+        if len(output) > limit or not output.endswith(b"\n"):
+            return None
+        result = None
+        read_only = False
+        for line in output.split(b"\n"):
+            if not line.lstrip().startswith(b"{"):
+                continue
+            try:
+                event = json.loads(line)
+            except (UnicodeError, ValueError):
+                return None  # Output that cannot attest the preceding actions cannot safely be retried.
+            if not isinstance(event, dict) or result is not None:
+                return None
+            if event.get("type") == "assistant":
+                message = event.get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+                if not isinstance(content, list) or not all(isinstance(block, dict) for block in content):
+                    return None
+                for block in content:
+                    if block.get("type") in ("tool_use", "server_tool_use"):
+                        name = block.get("name")
+                        read_only |= not isinstance(name, str) or name not in RETRY_READ_TOOLS
+            if event.get("type") == "result" and event.get("parent_tool_use_id") is None:
+                result = event
+        if not result or result.get("is_error") is not True or not cls.valid_session(result.get("session_id")):
+            return None
+        errors = result.get("errors")
+        messages = [result.get("result"), *(errors if isinstance(errors, list) else ())]
+        for message in messages:
+            kind = provider_failure(message.strip()) if isinstance(message, str) else None
+            if kind:
+                return {"kind": kind, "session": result["session_id"], "read_only": read_only,
+                        "output_offset": offset + len(output)}
+        return None
+
+    @classmethod
+    def response(cls, path, expected_session=None, *, offset=0):
         texts, result = [], None
         session = expected_session
         with path.open(encoding="utf-8") as lines:
+            lines.seek(offset)
             for line in lines:
                 if not line.strip() or line.startswith("RA_WORKER "):
                     continue

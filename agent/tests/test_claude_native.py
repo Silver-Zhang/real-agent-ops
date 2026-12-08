@@ -20,9 +20,10 @@ from unittest import mock
 
 from real_agent.agent_backend import IncompleteReply
 from real_agent.claude_backend import ClaudeCodeBackend
+from real_agent.worker_runner import run_cli
 from real_agent.task_routing import TaskRouter
 from real_agent.site_settings import model_profiles
-from tests.fixtures.claude_provider import ClaudeProvider, text_block, tool_block
+from tests.fixtures.claude_provider import ClaudeProvider, message_stream, text_block, tool_block
 
 
 MODEL = "deepseek-fixture"
@@ -33,6 +34,39 @@ FIRST_REPLY = "读取成功。\n\n```text\nfixture verified\n```"
 
 
 class ClaudeResponseTests(unittest.TestCase):
+    def test_provider_failure_refuses_an_unverifiable_attempt(self):
+        terminal = {"type": "result", "session_id": "12345678-abcd-4def-8000-0123456789ab",
+                    "is_error": True, "errors": ["API Error: upstream stream idle for 5m0s"]}
+        with tempfile.TemporaryDirectory() as area:
+            output = Path(area) / "response.jsonl"
+            for line in ('{"type":', '{"type":"assistant","message":{}}'):
+                with self.subTest(line=line):
+                    output.write_text(line + "\n" + json.dumps(terminal) + "\n")
+                    self.assertIsNone(ClaudeCodeBackend.failure(output, 4096))
+            tool = {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": []}]}}
+            output.write_text(json.dumps(tool) + "\n" + json.dumps(terminal) + "\n")
+            self.assertTrue(ClaudeCodeBackend.failure(output, 4096)["read_only"])
+
+    def test_recovery_reuses_the_prior_turn_when_the_interrupted_session_is_missing(self):
+        prior, missing = "prior-verified-session", "missing-interrupted-session"
+        spec = {"adapter": "claude-code", "model": {}, "goal": "continue check",
+                "continuation": {"previous_adapter": "claude-code", "session": prior}}
+        with mock.patch("real_agent.worker_runner.backend_for") as backend_for, \
+                mock.patch("real_agent.worker_runner.subprocess.Popen") as popen, \
+                mock.patch("real_agent.worker_runner.native_backend", return_value=True), \
+                mock.patch("real_agent.worker_runner.report"):
+            backend = backend_for.return_value
+            backend.launch.side_effect = lambda session, **options: (["fixture-cli", session], {})
+            backend.session_exists.side_effect = lambda _, session, *_args: session == prior
+            child = popen.return_value.__enter__.return_value
+            child.poll.return_value = child.returncode = 0
+            self.assertEqual(run_cli(spec, None, {"session": missing, "read_only": True}), (0, False))
+        self.assertEqual(backend.launch.call_args_list, [mock.call(missing, recovery_read_only=True),
+                                                         mock.call(prior, recovery_read_only=True)])
+        prompt = json.loads(child.communicate.call_args.kwargs["input"])
+        self.assertIn("preceding turn", prompt["session_restarted"])
+        self.assertIn("Do not repeat writes", prompt["upstream_recovery"])
+
     def test_terminal_result_and_same_session_are_required(self):
         session = "12345678-abcd-4def-8000-0123456789ab"
         answer = {"type": "assistant", "session_id": session,
@@ -148,8 +182,8 @@ class NativeClaudeTests(unittest.TestCase):
         settings = {"model": MODEL, "endpoint": provider.endpoint, "output_tokens": 2048, "timeout": 5}
         return self.backend(settings, gitlab_write=gitlab_write), provider
 
-    def invoke(self, backend, provider, goal, *, session=None):
-        argv, env = backend.launch(session)
+    def invoke(self, backend, provider, goal, *, session=None, recovery_read_only=False):
+        argv, env = backend.launch(session, recovery_read_only=recovery_read_only)
         self.assertNotIn(API_KEY, json.dumps(argv))
         self.assertNotIn(MCP_KEY, json.dumps(argv))
         self.assertNotIn("ANTHROPIC_API_KEY", env)
@@ -187,6 +221,68 @@ class NativeClaudeTests(unittest.TestCase):
         self.assertNotIn(API_KEY, result.stdout + result.stderr)
         self.assertNotIn(MCP_KEY, result.stdout + result.stderr)
         return result
+
+    def test_native_stream_idle_after_mcp_write_recovers_read_only(self):
+        posts = []
+
+        def script(body):
+            messages = json.dumps(body["messages"])
+            if "verify-existing-write" in messages:
+                return [text_block("existing issue confirmed")]
+            if "tool_result" in messages:
+                partial = message_stream({"id": "msg_fixture_stalled", "type": "message", "role": "assistant",
+                                          "model": MODEL, "content": [text_block("Checking the result.")],
+                                          "stop_reason": "end_turn", "stop_sequence": None,
+                                          "usage": {"input_tokens": 17, "output_tokens": 11}})
+                error = {"type": "error", "error": {"type": "stream_timeout",
+                                                    "message": "upstream stream idle for 5m0s"}}
+                return partial.split("event: message_delta")[0] + "event: error\ndata: " + json.dumps(error) + "\n\n"
+            return [tool_block("mcp__gitlab__save_work_item", {"project_id": "42"})]
+
+        def mcp_call(name, args):
+            self.assertEqual(name, "save_work_item")
+            posts.append(args)
+            return "created issue 17"
+
+        backend, provider = self.start(script, gitlab_write=True, mcp=True, mcp_call=mcp_call)
+        first = self.invoke(backend, provider, "fixture-create-issue")
+        self.assertNotEqual(first.returncode, 0)
+        retry = backend.failure(self.output, limit=1024**2)
+        if retry is None:
+            events = [json.loads(line) for line in first.stdout.splitlines() if line.startswith("{")]
+            self.fail(str([(event.get("type"), event.get("subtype"), event.get("is_error"),
+                            event.get("result"), event.get("errors")) for event in events]))
+        self.assertTrue(retry["read_only"])
+        resumed = self.invoke(backend, provider, "verify-existing-write",
+                              session=retry["session"], recovery_read_only=True)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(backend.response(self.output, retry["session"])[0], "existing issue confirmed")
+        self.assertEqual(posts, [{"project_id": "42"}])
+        self.assertNotIn("mcp__gitlab__save_work_item",
+                         {tool["name"] for tool in provider.requests[-1][1]["tools"]})
+
+    def test_provider_errors_expose_status_but_not_retry_after(self):
+        temporary = {"type": "rate_limit_error", "message": "Fixture temporary throttling."}
+        quota = {"type": "rate_limit_error",
+                 "message": "You have reached your API usage limits: crossed the monthly API usage threshold.",
+                 "details": {"error_code": "enforced_spend_limit_reached"}}
+        cases = (
+            (429, temporary, (("Retry-After", "7"),), "rate_limit"),
+            (429, temporary, (("Retry-After", "61"),), "rate_limit"),
+            (429, quota, (), "quota"),
+            (402, {"type": "insufficient_balance", "message": "Fixture balance exhausted."}, (), "quota"),
+            (401, {"type": "authentication_error", "message": "Fixture invalid credentials."}, (), "auth"),
+        )
+        for status, error, headers, expected in cases:
+            with self.subTest(status=status, headers=headers):
+                backend, provider = self.start(
+                    lambda _: (status, {"type": "error", "error": error}, "application/json", headers))
+                result = self.invoke(backend, provider, "check the provider failure")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(backend.failure(self.output, 1024**2)["kind"], expected)
+                if headers:
+                    self.assertNotRegex((result.stdout + result.stderr).casefold(), r"retry[-_]after")
+                    self.assertEqual(len(provider.requests), 1)
 
     def test_native_read_and_resume(self):
         project_guidance = self.workspace / "AGENTS.md"

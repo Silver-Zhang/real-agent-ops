@@ -31,6 +31,8 @@ def compare(args):
     cases = json.loads(CASES.read_text())[args.split]
     rows = []
     for section, examples in cases.items():
+        if section == "workflow" and router and router.selector["protocol"] == "jev":
+            continue
         for index, example in enumerate(examples, 1):
             if section == "workflow":
                 history, body, expected = example

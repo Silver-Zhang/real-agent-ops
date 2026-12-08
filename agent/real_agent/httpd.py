@@ -1,25 +1,36 @@
 """HTTP front end.
 
-Deliberately tiny: one POST route for the webhook and one GET route for health.
-Threading is fine because every request only does an authenticated SQLite
-insert; the actual work happens on the single worker thread.
+Webhook ingestion, health and the native MR task bridge.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from .config import Config
 from .ingress import Ingress
+from .progress import MRProgress, ProgressError
 from .store import Store
 
 LOGGER = logging.getLogger(__name__)
 
 WEBHOOK_PATH = "/webhook/gitlab"
 HEALTH_PATH = "/healthz"
+MR_PROGRESS_PATH = "/progress/mr"
+MR_STOP_PATH = "/progress/mr/stop"
+MR_PAUSE_PATH = "/progress/mr/pause"
+MR_RESUME_PATH = "/progress/mr/resume"
+MR_RETRY_PATH = "/progress/mr/retry"
+MR_ACTIONS = {MR_STOP_PATH: "stop", MR_PAUSE_PATH: "pause", MR_RESUME_PATH: "resume", MR_RETRY_PATH: "retry"}
+
+
+def _valid_id(value):
+    return type(value) is int and 0 < value < 2**53
 
 
 class AgentHTTPServer(ThreadingHTTPServer):
@@ -27,11 +38,13 @@ class AgentHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, address: tuple[str, int], ingress: Ingress, store: Store,
-                 config: Config):
+                 config: Config, *, request_stop=None, request_pause=None, request_resume=None, request_retry=None):
         super().__init__(address, AgentRequestHandler)
         self.ingress = ingress
         self.store = store
         self.config = config
+        self.progress = MRProgress(store, config.progress_key, config.bot_username, request_stop=request_stop,
+                                   request_pause=request_pause, request_resume=request_resume, request_retry=request_retry)
 
 
 class AgentRequestHandler(BaseHTTPRequestHandler):
@@ -41,7 +54,11 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
     # -- routing ----------------------------------------------------------
 
     def do_POST(self) -> None:  # noqa: N802 - http.server naming
-        if self.path.split("?", 1)[0] != WEBHOOK_PATH:
+        path = self.path.split("?", 1)[0]
+        if path in MR_ACTIONS:
+            self._mr_progress(action=MR_ACTIONS[path])
+            return
+        if path != WEBHOOK_PATH:
             self._send_json(404, {"status": "not_found"})
             return
 
@@ -66,20 +83,83 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self._send_json(status, payload)
 
     def do_GET(self) -> None:  # noqa: N802
-        if self.path.split("?", 1)[0] == HEALTH_PATH:
+        path = self.path.split("?", 1)[0]
+        if path == HEALTH_PATH:
             stats = self.server.store.stats()  # type: ignore[attr-defined]
             self._send_json(200, {"status": "ok", "queue": stats})
+            return
+        if path == MR_PROGRESS_PATH:
+            self._mr_progress()
             return
         self._send_json(404, {"status": "not_found"})
 
     # -- helpers ----------------------------------------------------------
 
-    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+    def _mr_progress(self, *, action=None):
+        bridge = self.server.progress
+        try:
+            bridge.authorize(self.headers.get_all("Authorization", []),
+                             self.server.config.source_allowed(self.client_address[0]))
+            if action:
+                fields = self._read_action_request(action)
+                result = bridge.act(action, **fields)
+            else:
+                params = parse_qs(urlsplit(self.path).query, strict_parsing=True, keep_blank_values=True, max_num_fields=4)
+                project, = params["project_id"]
+                iid, = params["iid"]
+                if params.keys() - {"project_id", "iid", "discussion_id", "before_note_id"}:
+                    raise ValueError("unexpected MR locator")
+                discussion_id, = params.get("discussion_id", (None,))
+                if discussion_id is not None and not re.fullmatch(r"[0-9a-f]{40}", discussion_id):
+                    raise ValueError("invalid discussion locator")
+                before, = params.get("before_note_id", (None,))
+                if before is not None and discussion_id is None:
+                    raise ValueError("cursor requires a discussion locator")
+                raw_ids = (project, iid) if before is None else (project, iid, before)
+                if any(len(value) > 16 or not value.isascii() or not value.isdecimal() for value in raw_ids):
+                    raise ValueError("invalid MR locator")
+                ids = tuple(map(int, raw_ids))
+                if not all(map(_valid_id, ids)):
+                    raise ValueError("invalid MR locator")
+                project_id, iid = ids[:2]
+                result = bridge.read(project_id, iid, discussion_id, ids[2] if before is not None else None)
+        except ProgressError as exc:
+            if action:
+                self.close_connection = True
+            self._send_json(exc.status, {"status": str(exc)}, private=True)
+        except (KeyError, ValueError):
+            if action:
+                self.close_connection = True
+            self._send_json(400, {"status": "invalid_request"}, private=True)
+        except Exception:
+            LOGGER.exception("native MR bridge request failed")
+            self._send_json(503, {"status": "bridge_unavailable"}, private=True)
+        else:
+            self._send_json(202 if action else 200, result, private=True)
+
+    def _read_action_request(self, action):
+        if MR_ACTIONS.get(self.path) != action or self.headers.get_content_type() != "application/json":
+            raise ValueError("invalid task action")
+        length = int(self.headers.get("Content-Length", "0"))
+        if not 0 < length <= 512:
+            raise ValueError("invalid action request length")
+        fields = json.loads(self.rfile.read(length))
+        expected = {"project_id", "iid", "note_id", "actor_id"}
+        if action == "retry":
+            expected.add("expected_attempt")
+        if (not isinstance(fields, dict) or fields.keys() != expected
+                or not all(map(_valid_id, fields.values()))):
+            raise ValueError("invalid task identity")
+        return fields
+
+    def _send_json(self, status: int, payload: dict[str, Any], *, private=False) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        if private:
+            self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 

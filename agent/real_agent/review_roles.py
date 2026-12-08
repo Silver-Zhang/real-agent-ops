@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import time
 
-from .agent_backend import backend_for
+from .agent_backend import backend_for, launch_route
 
 REVIEWERS = {
     "correctness": "Trace changes in production behavior, invariants and error paths. Verify concrete triggers.",
@@ -118,7 +118,8 @@ def run_roles(spec, prompts, view, scratch, deadline, report):
                     child = subprocess.Popen(argv, stdin=stream, stdout=log, stderr=errors,
                                              cwd=view, env=env, start_new_session=True)
                 jobs[role] = (child, backend, output)
-                report("REVIEW_ROLE_STARTED", role=role, backend=name, resumed=False)
+                report("REVIEW_ROLE_STARTED", role=role, backend=name, resumed=False,
+                       launch=launch_route(name, argv, env, spec.get("model"), "isolated"))
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 results[role] = ("storage_exhausted" if no_space(exc) else "failed", None)
                 if stage.exists():

@@ -45,6 +45,8 @@ Control 根据结构化选项沿用、恢复或切换各项配置，校验组合
 
 站点可在 `[agent.jev]` 配置 Jev 的 System One 连接。`endpoint` 填到 `/v1`，程序会追加 `/systemone`。使用 TypeSafe 直连时填 TypeSafe 凭据的文件名，使用 REAL 中转站时填中转站为 Jev 分组签发的凭据文件名。凭据与其他模型凭据一起保存在部署主机。`enabled = true` 启用 Jev，已有配置省略该字段时也启用。设成 `false` 后，判断模型由 `auto_selector_profile` 指定。 [TypeSafe System One](https://docs.typesafe.ai/api/system-one.md) · [判断模型评测](../agent/tests/README.md#判断模型评测)
 
+Jev 只选择 CLI、供应商、模型和推理强度。主 Agent 理解评论、选择工具并执行任务。启用 Jev 时，评论不会自动进入旧的 MR 审查工作流。
+
 ```toml
 [agent.jev]
 enabled = true

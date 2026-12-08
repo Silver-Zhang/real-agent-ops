@@ -150,8 +150,8 @@ class TaskRoutingTests(unittest.TestCase):
 
     def test_jev_uses_one_request_with_all_choices_and_does_not_get_secrets(self):
         def respond(request):
-            self.assertEqual(set(request["questions"]), {"base", "cli", "model", "effort", "auto_effort", "action", "review_mode"})
-            result = choose_route(request, action="gitlab", **ROUTE)
+            self.assertEqual(set(request["questions"]), {"base", "cli", "model", "effort", "auto_effort"})
+            result = {key: decision_for(model="deepseek-flash")[key] for key in request["questions"]}
             return 200, {"answers": {k: {"type": "choice", "choice": v, "confidence": .9}
                                      for k, v in result.items()}}
 
@@ -160,10 +160,24 @@ class TaskRoutingTests(unittest.TestCase):
             cfg = settings()
             cfg["decision_selector"] = {"protocol": "jev", "endpoint": endpoint,
                                         "model": "fixture-jev", "credential_id": "task-decision-key"}
-            plan = TaskRouter(cfg).select({}, "Help me see why the pipeline stopped.")
-            self.assertEqual((plan.action, plan.first["public"]["selector"]), ("gitlab", "fixture-jev"))
+            opus = {"model": "claude-opus-5-5", "endpoint": "https://relay.invalid", "output_tokens": 128}
+            flash = {**cfg["backends"]["claude-code"]["model"], "allowed_efforts": ["high", "xhigh"]}
+            cfg["backends"]["claude-code"].update(model=opus, model_profiles={"default": opus, "flash": flash})
+            previous = {"backend": "claude-code", "profile": "default", "model": "claude-opus-5-5",
+                        "provider": "anthropic", "effort": "xhigh"}
+            comment = "@real-agent 换成deepseek继续完成"
+            plan = TaskRouter(cfg).select({}, comment, previous, has_history=True)
+            route = plan.first["public"]
+            self.assertEqual((route["backend"], route["model"], route["effort"], route["selector"]),
+                             ("claude-code", "deepseek-flash", "xhigh", "fixture-jev"))
+            self.assertEqual(route["selector_protocol"], "jev")
+            self.assertEqual(plan.action, "task")
+            self.assertIsNone(plan.workflow)
             (path, auth, data), = calls
             self.assertEqual((path, auth), ("/v1/systemone", "Bearer fixture-jev"))
+            self.assertIn(comment, str(data["state"]))
+            self.assertIn("No CLI change requested", str(data["questions"]["cli"]))
+            self.assertIn("continue with DeepSeek", data["questions"]["model"]["instructions"])
             self.assertNotIn("endpoint", str(data))
 
     def test_single_candidate_still_interprets_action_and_returns_default_context(self):

@@ -1,0 +1,10 @@
+- if current_user && ::RealAgent::ProgressBridge.configured?
+  #js-real-agent-panel{ data: { real_agent_panel: true,
+    mr_url: project_merge_request_path(@project, @merge_request),
+    progress_url: real_agent_project_merge_request_path(@project, @merge_request),
+    discussions_url: real_agent_discussions_project_merge_request_path(@project, @merge_request),
+    thread_url: real_agent_thread_project_merge_request_path(@project, @merge_request),
+    stop_url: real_agent_stop_project_merge_request_path(@project, @merge_request),
+    pause_url: real_agent_pause_project_merge_request_path(@project, @merge_request),
+    resume_url: real_agent_resume_project_merge_request_path(@project, @merge_request),
+    retry_url: real_agent_retry_project_merge_request_path(@project, @merge_request) } }

@@ -35,3 +35,21 @@ class DecisionEvaluationTests(unittest.TestCase):
         self.assertEqual((result["summary"]["calls"], result["summary"]["errors"]), (len(calls), 0))
         self.assertGreater(len(calls), 20)
         self.assertEqual(len(calls), sum(r["accepted"] for r in result["cases"]))
+
+    def test_jev_live_evaluation_skips_legacy_workflow_cases(self):
+        def respond(payload):
+            self.assertNotIn("action", payload["questions"])
+            decision = decision_for()
+            return 200, {"answers": {field: {"type": "choice", "choice": decision[field], "confidence": .9}
+                                     for field in payload["questions"]}}
+
+        with selector_service(respond) as (endpoint, root, calls):
+            (root / "task-decision-key").write_text("fixture-jev")
+            site = fixture_site()
+            site["agent"]["jev"] = {"endpoint": endpoint, "model": "fixture-jev", "credential": "site-jev"}
+            path = root / "site.toml"
+            write_profile(path, site)
+            result = compare(argparse.Namespace(split="holdout", live_site=path, timeout=4))
+        self.assertEqual(set(result["summary"]["cases"]), {"auto"})
+        self.assertEqual((result["summary"]["calls"], result["summary"]["errors"]), (len(calls), 0))
+        self.assertGreater(len(calls), 0)

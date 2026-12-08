@@ -1,0 +1,20 @@
+workflow:
+  rules:
+    - if: '$RA_GITLAB_WEB_DEPLOY == "1" && $CI_PROJECT_PATH == "thu-real/real-agent-ops" && $CI_PIPELINE_SOURCE == "parent_pipeline" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+
+deploy-gitlab-web:
+  stage: deploy
+  tags: [real-agent-protected-release]
+  resource_group: real-agent-ci-vm
+  interruptible: false
+  timeout: 1h
+  environment: production-gitlab-web
+  variables:
+    GIT_STRATEGY: clone
+    FF_ENABLE_JOB_CLEANUP: "true"
+    RUNNER_SCRIPT_TIMEOUT: 55m
+    RUNNER_AFTER_SCRIPT_TIMEOUT: 4m
+  script:
+    - bash gitlab_integration/release/ci.sh
+  after_script:
+    - bash gitlab_integration/release/ci.sh --clean

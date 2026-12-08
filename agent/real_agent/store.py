@@ -13,6 +13,7 @@ discussion readback. Historical unmarked sends remain available for review.
 from __future__ import annotations
 
 import json
+import logging
 from contextlib import closing
 import os
 import sqlite3
@@ -20,18 +21,52 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
-SCHEMA_VERSION = 6
+from .progress_stream import activity_fields, public_context_usage, public_message, public_route
+
+SCHEMA_VERSION = 8
 
 STATE_QUEUED = "queued"
 STATE_RUNNING = "running"
+STATE_PAUSED = "paused"
 STATE_SENDING = "sending"
 STATE_REPLIED = "replied"
 STATE_SIMULATED = "simulated"
 STATE_FAILED = "failed"
 STATE_NEEDS_REVIEW = "needs_review"
+STATE_CANCELED = "canceled"
 
-ACTIVE_STATES = (STATE_QUEUED, STATE_RUNNING, STATE_SENDING)
+ACTIVE_STATES = (STATE_QUEUED, STATE_RUNNING, STATE_SENDING, STATE_PAUSED)
 MR_CLEANUP_COMPLETE = 2
+PROGRESS_EVENT_LIMIT = 24
+PROGRESS_MESSAGE_LIMIT = 24
+PROGRESS_TASK_LIMIT = 20
+PROGRESS_STAGES = frozenset({
+    "checking_mr", "selecting_route", "preparing_worker", "running_agent",
+    "waiting_compute", "running_compute", "waiting_retry", "agent_update", "agent_message",
+    "execution_route", "context_usage",
+})
+LOGGER = logging.getLogger(__name__)
+
+PUBLIC_ADMISSION_FAILURES = {
+    "baseline_unavailable": "baseline_unavailable",
+    "baseline_unverified": "baseline_unavailable",
+    "preflight_timeout": "preflight_timeout",
+    "developer_access_required": "developer_access_required",
+    "source_access": "source_access",
+    "task_route_unavailable": "task_route_unavailable",
+    "baseline_changed": "workspace_conflict",
+    "workspace_changed": "workspace_conflict",
+    "workspace_predecessor_mismatch": "workspace_conflict",
+    "unknown_workspace_ancestry": "workspace_conflict",
+}
+
+RETRYABLE_TASK_SQL = f"""t.state='failed' AND t.mode='live' AND t.workspace_retired=0
+    AND t.context_expired_at IS NULL AND t.materials_expired_at IS NULL
+    AND t.send_target IS NULL AND t.send_rejected=0 AND t.attempts>0
+    AND json_extract(t.result_json, '$.preflight_failure') IN ('baseline_unavailable','preflight_timeout')
+    AND NOT EXISTS (SELECT 1 FROM task_retries r WHERE r.note_id=t.note_id AND r.previous_attempts=t.attempts)
+    AND NOT EXISTS (SELECT 1 FROM workspace_cleanup c WHERE c.workspace_key=t.workspace_key AND c.retiring<>{MR_CLEANUP_COMPLETE})
+    AND NOT EXISTS (SELECT 1 FROM tasks newer WHERE newer.session_key=t.session_key AND newer.note_id>t.note_id)"""
 
 # Retire source, report text and conversation while keeping the receipts needed
 # after cleanup. json_patch drops the absent fields instead of retaining nulls.
@@ -78,6 +113,7 @@ class Task:
     # Set only on the claim returned to the worker. The persisted attempt count
     # is sufficient to derive this again after another restart.
     attempt_limit_reached: bool = False
+    manual_retry_of: int | None = None
 
     @property
     def api_noteable(self) -> str:
@@ -175,6 +211,36 @@ CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks (state, note_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_workspace ON tasks (workspace_key, state);
 CREATE INDEX IF NOT EXISTS idx_tasks_history ON tasks (project_id, noteable_type, noteable_iid, finished_at DESC);
 
+CREATE TABLE IF NOT EXISTS task_progress (
+    note_id INTEGER PRIMARY KEY REFERENCES tasks(note_id) ON DELETE CASCADE,
+    events TEXT NOT NULL,
+    messages TEXT,
+    execution_route TEXT,
+    context_usage TEXT
+);
+
+CREATE TABLE IF NOT EXISTS task_stops (
+    note_id INTEGER PRIMARY KEY REFERENCES tasks(note_id) ON DELETE CASCADE,
+    actor_id INTEGER NOT NULL,
+    requested_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_pauses (
+    note_id INTEGER PRIMARY KEY REFERENCES tasks(note_id) ON DELETE CASCADE,
+    actor_id INTEGER NOT NULL,
+    requested_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_retries (
+    note_id INTEGER NOT NULL REFERENCES tasks(note_id) ON DELETE CASCADE,
+    actor_id INTEGER NOT NULL,
+    requested_at TEXT NOT NULL,
+    previous_attempts INTEGER NOT NULL,
+    previous_reply_note_id INTEGER,
+    failure TEXT NOT NULL,
+    PRIMARY KEY (note_id, previous_attempts)
+);
+
 CREATE TABLE IF NOT EXISTS workspace_cleanup (
     workspace_key TEXT PRIMARY KEY,
     retiring INTEGER NOT NULL DEFAULT 0
@@ -261,6 +327,20 @@ class Store:
     @staticmethod
     def _migrate(conn: sqlite3.Connection) -> None:
         """Bring a database created by an older build up to the current schema."""
+        progress_columns = {row["name"] for row in conn.execute("PRAGMA table_info(task_progress)")}
+        for name in ("execution_route", "context_usage"):
+            if name not in progress_columns:
+                conn.execute(f"ALTER TABLE task_progress ADD COLUMN {name} TEXT")
+        if "messages" not in progress_columns:
+            conn.executescript("""BEGIN IMMEDIATE;
+                ALTER TABLE task_progress ADD COLUMN messages TEXT;
+                UPDATE task_progress SET
+                    messages=(SELECT json_group_array(json(value)) FROM json_each(events)
+                              WHERE json_extract(value,'$.stage')='agent_message'),
+                    events=(SELECT json_group_array(json(value)) FROM json_each(events)
+                            WHERE json_extract(value,'$.stage') IS NOT 'agent_message');
+                COMMIT;
+            """)
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
         if "mode" not in columns:
             conn.execute("ALTER TABLE tasks ADD COLUMN mode TEXT NOT NULL DEFAULT 'live'")
@@ -280,7 +360,7 @@ class Store:
 
         # Pending tasks from an older release must not resume an MR-wide session.
         conn.execute("""UPDATE tasks SET session_key = workspace_key || ':' || discussion_id
-                        WHERE session_key = workspace_key AND state IN ('queued','running','sending')""")
+                        WHERE session_key = workspace_key AND state IN ('queued','running','sending','paused')""")
 
         # Schema 4 widened ``workspaces`` from "a path and a sha" to a record
         # that can survive a restart and be reasoned about by operators.
@@ -331,7 +411,7 @@ class Store:
                                     (key, note_id)).fetchone()):
                 return False
             conn.execute("""UPDATE tasks SET workspace_retired=1 WHERE workspace_key=? AND note_id<>?
-                            AND state IN ('replied','simulated','failed','needs_review')""", (key, note_id))
+                            AND state IN ('replied','simulated','failed','needs_review','canceled')""", (key, note_id))
             conn.execute("DELETE FROM sessions WHERE session_key=? OR session_key IN "
                          "(SELECT session_key FROM tasks WHERE workspace_key=?)", (key, key))
             conn.commit()
@@ -404,28 +484,39 @@ class Store:
 
     # -- queue ------------------------------------------------------------
 
-    def claim_next(self, max_attempts: int, project_id: int | None = None) -> Task | None:
+    def claim_next(self, max_attempts: int, project_id: int | None = None, *, allow_prepared_delivery=True) -> Task | None:
         """Claim the oldest task for execution or, once exhausted, failure delivery."""
         conn = self._connect()
         try:
             while True:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    "SELECT * FROM tasks t WHERE state = ? AND (? IS NULL OR t.project_id=?) AND NOT EXISTS (SELECT 1 FROM workspace_cleanup c "
+                    "SELECT t.*, (SELECT max(r.previous_attempts) FROM task_retries r WHERE r.note_id=t.note_id) "
+                    "AS previous_attempts FROM tasks t "
+                    "WHERE state = ? AND (? IS NULL OR t.project_id=?) "
+                    "AND (? OR t.mode<>'live' OR t.send_target IS NULL) AND NOT EXISTS (SELECT 1 FROM workspace_cleanup c "
                     "WHERE c.workspace_key=t.workspace_key AND c.retiring<>?) AND NOT EXISTS (SELECT 1 FROM tasks busy "
-                    "WHERE busy.workspace_key = t.workspace_key AND busy.state IN ('running','sending')) "
+                    "WHERE busy.workspace_key = t.workspace_key AND "
+                    "(busy.state IN ('running','sending') "
+                    "OR (busy.state='paused' AND (busy.started_at IS NOT NULL "
+                    "OR (t.send_target IS NULL AND busy.note_id<t.note_id))) "
+                    "OR (busy.state='queued' AND busy.send_target IS NOT NULL AND t.send_target IS NULL))) "
                     "ORDER BY note_id LIMIT 1",
-                    (STATE_QUEUED, project_id, project_id, MR_CLEANUP_COMPLETE),
+                    (STATE_QUEUED, project_id, project_id, allow_prepared_delivery, MR_CLEANUP_COMPLETE),
                 ).fetchone()
                 if row is None:
                     conn.execute("COMMIT")
                     return None
-                exhausted = row["attempts"] >= max_attempts
+                prepared = row["mode"] == "live" and row["send_target"] is not None
+                previous_attempts = row["previous_attempts"]
+                attempt_limit = max_attempts if previous_attempts is None else previous_attempts + 1
+                exhausted = not prepared and row["attempts"] >= attempt_limit
                 now = utc_now()
                 updated = conn.execute(
                     "UPDATE tasks SET state = ?, attempts = attempts + ?, "
                     "started_at = ?, updated_at = ? WHERE note_id = ? AND state = ?",
-                    (STATE_RUNNING, int(not exhausted), row["started_at"] if exhausted else now,
+                    (STATE_SENDING if prepared else STATE_RUNNING, int(not (exhausted or prepared)),
+                     row["started_at"] if exhausted or prepared else now,
                      now, row["note_id"], STATE_QUEUED),
                 )
                 if updated.rowcount != 1:  # pragma: no cover - single worker
@@ -435,7 +526,7 @@ class Store:
                     "SELECT * FROM tasks WHERE note_id = ?", (row["note_id"],)
                 ).fetchone()
                 conn.execute("COMMIT")
-                return _task_from_row(fresh, attempt_limit_reached=exhausted)
+                return _task_from_row(fresh, attempt_limit_reached=exhausted, manual_retry_of=previous_attempts)
         except Exception:
             try:
                 conn.execute("ROLLBACK")
@@ -454,6 +545,165 @@ class Store:
         finally:
             conn.close()
 
+    def request_stop(self, project_id, iid, note_id, actor_id, *, running_allowed):
+        """Serialize a user stop with queue claims and the first delivery write."""
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """SELECT state, s.requested_at FROM tasks t LEFT JOIN task_stops s USING (note_id)
+                   WHERE note_id=? AND project_id=? AND noteable_iid=? AND noteable_type='MergeRequest' AND mode='live'""",
+                (note_id, project_id, iid),
+            ).fetchone()
+            if row is None:
+                return "not_found"
+            state = row["state"]
+            if state == STATE_CANCELED and row["requested_at"]:
+                return "canceled"
+            if state == STATE_RUNNING and row["requested_at"]:
+                return "stopping"
+            if state not in (STATE_QUEUED, STATE_PAUSED) and (state != STATE_RUNNING or not running_allowed):
+                return "cannot_stop"
+            now = utc_now()
+            conn.execute("INSERT INTO task_stops VALUES (?, ?, ?)", (note_id, actor_id, now))
+            conn.execute("DELETE FROM task_pauses WHERE note_id=?", (note_id,))
+            if state != STATE_RUNNING:
+                conn.execute("UPDATE tasks SET state=?, updated_at=?, finished_at=? WHERE note_id=?",
+                             (STATE_CANCELED, now, now, note_id))
+            conn.execute("COMMIT")
+        return "stopping" if state == STATE_RUNNING else "canceled"
+
+    def request_pause(self, project_id, iid, note_id, actor_id, *, running_allowed):
+        """Record an intent; park queued work now and running work at a checkpoint."""
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """SELECT t.state, p.requested_at, s.note_id AS stopped
+                   FROM tasks t LEFT JOIN task_pauses p USING (note_id) LEFT JOIN task_stops s USING (note_id)
+                   WHERE t.note_id=? AND t.project_id=? AND t.noteable_iid=?
+                     AND t.noteable_type='MergeRequest' AND t.mode='live'""",
+                (note_id, project_id, iid),
+            ).fetchone()
+            if row is None:
+                return "not_found"
+            state = row["state"]
+            if state == STATE_PAUSED:
+                return STATE_PAUSED
+            if row["stopped"] or (state != STATE_QUEUED and (state != STATE_RUNNING or not running_allowed)):
+                return "cannot_pause"
+            if row["requested_at"]:
+                return "pausing"
+            now = utc_now()
+            conn.execute("INSERT INTO task_pauses VALUES (?, ?, ?)", (note_id, actor_id, now))
+            conn.execute("UPDATE tasks SET state=?, updated_at=? WHERE note_id=?",
+                         (STATE_PAUSED if state == STATE_QUEUED else STATE_RUNNING, now, note_id))
+            conn.execute("COMMIT")
+        return STATE_PAUSED if state == STATE_QUEUED else "pausing"
+
+    def resume_paused(self, project_id, iid, note_id):
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """SELECT state, workspace_key FROM tasks WHERE note_id=? AND project_id=?
+                     AND noteable_iid=? AND noteable_type='MergeRequest' AND mode='live'""",
+                (note_id, project_id, iid),
+            ).fetchone()
+            if row is None:
+                return "not_found"
+            if row["state"] != STATE_PAUSED or conn.execute(
+                "SELECT 1 FROM workspace_cleanup WHERE workspace_key=? AND retiring<>?",
+                (row["workspace_key"], MR_CLEANUP_COMPLETE),
+            ).fetchone():
+                return "cannot_resume"
+            conn.execute("DELETE FROM task_pauses WHERE note_id=?", (note_id,))
+            conn.execute("UPDATE tasks SET state=?, updated_at=? WHERE note_id=?",
+                         (STATE_QUEUED, utc_now(), note_id))
+            conn.execute("COMMIT")
+        return STATE_QUEUED
+
+    def retry_failed(self, project_id, iid, note_id, actor_id, expected_attempt):
+        """Requeue a specific failure that occurred before Worker admission."""
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                f"""SELECT t.attempts, t.reply_note_id, json_extract(t.result_json,'$.preflight_failure') AS failure,
+                           ({RETRYABLE_TASK_SQL}) AS eligible
+                    FROM tasks t WHERE t.note_id=? AND t.project_id=? AND t.noteable_iid=?
+                         AND t.noteable_type='MergeRequest' AND t.mode='live'""",
+                (note_id, project_id, iid),
+            ).fetchone()
+            if row is None:
+                return "not_found"
+            if not row["eligible"] or row["attempts"] != expected_attempt:
+                return "cannot_retry"
+            now = utc_now()
+            conn.execute("INSERT INTO task_retries VALUES (?, ?, ?, ?, ?, ?)",
+                         (note_id, actor_id, now, row["attempts"], row["reply_note_id"], row["failure"]))
+            conn.execute(
+                """UPDATE tasks SET state=?, reply_body=NULL, reply_note_id=NULL, result_json=NULL,
+                                     finished_at=NULL, last_error=NULL, updated_at=? WHERE note_id=?""",
+                (STATE_QUEUED, now, note_id),
+            )
+            conn.commit()
+        return STATE_QUEUED
+
+    def pause_requested(self, note_id):
+        with closing(self._connect()) as conn:
+            return conn.execute("SELECT 1 FROM task_pauses WHERE note_id=?", (note_id,)).fetchone() is not None
+
+    def finish_pause_before_execution(self, note_id):
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            stopped = conn.execute("SELECT 1 FROM task_stops WHERE note_id=?", (note_id,)).fetchone()
+            now = utc_now()
+            conn.execute(
+                """UPDATE tasks SET state=?, started_at=NULL, attempts=attempts-1,
+                                    updated_at=?, finished_at=?, last_error=?
+                   WHERE note_id=? AND state=?""",
+                (STATE_CANCELED if stopped else STATE_PAUSED, now, now if stopped else None,
+                 "stopped by user" if stopped else None, note_id, STATE_RUNNING),
+            )
+            conn.execute("COMMIT")
+
+    def hold_if_interrupted(self, note_id, error, result_json=None):
+        """Park ambiguous execution if a pause or stop was accepted."""
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            parked = self._hold_interrupted(conn, note_id, error, result_json)
+            conn.commit()
+            return parked
+
+    @staticmethod
+    def _hold_interrupted(conn, note_id, error, result_json):
+        now = utc_now()
+        parked = conn.execute(
+            """UPDATE tasks SET state=?, last_error=?, updated_at=?, finished_at=?,
+                                reply_body=NULL, send_target=NULL, result_json=coalesce(?,result_json)
+               WHERE note_id=? AND state=?
+                 AND (EXISTS (SELECT 1 FROM task_pauses p WHERE p.note_id=tasks.note_id)
+                      OR EXISTS (SELECT 1 FROM task_stops s WHERE s.note_id=tasks.note_id))""",
+            (STATE_NEEDS_REVIEW, error[:2000], now, now, result_json, note_id, STATE_RUNNING),
+        ).rowcount == 1
+        if parked:
+            conn.execute("DELETE FROM task_pauses WHERE note_id=?", (note_id,))
+        return parked
+
+    def finish_stopped(self, note_id, result_json=None, *, review=False):
+        """Settle a stopped run after execution has returned and released its slot."""
+        now = utc_now()
+        with closing(self._connect()) as conn:
+            return conn.execute(
+                """UPDATE tasks SET state=?, last_error=?, updated_at=?, finished_at=?,
+                   result_json=coalesce(?,result_json) WHERE note_id=? AND state=?
+                   AND EXISTS (SELECT 1 FROM task_stops s WHERE s.note_id=tasks.note_id)""",
+                (STATE_NEEDS_REVIEW if review else STATE_CANCELED,
+                 "stop outcome requires review" if review else "stopped by user",
+                 now, now, result_json, note_id, STATE_RUNNING),
+            ).rowcount == 1
+
+    def stop_requested(self, note_id):
+        with closing(self._connect()) as conn:
+            return conn.execute("SELECT 1 FROM task_stops WHERE note_id=?", (note_id,)).fetchone() is not None
+
     def record_publication(self, note_id, receipt):
         """Reconcile a remote write without changing delivery state or reply ID."""
         conn = self._connect()
@@ -464,19 +714,26 @@ class Store:
             conn.close()
 
     def begin_send(self, note_id: int, reply_body: str, *, target: str | None = None,
-                   result_json: str | None = None, error: str | None = None) -> bool:
+                   result_json: str | None = None, error: str | None = None, uncertain=False) -> bool:
         """Persist the exact outgoing text and outcome before the first POST."""
         if target not in (None, STATE_REPLIED, STATE_FAILED, STATE_NEEDS_REVIEW):
             raise ValueError("invalid delivery outcome")
-        conn = self._connect()
-        try:
-            return conn.execute(
-                "UPDATE tasks SET state = ?, reply_body = ?, send_target = ?, result_json = ?, last_error = ?, updated_at = ? "
-                "WHERE note_id = ? AND state = ?",
-                (STATE_SENDING, reply_body, target, result_json, error, utc_now(), note_id, STATE_RUNNING),
-            ).rowcount == 1
-        finally:
-            conn.close()
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if (uncertain or target == STATE_NEEDS_REVIEW) and self._hold_interrupted(
+                conn, note_id, error or "review required at task control checkpoint", result_json
+            ):
+                conn.commit()
+                return False
+            row = conn.execute(
+                "UPDATE tasks SET state = CASE WHEN EXISTS (SELECT 1 FROM task_pauses p WHERE p.note_id=tasks.note_id) "
+                "THEN ? ELSE ? END, reply_body = ?, send_target = ?, result_json = ?, last_error = ?, updated_at = ? "
+                "WHERE note_id = ? AND state = ? AND NOT EXISTS (SELECT 1 FROM task_stops s WHERE s.note_id=tasks.note_id) "
+                "RETURNING state",
+                (STATE_PAUSED, STATE_SENDING, reply_body, target, result_json, error, utc_now(), note_id, STATE_RUNNING),
+            ).fetchone()
+            conn.commit()
+            return row is not None and row["state"] == STATE_SENDING
 
     def save_review_delivery(self, note_id, progress, *, summary=None, incomplete=False):
         """Checkpoint inline receipts, atomically switching to the final reply when ready."""
@@ -499,7 +756,7 @@ class Store:
                 AND NOT EXISTS (SELECT 1 FROM workspace_cleanup c WHERE c.workspace_key=tasks.workspace_key
                                 AND c.retiring<>?)
                 AND NOT EXISTS (SELECT 1 FROM tasks busy WHERE busy.workspace_key=tasks.workspace_key
-                                AND busy.state IN ('running','sending'))""",
+                                AND busy.state IN ('running','sending','paused'))""",
                 (utc_now(), note_id, MR_CLEANUP_COMPLETE)).rowcount == 1
 
     def mark_replied(self, note_id: int, reply_note_id: int | None) -> None:
@@ -541,7 +798,8 @@ class Store:
         try:
             conn.execute(f"""UPDATE tasks SET state='needs_review', send_target=NULL,
                             reply_body=CASE WHEN {RETIRED_REVIEW_SQL} THEN NULL ELSE reply_body END,
-                            result_json=CASE WHEN {RETIRED_REVIEW_SQL} THEN {RETAINED_RESULT_SQL} ELSE result_json END,
+                            result_json=json_set(coalesce(CASE WHEN {RETIRED_REVIEW_SQL} THEN {RETAINED_RESULT_SQL}
+                                                         ELSE result_json END,'{{}}'),'$.reply_refused',1),
                             send_rejected=0, last_error=?, updated_at=?
                             WHERE note_id=? AND state='sending' AND send_target IS NOT NULL""",
                          (error, utc_now(), note_id))
@@ -653,16 +911,17 @@ class Store:
         finally:
             conn.close()
 
-    def requeue(self, note_id: int, error: str) -> None:
-        conn = self._connect()
-        try:
-            conn.execute(
-                "UPDATE tasks SET state = ?, last_error = ?, updated_at = ? "
-                "WHERE note_id = ?",
-                (STATE_QUEUED, error[:2000], utc_now(), note_id),
-            )
-        finally:
-            conn.close()
+    def requeue(self, note_id: int, error: str, *, uncertain=False, result_json=None) -> None:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not uncertain or not self._hold_interrupted(conn, note_id, error, result_json):
+                conn.execute(
+                    "UPDATE tasks SET state = CASE WHEN EXISTS (SELECT 1 FROM task_pauses p WHERE p.note_id=tasks.note_id) "
+                    "THEN ? ELSE ? END, last_error = ?, updated_at = ? "
+                    "WHERE note_id = ? AND state=? AND NOT EXISTS (SELECT 1 FROM task_stops s WHERE s.note_id=tasks.note_id)",
+                    (STATE_PAUSED, STATE_QUEUED, error[:2000], utc_now(), note_id, STATE_RUNNING),
+                )
+            conn.commit()
 
     def fail(self, note_id: int, error: str,
              result_json: str | None = None) -> None:
@@ -688,6 +947,22 @@ class Store:
         now = utc_now()
         conn = self._connect()
         try:
+            interrupted_stops = conn.execute(
+                "UPDATE tasks SET state=?, last_error=?, updated_at=? WHERE state=? "
+                "AND EXISTS (SELECT 1 FROM task_stops s WHERE s.note_id=tasks.note_id)",
+                (STATE_NEEDS_REVIEW, "interrupted while stopping; check Worker and write outcomes", now, STATE_RUNNING),
+            ).rowcount
+            interrupted_pauses = conn.execute(
+                "UPDATE tasks SET state=?, last_error=?, updated_at=? WHERE state=? "
+                "AND EXISTS (SELECT 1 FROM task_pauses p WHERE p.note_id=tasks.note_id)",
+                (STATE_NEEDS_REVIEW, "interrupted before the pause checkpoint; review the task outcome", now,
+                 STATE_RUNNING),
+            ).rowcount
+            interrupted_retries = conn.execute(
+                """UPDATE tasks SET state=?, last_error=?, updated_at=? WHERE state=?
+                   AND EXISTS (SELECT 1 FROM task_retries r WHERE r.note_id=tasks.note_id)""",
+                (STATE_NEEDS_REVIEW, "manual retry interrupted; review the execution outcome", now, STATE_RUNNING),
+            ).rowcount
             running = conn.execute(
                 "UPDATE tasks SET state = ?, last_error = ?, updated_at = ? "
                 "WHERE state = ?",
@@ -706,7 +981,8 @@ class Store:
                  "interrupted while sending; check the discussion before retrying",
                  now, STATE_SENDING),
             ).rowcount
-            return {"requeued": running + sending_dry, "needs_review": sending}
+            return {"requeued": running + sending_dry,
+                    "needs_review": sending + interrupted_stops + interrupted_pauses + interrupted_retries}
         finally:
             conn.close()
 
@@ -739,6 +1015,30 @@ class Store:
             ).fetchone()
         return _task_from_row(row) if row is not None else None
 
+    def stopped_predecessor(self, task):
+        """Provide context for a fresh user message after stopping an earlier turn."""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """WITH earlier AS (
+                     SELECT note_id, body, started_at, state FROM tasks
+                     WHERE project_id=? AND noteable_type=? AND noteable_iid=? AND discussion_id=?
+                       AND mode=? AND note_id<? AND workspace_retired=0
+                   )
+                   SELECT note_id, body, started_at FROM earlier JOIN task_stops USING (note_id)
+                   WHERE note_id>coalesce((SELECT max(note_id) FROM earlier WHERE state='replied'),0)
+                   ORDER BY (started_at IS NOT NULL) DESC, note_id DESC LIMIT 1""",
+                (task["project_id"], task["noteable_type"], task["noteable_iid"], task["discussion_id"],
+                 task["mode"], task["note_id"]),
+            ).fetchone()
+        if not row:
+            return None
+        response = "This request was stopped by a user before execution."
+        if row["started_at"]:
+            response = ("This run was stopped by a user. Its GitLab writes might already have taken effect. "
+                        "Use read-only verification before repeating any operation from this request.")
+        return {"note_id": row["note_id"], "goal": row["body"].encode()[:4096].decode("utf-8", "ignore"),
+                "response": response}
+
     def prior_notes(self, task: Task) -> tuple[tuple[int, ...], int | None]:
         """Confirmed discussion turns and the latest verified MR workspace."""
         conn = self._connect()
@@ -750,7 +1050,7 @@ class Store:
                    AND json_extract(result_json, '$.history_source') IS NULL
                    AND workspace_retired=0 AND materials_expired_at IS NULL
                    AND (state IN ('replied','simulated') OR
-                       (state IN ('failed','sending','needs_review') AND json_extract(result_json, '$.workspace_verified')=1))
+                       (state IN ('failed','sending','needs_review','canceled') AND json_extract(result_json, '$.workspace_verified')=1))
                    ORDER BY COALESCE(started_at,finished_at,created_at) DESC, note_id DESC LIMIT 1""",
                 scope).fetchone()
             turn_scope = """FROM tasks WHERE project_id=? AND noteable_type=? AND noteable_iid=?
@@ -951,6 +1251,177 @@ class Store:
 
     # -- inspection -------------------------------------------------------
 
+    def record_progress(self, note_id: int, stage: str, *, retry: int | None = None,
+                        retry_at: float | None = None, reason: str | None = None,
+                        activity: str | None = None, passed: int | None = None, failed: int | None = None,
+                        message: str | None = None, route=None, usage=None) -> None:
+        if stage not in PROGRESS_STAGES:
+            raise ValueError("unrecognized task progress stage")
+        event = {"stage": stage, "at": utc_now()}
+        if stage == "waiting_retry":
+            if retry is None or retry < 1 or retry_at is None or reason not in ("stream", "rate_limit"):
+                raise ValueError("invalid provider retry progress")
+            event.update(retry=retry, retry_at=retry_at, reason=reason)
+        if stage == "agent_update":
+            event.update(activity_fields(activity, passed, failed))
+        elif stage == "agent_message":
+            if not (safe_message := public_message(message)):
+                return
+            event["message"] = safe_message
+        elif stage in ("execution_route", "context_usage"):
+            fields = public_route(route or {}) if stage == "execution_route" else public_context_usage(usage or {})
+            if not fields:
+                return
+            event.update(fields)
+        try:
+            with closing(self._connect()) as conn:
+                # Progress is optional telemetry. Bound writer contention
+                # so it cannot stall a task or the Runtime channel.
+                conn.execute("PRAGMA busy_timeout = 250")
+                payload = json.dumps(event)
+                if stage in ("execution_route", "context_usage"):
+                    self._record_execution_telemetry(conn, note_id, stage, payload)
+                    return
+                if stage == "agent_message":
+                    conn.execute(
+                        """INSERT INTO task_progress(note_id, events, messages)
+                           SELECT note_id, '[]', json_array(json(:event)) FROM tasks
+                           WHERE note_id=:note_id AND state='running' AND mode='live'
+                             AND noteable_type='MergeRequest'
+                           ON CONFLICT(note_id) DO UPDATE SET
+                               messages=json_insert(coalesce(messages,'[]'),'$[#]',json(:event))
+                           WHERE coalesce(json_array_length(messages),0)<:limit
+                             AND json_extract(messages,'$[#-1].message') IS NOT :message""",
+                        {"note_id": note_id, "event": payload, "message": event["message"],
+                         "limit": PROGRESS_MESSAGE_LIMIT},
+                    )
+                    return
+                conn.execute(
+                    """INSERT INTO task_progress(note_id, events)
+                       SELECT note_id, json_array(json(:event)) FROM tasks
+                       WHERE note_id=:note_id AND state='running' AND mode='live'
+                         AND noteable_type='MergeRequest'
+                       ON CONFLICT(note_id) DO UPDATE SET events=json_insert(
+                           CASE WHEN json_array_length(events)>=:limit THEN json_remove(events,'$[0]')
+                                ELSE events END, '$[#]', json(:event))
+                       WHERE json_remove(json_extract(events,'$[#-1]'),'$.at') IS NOT json_remove(json(:event),'$.at')""",
+                    {"note_id": note_id, "event": payload, "limit": PROGRESS_EVENT_LIMIT},
+                )
+        except sqlite3.Error:
+            LOGGER.warning("Could not record progress for note %d", note_id)
+
+    @staticmethod
+    def _record_execution_telemetry(conn, note_id, stage, payload):
+        if stage == "execution_route":
+            conn.execute(
+                """INSERT INTO task_progress(note_id, events, execution_route)
+                   SELECT note_id, '[]', ? FROM tasks
+                   WHERE note_id=? AND state='running' AND mode='live' AND noteable_type='MergeRequest'
+                   ON CONFLICT(note_id) DO UPDATE SET execution_route=excluded.execution_route, context_usage=NULL""",
+                (payload, note_id),
+            )
+        else:
+            conn.execute(
+                """UPDATE task_progress SET context_usage=?
+                   WHERE note_id=? AND execution_route IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM tasks t WHERE t.note_id=task_progress.note_id
+                               AND t.state='running' AND t.mode='live' AND t.noteable_type='MergeRequest')""",
+                (payload, note_id),
+            )
+
+    def mr_progress(self, project_id: int, iid: int, discussion_id: str | None = None,
+                    before_note_id: int | None = None) -> list[dict[str, Any]]:
+        """Return bounded MR progress; scoped pages include a one-row lookahead."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"""SELECT t.note_id, t.discussion_id, t.state, t.attempts, t.created_at, t.updated_at,
+                          t.started_at, t.finished_at, t.reply_note_id, p.events, p.messages,
+                          p.execution_route, p.context_usage,
+                          s.requested_at,
+                          pause.requested_at AS pause_requested_at, ({RETRYABLE_TASK_SQL}) AS can_retry,
+                          (SELECT json_group_array(json_object('stage','manual_retry','at',requested_at,'reason',failure))
+                             FROM (SELECT requested_at,failure FROM task_retries retry WHERE retry.note_id=t.note_id
+                                   ORDER BY previous_attempts DESC LIMIT :event_limit)) AS retry_events,
+                          t.send_target, json_extract(t.result_json, '$.reply_refused') AS reply_refused,
+                          json_extract(t.result_json, '$.provider_failure') AS provider_failure,
+                          coalesce(json_extract(t.result_json, '$.preflight_failure'),
+                                   json_extract(t.result_json, '$.admission_reason')) AS admission_failure,
+                          json_extract(t.result_json, '$.status') AS execution_status
+                   FROM tasks t LEFT JOIN task_progress p USING (note_id) LEFT JOIN task_stops s USING (note_id)
+                                LEFT JOIN task_pauses pause USING (note_id)
+                   WHERE t.project_id=:project_id AND t.noteable_iid=:iid
+                     AND t.noteable_type='MergeRequest' AND t.mode='live'
+                     AND (:discussion_id IS NULL OR t.discussion_id=:discussion_id)
+                     AND (:before_note_id IS NULL OR t.note_id<:before_note_id)
+                   ORDER BY CASE WHEN :discussion_id IS NOT NULL THEN 0
+                                 WHEN t.state IN ('running','sending','paused') THEN 0
+                                 WHEN t.state='queued' THEN 1 ELSE 2 END,
+                            t.note_id DESC LIMIT :limit""",
+                {"project_id": project_id, "iid": iid, "discussion_id": discussion_id, "before_note_id": before_note_id,
+                 "limit": PROGRESS_TASK_LIMIT + int(discussion_id is not None), "event_limit": PROGRESS_EVENT_LIMIT},
+            ).fetchall()
+        tasks = []
+        for row in rows:
+            task = dict(row)
+            events = []
+            messages = json.loads(task.pop("messages") or "[]")
+            for event in json.loads(task["events"] or "[]"):
+                if event["stage"] == "agent_message":
+                    messages.append(event)
+                    continue
+                if event["stage"] != "agent_update":
+                    events.append(event)
+                    continue
+                try:
+                    fields = activity_fields(event.get("activity"), event.get("passed"), event.get("failed"))
+                except ValueError:
+                    continue  # Older progress text has no public activity code.
+                events.append({"stage": "agent_update", "at": event["at"], **fields})
+            requested_at = task.pop("requested_at")
+            pause_requested_at = task.pop("pause_requested_at")
+            retry_events = json.loads(task.pop("retry_events"))
+            if retry_events:
+                events += retry_events
+                events.sort(key=lambda event: event.get("at") or "")
+                events = events[-PROGRESS_EVENT_LIMIT:]
+            if requested_at:
+                events = events[-(PROGRESS_EVENT_LIMIT - 1):]
+                events.append({"stage": "stop_requested", "at": requested_at})
+            elif pause_requested_at and task["state"] in (STATE_RUNNING, STATE_PAUSED):
+                events = events[-(PROGRESS_EVENT_LIMIT - 1):]
+                events.append({"stage": "pause_requested", "at": pause_requested_at})
+            task["can_pause"] = task["state"] in (STATE_QUEUED, STATE_RUNNING) and not (
+                requested_at or pause_requested_at)
+            task["can_resume"] = task["state"] == STATE_PAUSED
+            task["can_retry"] = bool(task["can_retry"])
+            supplemental_events = []
+            for stage, validator in (("execution_route", public_route), ("context_usage", public_context_usage)):
+                if encoded := task.pop(stage):
+                    event = json.loads(encoded)
+                    if fields := validator(event):
+                        supplemental_events.append({"stage": stage, "at": event["at"], **fields})
+            for event in messages:
+                if message := public_message(event.get("message")):
+                    supplemental_events.append({"stage": "agent_message", "at": event["at"], "message": message})
+            if supplemental_events:
+                events.extend(supplemental_events)
+                events.sort(key=lambda event: event.get("at") or "")
+            task["events"] = events
+            send_target = task.pop("send_target")
+            reply_refused = task.pop("reply_refused")
+            provider = task.pop("provider_failure")
+            admission = task.pop("admission_failure")
+            execution_status = task.pop("execution_status")
+            if task["state"] == STATE_NEEDS_REVIEW:
+                task["failure"] = ("reply_unconfirmed" if send_target else
+                                   "reply_refused" if reply_refused else "outcome_unconfirmed")
+            elif task["state"] == STATE_FAILED:
+                task["failure"] = (provider if provider in ("stream", "rate_limit", "quota", "auth") else
+                                   PUBLIC_ADMISSION_FAILURES.get(admission) or
+                                   ("execution_timeout" if execution_status == "timed_out" else "execution_failed"))
+            tasks.append(task)
+        return tasks
+
     def get_task(self, note_id: int) -> Task | None:
         conn = self._connect()
         try:
@@ -1001,7 +1472,8 @@ class Store:
                           ensure_ascii=False, indent=2)
 
 
-def _task_from_row(row: sqlite3.Row | None, *, attempt_limit_reached: bool = False) -> Task:
+def _task_from_row(row: sqlite3.Row | None, *, attempt_limit_reached: bool = False,
+                   manual_retry_of: int | None = None) -> Task:
     assert row is not None
     return Task(
         note_id=row["note_id"],
@@ -1029,6 +1501,7 @@ def _task_from_row(row: sqlite3.Row | None, *, attempt_limit_reached: bool = Fal
         send_target=row["send_target"],
         send_rejected=bool(row["send_rejected"]),
         attempt_limit_reached=attempt_limit_reached,
+        manual_retry_of=manual_retry_of,
     )
 
 
