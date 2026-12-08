@@ -85,6 +85,19 @@ from pathlib import Path
 from site_fixture import fixture_site, write_profile
 
 inputs = Path(sys.argv[1])
+
+
+def configure_fixture_decision(opencode, release):
+    with tarfile.open(inputs / "archives" / f"{release}.tar") as archive:
+        control = archive.extractfile("agent/deploy/control/real-agent-control.service").read()
+    if b"@DECISION_CREDENTIAL@" not in control:
+        return False
+    opencode.update(auto_selector_profile="decision", profiles={
+        "decision": {"model": "deepseek-flash", "credential": "test-decision"},
+    })
+    return True
+
+
 site = fixture_site()
 site["resources"]["worker_policy"]["max_workers"] = 2
 site["agent"]["opencode"]["credential"] = "test-model"
@@ -101,19 +114,18 @@ if (inputs / "claude").is_file():
         "binary": "/opt/claude", "credential": "test-claude",
         "endpoint": site["gitlab"]["url"], "model": "claude-sonnet-4-6", "output_tokens": 2048,
     }
-with tarfile.open(inputs / "archives/two.tar") as archive:
-    control = archive.extractfile("agent/deploy/control/real-agent-control.service").read()
-if b"@DECISION_CREDENTIAL@" in control:
-    site["agent"]["opencode"].update(auto_selector_profile="decision", profiles={
-        "decision": {"model": "deepseek-flash", "credential": "test-decision"},
-    })
+candidate_decision = configure_fixture_decision(site["agent"]["opencode"], "two")
+if candidate_decision:
     (inputs / "task-decision").touch()
 write_profile(inputs / "candidate.toml", site)
-# The baseline exercises a single fixture model using the original OpenCode schema.
+
+# Rebuild the baseline profile before configuring its own decision model.
 opencode = site["agent"]["opencode"]
 site["agent"]["opencode"] = {
     key: opencode[key] for key in ("endpoint", "model", "context_tokens", "output_tokens", "credential")
 }
+if configure_fixture_decision(site["agent"]["opencode"], "one") or candidate_decision:
+    (inputs / "task-decision-credential").touch()
 site["gitlab"].pop("mcp_dry_run_enabled", None)
 if (inputs / "baseline-claude").is_file():
     site["agent"]["claude_code"]["binary"] = "/opt/baseline-claude"
