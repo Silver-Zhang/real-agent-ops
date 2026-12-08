@@ -19,6 +19,11 @@ GITLAB_WRITE_TOOLS = (
     "save_merge_request", "save_merge_request_review", "save_note", "save_pipeline", "save_work_item",
 )
 PROGRESS_PREFIX = "<!-- ra-progress -->"
+PROGRESS_ACTIVITIES = frozenset({
+    "inspect_diff", "inspect_ci", "compare_versions", "verify_finding", "prepare_check",
+    "confirmed_finding", "unconfirmed_finding", "build_passed", "build_failed", "writing_summary",
+})
+PROGRESS_TEST_COUNTS = re.compile(r"tests_result ([0-9]{1,5}) ([0-9]{1,5})")
 CREDENTIAL_PREFIX = (
     r"(?<![A-Za-z0-9_])(?:sk-|gl(?:pat|rt|ft|dt|so)-|gh[pousr]_|github_pat_|"
     r"xox[baprs]-|apikey_|ya29\.|akia|asia)[\w.-]+"
@@ -34,6 +39,20 @@ COMPACTION_HEADINGS = (
     "## Objective", "## Important Details", "## Work State", "### Completed", "### Active",
     "### Blocked", "## Next Move", "## Relevant Files",
 )
+
+
+def strip_leading_progress_codes(reply):
+    """Discard bare activity codes mistakenly emitted before the reply body."""
+    lines = reply.splitlines(keepends=True)
+    removed = False
+    for index, line in enumerate(lines):
+        code = line.rstrip()
+        if not code:
+            continue
+        if code not in PROGRESS_ACTIVITIES and not PROGRESS_TEST_COUNTS.fullmatch(code):
+            return "".join(lines[index:]) if removed else reply
+        removed = True
+    return "" if removed else reply
 
 
 class IncompleteReply(ValueError):
@@ -214,7 +233,8 @@ class OpenCodeBackend:
                     texts = []
         if expected_session and expected_session != session:
             return "", None
-        body = "\n\n".join(reply for reply in replies if reply.strip() and not is_compaction_summary(reply))
+        body = strip_leading_progress_codes(
+            "\n\n".join(reply for reply in replies if reply.strip() and not is_compaction_summary(reply)))
         if reason != "stop" or is_compaction_summary(replies[-1]):
             raise IncompleteReply(body)
         return body, session

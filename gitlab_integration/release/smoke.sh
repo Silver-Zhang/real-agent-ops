@@ -7,6 +7,7 @@ fixture=$(cat <<'RUBY'
 external_url 'http://127.0.0.1:8181'
 puma['worker_processes'] = 0
 sidekiq['concurrency'] = 5
+gitlab_rails['env'] = { 'ENABLE_RSPACK' => 'true' }
 prometheus_monitoring['enable'] = false
 registry['enable'] = false
 gitlab_exporter['enable'] = false
@@ -22,7 +23,7 @@ timeout 10m "$@" exec "$container" bash -ec '
         sleep 2
     done
 '
-asset=$("$@" exec "$container" gitlab-rails runner '
+assets=$("$@" exec "$container" gitlab-rails runner '
   has_route = Rails.application.routes.routes.any? do |route|
     route.defaults[:controller] == "projects/merge_requests/real_agent" &&
       route.defaults[:action] == "thread"
@@ -32,9 +33,17 @@ asset=$("$@" exec "$container" gitlab-rails runner '
   manifest = Gitlab::Webpack::Manifest
   asset = manifest.entrypoint_paths("pages.projects.merge_requests.show",
     manifest_filename: manifest::RSPACK_MANIFEST_FILENAME).find { |path| path.end_with?(".js") }
-  abort "Missing MR asset" unless asset
-  puts asset
+  runtime = manifest.entrypoint_paths("pages.sessions.new",
+    manifest_filename: manifest::RSPACK_MANIFEST_FILENAME).find { |path| File.basename(path).start_with?("runtime.") }
+  abort "Missing MR asset or login runtime" unless asset && runtime
+  puts "#{asset} #{runtime}"
 ')
-[[ $asset == /assets/webpack/*.js ]]
+read -r asset runtime <<< "$assets"
+[[ $asset == /assets/webpack/*.js && $runtime == /assets/webpack/runtime.*.js ]]
+page=$("$@" exec "$container" curl --fail --silent --show-error --max-time 10 http://127.0.0.1:8181/users/sign_in)
+if [[ $page != *"$runtime"* ]]; then
+    printf 'GitLab HTML did not select the Rspack runtime %s\n' "$runtime" >&2
+    exit 1
+fi
 "$@" exec "$container" curl --fail --silent --show-error --max-time 10 "http://127.0.0.1:8181$asset" >/dev/null
-printf 'Verified GitLab Rails route and served MR asset from %s\n' "$image"
+printf 'Verified GitLab Rails route, served MR asset and Rspack HTML from %s\n' "$image"

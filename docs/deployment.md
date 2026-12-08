@@ -6,7 +6,7 @@
 
 以 Git 的完整提交号标识 REAL Agent 版本。同一个提交写入 CI 产物的 `RELEASE_COMMIT`、宿主发布目录名和运行中的配置报告。功能分支提交、合并后 `main` 的提交、Server 29 现役提交分别核对。Agent 回帖中的 MR 基线提交标识该轮使用的业务源码。
 
-MR 任务面板需要同时具备 Control 端桥接功能和 GitLab 19.5.8 的原生页面集成。Server 29 继续沿用 Agent 发布流程。GitLab 页面集成作为单独的 GitLab 构建，在隔离实例验证后部署。 [GitLab 面板构建与回退](../gitlab_integration/README.md)
+MR 任务面板需要同时具备 Control 端桥接功能和锁定版本的 GitLab 原生页面集成。Server 29 继续沿用 Agent 发布流程。GitLab 页面集成作为单独的 GitLab 构建，在隔离实例验证后部署。 [GitLab 面板构建与回退](../gitlab_integration/README.md)
 
 从 Agent 主机读取运行版本和已安装的后端。
 

@@ -1268,6 +1268,8 @@ class Store:
             if not (safe_message := public_message(message)):
                 return
             event["message"] = safe_message
+            if activity is not None:
+                event.update(activity_fields(activity))
         elif stage in ("execution_route", "context_usage"):
             fields = public_route(route or {}) if stage == "execution_route" else public_context_usage(usage or {})
             if not fields:
@@ -1291,8 +1293,11 @@ class Store:
                            ON CONFLICT(note_id) DO UPDATE SET
                                messages=json_insert(coalesce(messages,'[]'),'$[#]',json(:event))
                            WHERE coalesce(json_array_length(messages),0)<:limit
-                             AND json_extract(messages,'$[#-1].message') IS NOT :message""",
-                        {"note_id": note_id, "event": payload, "message": event["message"],
+                             AND json_extract(messages,'$[#-1].message') IS NOT :message
+                             AND (:activity IS NULL OR NOT EXISTS (
+                                 SELECT 1 FROM json_each(messages)
+                                 WHERE json_extract(value,'$.activity')=:activity))""",
+                        {"note_id": note_id, "event": payload, "message": safe_message, "activity": activity,
                          "limit": PROGRESS_MESSAGE_LIMIT},
                     )
                     return

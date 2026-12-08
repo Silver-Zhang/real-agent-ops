@@ -46,7 +46,7 @@ class WorkerCaptureTests(WorkspaceTestCase):
             return json.dumps({"type": kind, "part": part, "sessionID": "ses_parent"}) + "\n"
 
         events = (event("step_start") + event("text", text="<!-- ra-progress --> Reading the diff.")
-                  + event("text", text="First finding")
+                  + event("text", text="inspect_diff\n\nFirst finding")
                   + event("tool_use", state={"output": "raw tool output"})
                   + event("step_finish", reason="tool-calls")
                   + event("step_start") + event("text", text="Second")

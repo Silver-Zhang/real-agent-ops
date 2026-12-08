@@ -82,6 +82,10 @@ class ClaudeResponseTests(unittest.TestCase):
                 return ClaudeCodeBackend.response(output, session)
 
             self.assertEqual(parse(answer, terminal), ("已核对", session))
+            body = "已核对\n\n```text\ninspect_ci\n```"
+            marked = "<!-- ra-progress --> message inspect_ci 流水线成功。\ninspect_ci\n\n" + body
+            answer_with_progress = {**answer, "message": {"content": [{"type": "text", "text": marked}]}}
+            self.assertEqual(parse(answer_with_progress, {**terminal, "result": marked}), (body, session))
             rate_limit = {"type": "rate_limit_event"}
             self.assertEqual(parse("[notice] fixture", rate_limit, answer, terminal, "notice"), ("已核对", session))
             self.assertEqual(parse('{"type":', answer, terminal), ("", None))
