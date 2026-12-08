@@ -7,7 +7,7 @@ import threading
 import unittest
 from unittest import mock
 
-from real_agent.executor import ExecutionContext, ExecutionResult, MockExecutor
+from real_agent.executor import ExecutionContext, ExecutionResult, ExecutionStatus, ExecutorError, ExecutorNeedsReview, MockExecutor
 from real_agent.gitlab import GitLabClient, GitLabReplyRefused, RecordingTransport
 from real_agent.ingress import Ingress
 from real_agent.store import (
@@ -85,6 +85,85 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(request["url"].endswith("/notes"))
         self.assertEqual(request["headers"]["PRIVATE-TOKEN"], "t")
         self.assertIn("2001", request["body"].decode())
+
+    def test_running_pause_resumes_frozen_reply_without_another_execution(self):
+        self.enqueue(2001, discussion_id=DISCUSSION_A)
+        self.enqueue(2002)
+        entered, release = threading.Event(), threading.Event()
+
+        class HoldingExecutor(RecordingExecutor):
+            def execute(self, context):
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError
+                return super().execute(context)
+
+        executor = HoldingExecutor()
+        worker = self.make_worker(executor)
+        consumer = threading.Thread(target=worker.process_one)
+        consumer.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            self.assertEqual(self.store.request_pause(98, 893, 2001, 7, running_allowed=True), "pausing")
+            self.assertEqual(self.store.get_task(2001).state, "running")
+        finally:
+            release.set()
+            consumer.join(5)
+        paused = self.store.get_task(2001)
+        self.assertEqual(paused.state, "paused")
+        self.assertEqual(len(executor.contexts), 1)
+        self.assertEqual(self.transport.requests, [])
+        self.assertIn("reply for 2001", paused.reply_body)
+        self.assertEqual(json.loads(paused.result_json)["executor_session_id"], "session-xyz")
+        # A delayed Webhook can arrive after the active task was parked.
+        self.enqueue(2000)
+        self.store = Store(self.store.path)
+        self.assertEqual(self.store.recover_inflight(), {"requeued": 0, "needs_review": 0})
+        self.assertIsNone(self.store.claim_next(3))
+        self.assertEqual(self.store.resume_paused(98, 893, 2001), "queued")
+        self.assertFalse(self.make_worker(dry_run=True).process_one())
+        self.assertTrue(self.make_worker(executor).process_one())
+        self.assertEqual(self.store.get_task(2000).state, STATE_QUEUED)
+        self.assertEqual(self.store.get_task(2002).state, STATE_QUEUED)
+        sent = self.store.get_task(2001)
+        self.assertEqual((sent.state, sent.reply_note_id, sent.attempts), (STATE_REPLIED, 1001, 1))
+        self.assertEqual(self.store.get_session(sent.session_key).executor_session_id, "session-xyz")
+        self.assertEqual(len(executor.contexts), 1)
+        request, = self.transport.requests
+        self.assertEqual(json.loads(request["body"])["body"], paused.reply_body)
+
+    def test_interrupted_uncertain_executor_never_retries_or_emits_a_notice(self):
+        failures = [
+            RuntimeError("worker disconnected"),
+            ExecutorError("retryable failure"),
+            ExecutorError("permanent failure", retryable=False),
+            ExecutorNeedsReview("artifact uncertain"),
+            ExecutionResult(status=ExecutionStatus.FAILED, retryable=True),
+            ExecutionResult(status=ExecutionStatus.FAILED, retryable=False),
+        ]
+        for index, action in enumerate(("pause", "stop")):
+            for offset, failure in enumerate(failures):
+                with self.subTest(action=action, failure=failure):
+                    note_id = index * len(failures) + offset + 2100
+                    self.enqueue(note_id)
+                    request = getattr(self.store, f"request_{action}")
+
+                    class InterruptedExecutor(RecordingExecutor):
+                        def execute(executor, context):
+                            expected = "pausing" if action == "pause" else "stopping"
+                            self.assertEqual(request(98, 893, note_id, 7, running_allowed=True), expected)
+                            if isinstance(failure, Exception):
+                                raise failure
+                            return failure
+
+                    worker = self.make_worker(InterruptedExecutor())
+                    self.assertTrue(worker.process_one())
+                    self.assertFalse(worker.process_one())
+                    task = self.store.get_task(note_id)
+                    self.assertEqual((task.state, task.attempts, task.send_target), (STATE_NEEDS_REVIEW, 1, None))
+                    self.assertEqual(self.store.resume_paused(98, 893, note_id), "cannot_resume")
+                    self.assertFalse(self.store.pause_requested(note_id))
+        self.assertEqual(self.transport.requests, [])
 
     def test_five_consumers_keep_sixth_mr_and_same_mr_waiting(self):
         arrived, release = threading.Barrier(6), threading.Event()
@@ -293,6 +372,20 @@ class WorkerTests(unittest.TestCase):
         worker.reconcile_deliveries()
         worker.reply_worker.send.assert_called_once()
         self.assertEqual(self.transport.requests, [])
+
+    def test_reply_keeps_one_platform_route_footer(self):
+        self.enqueue(2204)
+        worker = self.make_worker(RecordingExecutor())
+        worker.reply_worker = mock.Mock()
+        worker.reply_worker.send.return_value = 2304
+        footer = "本轮执行 · Claude Code · deepseek-flash · 推理强度 xhigh"
+        result = ExecutionResult(body=f"已完成。\n\n{footer}\n\n{footer}",
+                                 metadata={"task_route": {"backend": "claude-code", "model": "deepseek-flash",
+                                                          "effort": "xhigh"}})
+        with mock.patch.object(worker.executor, "execute", return_value=result):
+            self.assertTrue(worker.process_one())
+        self.assertEqual(worker.reply_worker.send.call_args.args[1],
+                         f"已完成。\n\n{footer}\n\n<!-- real-agent:note-2204 -->")
 
     def test_session_turn_is_incremented_per_task(self):
         self.enqueue(2006, note_type="DiffNote")

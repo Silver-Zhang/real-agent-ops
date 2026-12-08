@@ -10,6 +10,7 @@ import time
 import unittest
 
 from real_agent.store import (
+    PROGRESS_EVENT_LIMIT,
     RETAINED_RESULT_SQL,
     STATE_FAILED,
     STATE_NEEDS_REVIEW,
@@ -62,6 +63,39 @@ class StoreTests(unittest.TestCase):
         self.assertIsNone(self.store.claim_next(3, 496))
         self.assertEqual(self.store.get_task(1).state, "queued")
         self.assertEqual(self.store.claim_next(3).note_id, 1)
+
+    def test_mr_progress_is_bounded_and_scoped_and_survives_restart(self):
+        enqueue(self.store, note_id=1, body="@real-agent private fixture prompt")
+        enqueue(self.store, note_id=2, iid=2)
+        enqueue(self.store, note_id=3, project_id=496)
+        enqueue(self.store, note_id=4, mode="dry_run")
+        self.store.record_progress(1, "checking_mr")  # still queued
+        self.assertEqual(self.store.mr_progress(98, 893)[0]["events"], [])
+        self.assertEqual(self.store.claim_next(1).note_id, 1)
+        self.assertEqual(self.store.claim_next(1).note_id, 2)
+        self.assertEqual(self.store.claim_next(1).note_id, 3)
+        for _ in range(PROGRESS_EVENT_LIMIT):
+            self.store.record_progress(1, "checking_mr")
+            self.store.record_progress(1, "selecting_route")
+        self.store.record_progress(1, "waiting_retry", retry=1, retry_at=12345.0, reason="rate_limit")
+        self.store.record_progress(1, "waiting_retry", retry=1, retry_at=12345.0, reason="rate_limit")
+        self.store.record_progress(2, "running_compute")
+        self.store.record_progress(3, "preparing_worker")
+        self.store.begin_send(1, "private fixture reply")
+        self.store.mark_replied(1, 501)
+        self.store.record_progress(1, "running_agent")  # stale update after delivery
+        reopened = Store(self.store.path)
+        record, = reopened.mr_progress(98, 893)
+        self.assertEqual((record["note_id"], record["discussion_id"], record["state"], record["reply_note_id"]),
+                         (1, DISCUSSION_A, STATE_REPLIED, 501))
+        events = record["events"]
+        self.assertEqual(len(events), PROGRESS_EVENT_LIMIT)
+        self.assertEqual(events[-2]["stage"], "selecting_route")
+        self.assertEqual({k: v for k, v in events[-1].items() if k != "at"},
+                         {"stage": "waiting_retry", "retry": 1, "retry_at": 12345.0, "reason": "rate_limit"})
+        self.assertNotIn("private fixture", json.dumps(record))
+        self.assertEqual(reopened.mr_progress(98, 2)[0]["events"][0]["stage"], "running_compute")
+        self.assertEqual(reopened.mr_progress(496, 893)[0]["events"][0]["stage"], "preparing_worker")
 
     def test_route_survives_restart_and_receipt_retention_and_stays_in_one_live_mr_discussion(self):
         task = dict(project_id=98, noteable_type="MergeRequest", noteable_iid=893, discussion_id=DISCUSSION_A,

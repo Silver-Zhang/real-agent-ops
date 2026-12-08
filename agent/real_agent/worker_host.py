@@ -33,6 +33,18 @@ class WorkerHost:
     def fence(self, note_id):
         return self.tasks.fence(note_id)
 
+    def request_stop(self, project_id, iid, note_id, actor_id):
+        return self.tasks.request_stop(project_id, iid, note_id, actor_id)
+
+    def request_pause(self, project_id, iid, note_id, actor_id):
+        return self.tasks.request_pause(project_id, iid, note_id, actor_id)
+
+    def request_resume(self, project_id, iid, note_id, actor_id):
+        return self.tasks.request_resume(project_id, iid, note_id, actor_id)
+
+    def request_retry(self, project_id, iid, note_id, actor_id, expected_attempt):
+        return self.tasks.request_retry(project_id, iid, note_id, actor_id, expected_attempt)
+
     def notify(self, project, iid):
         self.retention.notify(project, iid)
 
@@ -49,7 +61,9 @@ class Supervisor(BaseManager):
     pass
 
 
-Supervisor.register("worker", WorkerHost, exposed=("execute", "fence", "task_budget", "notify", "start_retention", "close"))
+Supervisor.register("worker", WorkerHost, exposed=("execute", "fence", "request_stop", "request_pause",
+                                                   "request_resume", "request_retry", "task_budget", "notify",
+                                                   "start_retention", "close"))
 
 
 class ControlClient(ControlWorkerExecutor):

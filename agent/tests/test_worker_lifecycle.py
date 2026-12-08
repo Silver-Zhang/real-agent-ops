@@ -419,7 +419,7 @@ class WorkerLifecycleTests(PipelineFixture):
                 data = json.loads(request.read_text())
                 data["deadline_monotonic"] = time.monotonic() + 1.5
                 request.write_text(json.dumps(data))
-            env = dict(os.environ, RA_CONTROL=str(self.control), RA_OPENCODE=str(program),
+            env = dict(os.environ, RA_CONTROL=str(self.control), RA_OPENCODE=str(program), RA_CLAUDE=str(program),
                        RA_JOB_SOCKET=str(self.control / "job.sock"), CREDENTIALS_DIRECTORY=str(self.tmp),
                        PYTHONPATH=str(Path(__file__).resolve().parents[1]))
             runner = "from real_agent import worker_runner\n"
@@ -1246,6 +1246,103 @@ print(json.dumps(dict(type='step_finish', part=dict(reason='stop'))))
                 self.assertEqual(task.state, "simulated" if dry_run else "replied")
                 self.assertTrue(task.reply_body.startswith(f"fixture {expected}"), task.reply_body)
 
+    def test_claude_shares_retry_budget_for_stream_and_rate_limit_without_repeating_writes(self):
+        self.retention_fixture()
+        self.enterContext(mock.patch.dict(os.environ, RA_GITLAB_BASE_URL="https://git.invalid"))
+        (self.tmp / "gitlab-mcp-token").write_text("fixture-mcp")
+        (self.tmp / "claude-api-key").touch()
+        self.enterContext(mock.patch("real_agent.worker_execution.RATE_LIMIT_BACKOFF_SECONDS", (.03, .06)))
+        model = {"endpoint": "https://relay.invalid", "model": "fixture", "output_tokens": 1024, "timeout": 0,
+                 "effort": "xhigh"}
+        self.backend.task_store = self.store
+        self.backend.factory = lambda source, jobs: WorkerExecutor(
+            source, self.client, jobs, self.unit, model, adapters=("claude-code",), default_adapter="claude-code",
+            progress_store=self.store)
+        self.child = """import json, os, re, sys
+from pathlib import Path
+
+request = json.load(sys.stdin)
+number = request["gitlab_context"]["note_id"]
+base = Path(os.environ["CREDENTIALS_DIRECTORY"])
+attempts = base / f"attempts-{number}"
+attempt = len(attempts.read_text().splitlines()) + 1 if attempts.exists() else 1
+session = "12345678-abcd-4def-8000-0123456789ab"
+state = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / re.sub(r"[^A-Za-z0-9]", "-", os.getcwd())
+state.mkdir(parents=True, exist_ok=True)
+path = state / (session + ".jsonl")
+writes_allowed = "mcp__gitlab__save_note" in sys.argv[sys.argv.index("--allowedTools") + 1].split(",")
+assert sys.argv[sys.argv.index("--model") + 1] == "fixture"
+assert sys.argv[sys.argv.index("--effort") + 1] == "xhigh"
+with attempts.open("a") as log:
+    print("resume" if "--resume" in sys.argv else "start", file=log)
+if attempt == 1:
+    assert "--resume" not in sys.argv
+    assert writes_allowed
+    path.write_text("{}\\n")
+    tool = "mcp__gitlab__get_merge_request"
+    if number == 2:
+        tool = "mcp__gitlab__save_note"
+        with (base / "published-comments").open("a") as notes:
+            print("comment 42", file=notes)
+    print(json.dumps(dict(type="assistant", session_id=session, message=dict(content=[
+        dict(type="tool_use", name=tool)]))))
+else:
+    assert Path(sys.argv[sys.argv.index("--resume") + 1]) == path
+    assert "upstream_recovery" in request
+    assert writes_allowed == (number != 2)
+    if number == 2:
+        assert sys.argv[sys.argv.index("--tools") + 1] == "Read,Glob,Grep"
+        assert (base / "published-comments").read_text() == "comment 42\\n"
+    if attempt == 3 and number in (1, 2):
+        print(json.dumps(dict(type="result", session_id=session, is_error=False,
+                              subtype="success", result="Recovered", stop_reason="end_turn")))
+        sys.exit(0)
+error = "API Error: upstream stream idle for 5m0s"
+if number == 1 and attempt == 2:
+    error = "API Error: upstream stream disconnected: unexpected EOF"
+if number == 2 and attempt == 2 or number == 6:
+    error = "API Error: Request rejected (429) · Fixture temporary throttling."
+if number == 4:
+    error = "Failed to authenticate. API Error: 401 Fixture invalid credentials."
+if number == 5:
+    error = "API Error: Request rejected (429) · You have reached your API usage limits."
+print(json.dumps(dict(type="result", session_id=session, is_error=True, errors=[error])))
+sys.exit(1)
+"""
+        for number, (state, attempts) in enumerate(
+                (("replied", 3), ("replied", 3), ("failed", 3), ("failed", 1), ("failed", 1), ("failed", 3)), 1):
+            with self.subTest(note=number):
+                payload = note_payload(note_id=number, project_id=98, project_path="lab/synthetic", iid=1,
+                                       discussion_id=f"retry-thread-{number}", body="@real-agent fixture task")
+                self.assertEqual(self.ingress.handle_payload(payload)[1]["status"], "queued")
+                self.assertTrue(self.consumer.process_one())
+                task = self.store.get_task(number)
+                self.assertEqual((task.state, task.attempts, task.reply_note_id), (state, 1, 1000 + number))
+                self.assertEqual((self.tmp / f"attempts-{number}").read_text().splitlines(),
+                                 ["start"] + ["resume"] * (attempts - 1))
+                self.assertEqual(self.ingress.handle_payload(payload)[1]["status"], "duplicate")
+                self.assertFalse(self.consumer.process_one())
+        for number, delays in ((2, [0, .06]), (6, [.03, .06])):
+            stderr = (self.backend.directory(number) / "agent.stderr.log").read_text()
+            retry_events = [json.loads(line.removeprefix("RA_WORKER ")) for line in stderr.splitlines()
+                            if line.startswith("RA_WORKER ") and '"AGENT_RETRY"' in line]
+            self.assertEqual([event["delay_seconds"] for event in retry_events], delays)
+        by_note = {row["note_id"]: row for row in self.store.mr_progress(98, 1)}
+        progress = by_note[2]["events"]
+        self.assertEqual([event["stage"] for event in progress[:2]], ["checking_mr", "preparing_worker"])
+        waits = [event for event in progress if event["stage"] == "waiting_retry"]
+        self.assertEqual([(event["retry"], event["reason"]) for event in waits], [(1, "stream"), (2, "rate_limit")])
+        self.assertGreaterEqual(waits[1]["retry_at"], waits[0]["retry_at"])
+        self.assertEqual(by_note[2]["reply_note_id"], 1002)
+        self.assertEqual((self.tmp / "published-comments").read_text().splitlines(), ["comment 42"])
+        replies = [json.loads(request["body"])["body"] for request in self.transport.requests]
+        self.assertEqual(len(replies), 6)
+        self.assertTrue(all(reply.startswith("Recovered") for reply in replies[:2]))
+        self.assertIn("上游响应流中断。已自动续跑 2 次。", replies[2])
+        self.assertIn("拒绝认证", replies[3])
+        self.assertIn("额度或余额已耗尽", replies[4])
+        self.assertIn("上游模型服务暂时限流。已自动续跑 2 次。", replies[5])
+
     def test_opencode_incomplete_reply_posts_verified_excerpt_as_failure(self):
         self.retention_fixture()
         self.child = """import json
@@ -1512,7 +1609,8 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         proposal_task = self.store.get_task(1)
         with mock.patch.object(self.backend.gitlab, "discussion", return_value=[
                 {"id": proposal_task.reply_note_id, "body": proposal_task.reply_body}]):
-            confirmation = note(approval, "我同意发布。")
+            marker = f"<!-- real-agent-followup:{proposal_task.note_id}:d43a761a-cf25-4254-9ad4-595bd9153ad2 -->"
+            confirmation = note(approval, "我同意发布。\n\n" + marker)
         sha = self.origin.branch_head(self.origin.branch)
         self.assertNotEqual(sha, before)
         result = self.backend.status(approval)["result"]
@@ -1694,6 +1792,199 @@ print('{"type":"step_finish","part":{"reason":"stop"}}')
         self.retention.run(project=98, mr=1, apply=True)
         self.retained_note(3, "thread")
         self.assertEqual(self.store.get_task(3).state, "replied")
+
+    def test_panel_pause_at_preflight_does_not_launch_or_consume_an_attempt(self):
+        self.retention_fixture()
+        self.backend.task_store = self.store
+        payload = note_payload(note_id=1, project_id=98, project_path="lab/synthetic", iid=1,
+                               discussion_id="thread", body="@real-agent hold before execution")
+        self.assertEqual(self.ingress.handle_payload(payload)[1]["status"], "queued")
+
+        def pause_before_admission(*args):
+            self.assertEqual(self.backend.request_pause(98, 1, 1, 7), "pausing")
+            return self.baseline()
+
+        with mock.patch.object(self.consumer.executor, "resolve_baseline", side_effect=pause_before_admission):
+            self.assertTrue(self.consumer.process_one())
+        self.unit.start.assert_not_called()
+        self.assertFalse(self.backend.directory(1).exists())
+        paused = self.store.get_task(1)
+        self.assertEqual((paused.state, paused.attempts), ("paused", 0))
+        self.assertIsNone(self.store.mr_progress(98, 1)[0]["started_at"])
+        self.assertEqual(self.backend.request_resume(98, 1, 1, 7), "queued")
+        self.child = (
+            'print(\'{"type":"text","sessionID":"ses_1","part":{"text":"resumed once"}}\')\n'
+            'print(\'{"type":"step_finish","part":{"reason":"stop"}}\')\n'
+        )
+        self.assertTrue(self.consumer.process_one())
+        self.unit.start.assert_called_once()
+        self.assertEqual(self.store.get_task(1).state, "replied")
+        self.assertIn("resumed once", self.store.get_task(1).reply_body)
+
+    def test_mr_close_retires_paused_work_without_sending(self):
+        self.retention_fixture()
+        self.backend.task_store = self.store
+        payload = note_payload(note_id=1, project_id=98, project_path="lab/synthetic", iid=1,
+                               discussion_id="thread", body="@real-agent park this task")
+        self.assertEqual(self.ingress.handle_payload(payload)[1]["status"], "queued")
+        self.assertEqual(self.store.claim_next(3).note_id, 1)
+        self.assertEqual(self.backend.request_pause(98, 1, 1, 7), "pausing")
+        self.assertFalse(self.store.begin_send(1, "stored result", target="replied"))
+        self.assertEqual(self.store.get_task(1).state, "paused")
+        self.metadata.merge_request_state.return_value = "closed"
+        self.assertEqual(self.mr_hook("close")[1]["status"], "queued")
+        cleanup = self.retention.run(project=98, mr=1, apply=True)["items"][0]
+        self.assertTrue(cleanup["applied"])
+        self.assertEqual(self.backend.request_resume(98, 1, 1, 7), "cannot_resume")
+        self.assertEqual(self.store.get_task(1).state, "failed")
+        self.assertFalse(self.consumer.process_one())
+        self.unit.start.assert_not_called()
+        self.assertEqual(self.transport.requests, [])
+
+    def test_manual_retry_rechecks_preflight_and_writes_one_new_receipt(self):
+        self.retention_fixture()
+        self.backend.task_store = self.store
+        payload = note_payload(note_id=1, project_id=98, project_path="lab/synthetic", iid=1,
+                               discussion_id="thread", body="@real-agent verify the current baseline")
+        self.assertEqual(self.ingress.handle_payload(payload)[1]["status"], "queued")
+        with mock.patch.object(self.consumer.executor, "resolve_baseline", side_effect=TimeoutError):
+            self.assertTrue(self.consumer.process_one())
+        self.unit.start.assert_not_called()
+        self.assertFalse(self.backend.directory(1).exists())
+        failed = self.store.get_task(1)
+        self.assertEqual((failed.state, failed.reply_note_id, failed.attempts), ("failed", 1001, 1))
+        self.assertEqual(self.backend.request_retry(98, 1, 1, 7, failed.attempts), "queued")
+        self.assertEqual(self.backend.request_retry(98, 1, 1, 7, failed.attempts), "cannot_retry")
+        self.child = (
+            'print(\'{"type":"text","sessionID":"ses_1","part":{"text":"verified baseline"}}\')\n'
+            'print(\'{"type":"step_finish","part":{"reason":"stop"}}\')\n'
+        )
+        self.assertTrue(self.consumer.process_one())
+        self.assertEqual(self.ingress.handle_payload(payload)[1]["status"], "duplicate")
+        self.assertFalse(self.consumer.process_one())
+        self.unit.start.assert_called_once()
+        self.assertEqual(self.store.get_task(1).reply_note_id, 1002)
+        self.assertEqual(self.store.get_session(failed.session_key).turns, 1)
+        messages = [json.loads(req["body"])["body"] for req in self.transport.requests]
+        self.assertEqual(len(messages), 2)
+        self.assertIn("<!-- real-agent:note-1 -->", messages[0])
+        self.assertIn("<!-- real-agent:note-1-retry-1 -->", messages[1])
+        with closing(self.store._connect()) as db:
+            receipt = db.execute("SELECT previous_reply_note_id FROM task_retries WHERE note_id=1").fetchone()[0]
+        self.assertEqual(receipt, failed.reply_note_id)
+
+    def test_live_native_cli_launch_message_and_context_are_projected(self):
+        self.retention_fixture()
+        self.backend.task_store = self.store
+        factory = self.backend.factory
+
+        def executor_with_progress(source, jobs):
+            executor = factory(source, jobs)
+            executor.progress_store = self.store
+            policy = executor.policy
+
+            def requested_route(context, control):
+                request, mode = policy(context, control)
+                request["task_route"] = {"backend": "opencode", "model": "requested-model",
+                                         "provider": "requested-provider", "selector": "jev-latest",
+                                         "selector_protocol": "jev"}
+                return request, mode
+
+            executor.policy = requested_route
+            return executor
+
+        self.backend.factory = executor_with_progress
+        payload = note_payload(note_id=1, project_id=98, project_path="lab/synthetic", iid=1,
+                               discussion_id="thread", body="@real-agent check progress")
+        self.assertEqual(self.ingress.handle_payload(payload)[1]["status"], "queued")
+        self.child = r"""import json
+print(json.dumps(dict(type='text', sessionID='ses_1',
+    part=dict(text='<!-- ra-progress --> message Finished inspecting the fixture.\nFinal reply text.'))))
+print(json.dumps(dict(type='step_finish', part=dict(reason='stop',
+    tokens={'input': 11, 'cache': {'read': 50, 'write': 5}}))))
+"""
+        self.assertTrue(self.consumer.process_one())
+        task, = self.store.mr_progress(98, 1)
+        self.assertEqual(task["state"], "replied")
+        route, = [event for event in task["events"] if event["stage"] == "execution_route"]
+        self.assertEqual((route["backend"], route["model"], route["context"]), ("opencode", "fixture", "new"))
+        self.assertEqual((route["provider"], route["selector"], route["selector_protocol"]),
+                         ("openai-compatible", "jev-latest", "jev"))
+        message, = [event for event in task["events"] if event["stage"] == "agent_message"]
+        self.assertEqual(message["message"], "Finished inspecting the fixture.")
+        usage, = [event for event in task["events"] if event["stage"] == "context_usage"]
+        self.assertEqual((usage["input_tokens"], usage["context_window"], usage["window_source"]),
+                         (66, 8192, "configured"))
+        self.assertNotIn("Final reply text", json.dumps(task))
+        self.assertIn("Final reply text", self.store.get_task(1).reply_body)
+        self.assertNotIn("Finished inspecting", self.store.get_task(1).reply_body)
+
+    def test_panel_stop_drains_the_worker_and_preserves_a_queued_followup(self):
+        self.retention_fixture()
+        self.backend.task_store = self.store
+        self.retained_note(1, "thread")
+        running = note_payload(note_id=2, project_id=98, project_path="lab/synthetic", iid=1,
+                               discussion_id="thread", body="@real-agent start the earlier check")
+        queued = note_payload(note_id=3, project_id=98, project_path="lab/synthetic", iid=1,
+                              discussion_id="thread", body="@real-agent check the serial case instead")
+        for payload in (running, queued):
+            self.assertEqual(self.ingress.handle_payload(payload)[1]["status"], "queued")
+        ready = threading.Event()
+
+        def start(key):
+            self.start_worker(key)
+            executor = self.backend.active_tasks[2].executor
+            response = executor.channel_request({"kind": "compute", "action": "open", "session": "build",
+                                                 "tty": False, "argv": ["/bin/true"]})
+            self.assertEqual(response, {"session": "build"})
+            self.observed.update(ActiveState="active", SubState="running")
+            ready.set()
+
+        self.unit.start.side_effect = start
+        worker = threading.Thread(target=self.consumer.process_one, daemon=True)
+        with mock.patch.object(self.runtime.environments, "shared_source", return_value=self.source):
+            worker.start()
+            try:
+                self.assertTrue(ready.wait(5))
+                self.assertEqual(self.backend.request_stop(98, 2, 2, 7), "not_found")
+                self.assertEqual(self.backend.request_stop(98, 1, 2, 7), "stopping")
+            finally:
+                worker.join(8)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(self.compute.containers)
+        self.assertTrue(self.build.is_dir())
+        self.assertEqual(self.store.get_task(2).state, "canceled")
+        self.assertIsNone(self.store.get_task(2).reply_note_id)
+        self.assertEqual(len(self.transport.requests), 1)
+        self.assertEqual(self.store.get_task(3).state, "queued")
+        self.assertEqual(self.ingress.handle_payload(running)[1]["status"], "duplicate")
+
+        self.unit.start.side_effect = self.start_worker
+        self.child = """import json, sys
+prompt = json.load(sys.stdin)
+assert '--session' in sys.argv and sys.argv[sys.argv.index('--session') + 1] == 'ses_1'
+assert prompt['current_goal'] == '@real-agent check the serial case instead'
+assert prompt['previous_notes'][-1]['note_id'] == 2
+assert 'read-only verification' in prompt['previous_notes'][-1]['response']
+print(json.dumps(dict(type='text', sessionID='ses_1', part=dict(text='serial case checked'))))
+print(json.dumps(dict(type='step_finish', part=dict(reason='stop'))))
+"""
+        self.assertTrue(self.consumer.process_one())
+        self.assertEqual(self.store.get_task(3).state, "replied")
+        self.assertIn("serial case checked", self.store.get_task(3).reply_body)
+        self.assertEqual(len(self.transport.requests), 2)
+
+        self.metadata.merge_request_state.return_value = "closed"
+        self.assertTrue(self.retention.run(project=98, mr=1, apply=True)["items"][0]["applied"])
+        self.assertEqual(self.retention.run(project=98, mr=1, apply=True)["items"][0]["skip"], "MR already cleaned")
+        self.assertEqual(self.store.get_task(2).body, "")
+        retired = {row["note_id"]: row for row in self.store.mr_progress(98, 1)}
+        self.assertEqual((retired[2]["state"], retired[3]["reply_note_id"]), ("canceled", 1002))
+        self.assertEqual(retired[3]["events"], [])
+        self.metadata.merge_request_state.return_value = "opened"
+        self.retention.run(project=98, mr=1, apply=True)
+        self.retained_note(4, "thread")
+        self.assertIsNone(self.backend.status(4)["request"]["prior"]["workspace_note"])
 
     def test_close_webhook_cancels_active_task_and_finishes_queued_work(self):
         self.retention_fixture()

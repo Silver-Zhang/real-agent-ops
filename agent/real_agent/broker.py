@@ -248,6 +248,43 @@ class TaskManager:
                     _write_json(self.directory(note_id) / "CLEANUP-REVIEW.json", {"reason": "executor cancellation uncertain"})
         return True
 
+    def request_stop(self, project_id, iid, note_id, actor_id):
+        # The same lock protects admission, publication and finalization.
+        with self.lock:
+            active = self.active_tasks.get(note_id)
+            running_allowed = not active.publishing if active else not (self.directory(note_id) / "state.json").exists()
+            status = self.task_store.request_stop(project_id, iid, note_id, actor_id,
+                                                  running_allowed=running_allowed)
+            if status == "stopping" and active is not None and not active.canceling.is_set():
+                self.cancel(note_id)
+            return status
+
+    def request_pause(self, project_id, iid, note_id, actor_id):
+        with self.lock:
+            active = self.active_tasks.get(note_id)
+            task = self.task_store.get_task(note_id)
+            # A separately authorized publication may already have crossed its
+            # write boundary. Let that operation and its receipt settle normally.
+            running_allowed = not (
+                (active and active.publishing) or (task and confirms_publication(task.body, self.bot_username))
+            )
+            return self.task_store.request_pause(project_id, iid, note_id, actor_id,
+                                                 running_allowed=running_allowed)
+
+    def request_resume(self, project_id, iid, note_id, actor_id):
+        return self.task_store.resume_paused(project_id, iid, note_id)
+
+    def request_retry(self, project_id, iid, note_id, actor_id, expected_attempt):
+        with self.lock:
+            task = self.task_store.get_task(note_id)
+            if task is None or (task.project_id, task.noteable_iid, task.noteable_type, task.mode) != (
+                project_id, iid, "MergeRequest", "live"
+            ):
+                return "not_found"
+            if self.directory(note_id).exists() or confirms_publication(task.body, self.bot_username):
+                return "cannot_retry"
+            return self.task_store.retry_failed(project_id, iid, note_id, actor_id, expected_attempt)
+
     def check_storage(self, reserve=0):
         if self.storage is not None:
             self.storage.check(reserve=reserve)
@@ -505,7 +542,10 @@ class TaskManager:
             raise ValueError("cross-fork source is not authorized for this target")
         directory = self.directory(task["note_id"])
         fingerprint = hashlib.sha256(json.dumps({"task": task, "baseline": request["baseline"]}, sort_keys=True).encode()).hexdigest()
+        interrupted = self.task_store.stopped_predecessor(task) if self.task_store else None
         with self.lock:
+            if self.task_store and self.task_store.stop_requested(task["note_id"]):
+                return encode_result(ExecutionResult(status=ExecutionStatus.CANCELED, error="stopped before admission"))
             if (directory / "state.json").exists():
                 previous = self.status(task["note_id"])
                 if previous["fingerprint"] is None:
@@ -517,6 +557,11 @@ class TaskManager:
                 if previous.get("result", {}).get("status") == "succeeded":
                     self.verify_artifact(directory, previous)
                 return previous.get("result") or {"pending": True}
+            if self.task_store and self.task_store.pause_requested(task["note_id"]):
+                # No route, sandbox or GitLab write has been started. The
+                # consumer settles this checkpoint after the broker returns.
+                return encode_result(ExecutionResult(status=ExecutionStatus.CANCELED,
+                                                      metadata={"pause_before_execution": True}))
             if self.poisoned:
                 raise ValueError("broker admission blocked")
             if identity.key in self.blocked_workspaces:
@@ -536,11 +581,13 @@ class TaskManager:
         route = None
         if self.task_router is not None:
             try:
+                if self.task_store and task["mode"] == "live":
+                    self.task_store.record_progress(task["note_id"], "selecting_route")
                 previous_route = self.task_store.discussion_route(task) if self.task_store else None
                 route = self.task_router.select(
                     project, task["body"], previous_route,
                     merge_request=identity.noteable_type == "MergeRequest", closed=baseline.closed,
-                    has_history=bool(request.get("prior", {}).get("discussion_notes")),
+                    has_history=bool(interrupted or request.get("prior", {}).get("discussion_notes")),
                     timeout=min(10, (timeout - 1) / 4) if timeout else 10,
                 )
                 if active.canceling.is_set():
@@ -565,6 +612,8 @@ class TaskManager:
                 return result
         if state.get("task_action") == "confirm_publication":
             return self.approve_publication(active, baseline, directory, task, state)
+        if self.task_store and task["mode"] == "live":
+            self.task_store.record_progress(task["note_id"], "preparing_worker")
         result = ExecutionResult(status=ExecutionStatus.FAILED, error="broker preparation failed")
         workflow = route.workflow if route and self.repo_cache is not None else None
         query_only = self.repo_cache is not None and (workflow is not None or baseline.closed
@@ -641,6 +690,8 @@ class TaskManager:
                 published = self.published_history(task, unavailable, history_budget)
                 by_note = {item["note_id"]: item for item in history + published}
                 history = [by_note[note] for note in prior["discussion_notes"] if note in by_note]
+            if interrupted:
+                history.append(interrupted)
             envelope = {"previous_notes": history[-2:], "current_goal": task["body"], "discussion_session": session}
             if query_only:
                 envelope["query_only"] = True

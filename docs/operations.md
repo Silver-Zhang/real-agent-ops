@@ -43,6 +43,7 @@ PY
 | `running` | 看该任务的 Worker 日志和执行阶段，涉及编译时再查 Runtime |
 | `sending`，或有发送目标且无回执 | 在原讨论查本任务标记，确认 GitLab 是否已收到回复，再判断如何处理 |
 | `needs_review`、`failed` | 保留日志、证据和工作区，先定位具体失败阶段，再决定如何恢复 |
+| `canceled` | 面板已停止该轮。任务记录保留，后续评论可以继续原讨论 |
 | `replied`、`simulated` | 前者查回复 ID，后者查现场是否启用了 dry-run |
 
 旧任务的复核记录用于排查。回复缺回执时，服务按原评论核对投递，同一 MR 的新任务可以继续接单。启动前仍会核对工作区占用和源码来源。如果旧检出缺少核验记录，只有确认源码、暂存区和本地提交与 GitLab 当前版本相符后，才会复用检出并开始新会话。
@@ -67,6 +68,12 @@ sudo journalctl -u real-agent-control.service -u real-agent-runtime.service --si
 
 任务目录是 `<control_home>/state/tasks/jobs/note-<ID>/`。查看 `agent.stderr.log` 中的错误，再用 `state.json` 核对执行阶段与发布版本。模型输出见 `agent.stdout.log`。共享日志时仅摘录相关的脱敏内容。
 
+已启用面板的 GitLab 从同源路由校验 MR 和讨论访问权限。GitLab 使用服务间密钥访问 Control 的 `GET /progress/mr?project_id=<项目 ID>&iid=<MR 编号>`，可通过 `discussion_id` 查询指定讨论的近期轮次。阶段说明来自执行状态及 Agent 上报的限定活动类型和测试数量。用户通过 MR 原生评论框回复，显式提及 Agent 后由现有评论 Webhook 接单。 [GitLab 面板构建与连接](../gitlab_integration/README.md)
+
+「暂停本轮」将排队任务立即置为已暂停。可信基线预检中的任务可在启动 Worker 前暂停。CLI 已启动时，面板显示正在暂停，等待本次执行和 Runtime 清理结束，然后把待投递结果保存在任务库。等待期间 CLI 仍可执行已授权的工具操作。恢复时启动尚未执行的工作，或投递已经保存的结果。暂停会让同一 MR 的后续轮次等待，其他 MR 仍可执行。
+
+「停止本轮」直接取消排队或已暂停的任务，运行中任务先结束 Worker 和 Runtime，再确认已停止。已开始的源码发布和回帖投递会正常收尾。已经确认的 GitLab 写入继续保留。Control 重启会保留已暂停的任务。暂停或停止尚未完成时发生异常退出，任务进入 `needs_review`，按日志核对 Worker、计算租约和外部写入。停止发起人 ID、任务 ID 和时间保存在 `task_stops`。
+
 | 问题 | 检查位置 |
 | --- | --- |
 | 源码基线或工作区冲突 | 任务的基线提交、证据和恢复引用，核对当前 MR 的源提交 |
@@ -75,6 +82,10 @@ sudo journalctl -u real-agent-control.service -u real-agent-runtime.service --si
 | 收到回复但没找到提交 | 对照回复、GitLab 源分支和任务中的 `PUBLICATION-REVIEW.json` |
 
 ## 清理与恢复
+
+普通 Claude Code 任务遇到上游断流、空闲超时或临时限流时，Control 在原任务时限内最多续跑两次，沿用执行配置和最近的会话。当前锁定的 CLI 没有将 HTTP `Retry-After` 写入终态日志。临时限流触发第一次、第二次重试时分别等待 30、60 秒。额度耗尽和鉴权失败会直接报告。
+
+前面任何一轮可能已写入时，后续只读核对已完成的操作，并报告剩余工作。任务日志的 `AGENT_RETRY` 记录重试次数、原因和等待时间，原讨论只投递最终回帖。
 
 磁盘空间不足时，分别检查构建目录、缓存和任务日志的占用。清理前与项目负责人核对使用情况。MR 打开期间保留未发送回复和未提交改动。
 

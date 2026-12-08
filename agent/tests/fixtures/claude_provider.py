@@ -28,11 +28,13 @@ class ClaudeProvider:
             def log_message(self, *_args):
                 pass
 
-            def send(self, status, body, content_type="application/json"):
+            def send(self, status, body, content_type="application/json", headers=()):
                 raw = (body if isinstance(body, str) else json.dumps(body)).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(raw)))
+                for name, value in headers:
+                    self.send_header(name, value)
                 self.end_headers()
                 try:
                     self.wfile.write(raw)
@@ -61,6 +63,12 @@ class ClaudeProvider:
                 fixture.requests.append((time.monotonic(), body, self.headers.get("x-api-key"),
                                          self.headers.get("Authorization")))
                 blocks = fixture.script(body)
+                if isinstance(blocks, tuple):
+                    self.send(*blocks)
+                    return
+                if isinstance(blocks, str):
+                    self.send(200, blocks, "text/event-stream")
+                    return
                 if blocks is None:
                     self.send(400, {"type": "error",
                                     "error": {"type": "invalid_request_error", "message": "fixture provider rejected request"}})

@@ -240,3 +240,17 @@ deploy-production:
         printf '%s\n' apply "$CI_COMMIT_SHA" "$digest" "$CI_JOB_TOKEN"
         cat agent.tar
       } | ssh -T -F "$HOME/.ssh/real-agent-deploy.conf" real-agent-production
+
+release-gitlab-web:
+  stage: deploy
+  needs:
+    - job: deploy-production
+      artifacts: false
+  rules:
+    - if: '$RA_GITLAB_WEB_DEPLOY == "1" && $CI_PROJECT_PATH == "thu-real/real-agent-ops" && $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+      when: manual
+      allow_failure: true
+  trigger:
+    include:
+      - local: gitlab_integration/release/pipeline.yml
+    strategy: mirror

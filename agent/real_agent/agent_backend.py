@@ -19,6 +19,16 @@ GITLAB_WRITE_TOOLS = (
     "save_merge_request", "save_merge_request_review", "save_note", "save_pipeline", "save_work_item",
 )
 PROGRESS_PREFIX = "<!-- ra-progress -->"
+CREDENTIAL_PREFIX = (
+    r"(?<![A-Za-z0-9_])(?:sk-|gl(?:pat|rt|ft|dt|so)-|gh[pousr]_|github_pat_|"
+    r"xox[baprs]-|apikey_|ya29\.|akia|asia)[\w.-]+"
+)
+ROUTE_CREDENTIAL = re.compile(CREDENTIAL_PREFIX, re.IGNORECASE)
+LAUNCH_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+LAUNCH_LABELS = {
+    "vendor": re.compile(r"[A-Za-z0-9\u3400-\u9fff][A-Za-z0-9_. \u3400-\u9fff-]{0,63}"),
+    "model": re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*(?::[A-Za-z0-9][A-Za-z0-9_.-]*)?"),
+}
 TEXT_STEP_REASONS = ("stop", "tool-calls", "length")
 COMPACTION_HEADINGS = (
     "## Objective", "## Important Details", "## Work State", "### Completed", "### Active",
@@ -30,6 +40,40 @@ class IncompleteReply(ValueError):
     def __init__(self, body):
         super().__init__("CLI did not record a complete response")
         self.body = body
+
+
+def launch_route(backend, argv, env, settings, context):
+    """Summarize the process launch without returning argv or environment."""
+    def argument(flag):
+        try:
+            return argv[argv.index(flag) + 1]
+        except (IndexError, ValueError):
+            return None
+
+    fields = {"backend": backend, "context": context}
+    selected = argument("--model")
+    settings = settings or {}
+    if backend == "claude-code" and selected:
+        fields.update(model=selected, provider="anthropic", effort=argument("--effort"),
+                      profile=settings.get("profile"), vendor=settings.get("vendor"))
+    elif backend == "opencode" and selected:
+        try:
+            provider_key, model_key = selected.split("/", 1)
+            provider = json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"][provider_key]
+            model_id = provider["models"][model_key]["id"]
+            driver = provider["npm"]
+        except (KeyError, TypeError, ValueError):
+            return fields
+        profile = settings.get("profile")
+        fields.update(model=model_id, effort=argument("--variant"),
+                      vendor=settings.get("vendor"), profile=profile if provider_key == f"ra-{profile}" else None)
+        if isinstance(driver, str) and driver.startswith("@ai-sdk/"):
+            fields["provider"] = driver.removeprefix("@ai-sdk/")
+    return {
+        key: value for key, value in fields.items()
+        if (isinstance(value, str) and len(value) <= 128
+            and LAUNCH_LABELS.get(key, LAUNCH_SLUG).fullmatch(value) and not ROUTE_CREDENTIAL.search(value))
+    }
 
 
 def is_compaction_summary(text):

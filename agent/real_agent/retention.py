@@ -108,8 +108,11 @@ class Retention:
             db.execute("BEGIN IMMEDIATE")
             db.execute("""INSERT INTO workspace_cleanup (workspace_key,retiring) VALUES (?,?)
                           ON CONFLICT(workspace_key) DO UPDATE SET retiring=excluded.retiring""", (workspace, phase))
-            db.execute("""UPDATE tasks SET state='failed', last_error='MR ended before execution',
-                          finished_at=?, updated_at=? WHERE workspace_key=? AND state='queued' AND created_at<=?""",
+            db.execute("""UPDATE tasks SET state='failed',
+                          last_error=CASE WHEN state='paused' THEN 'MR ended while task was paused'
+                                          ELSE 'MR ended before execution' END,
+                          finished_at=?, updated_at=? WHERE workspace_key=?
+                          AND state IN ('queued','paused') AND created_at<=?""",
                        (observed, observed, workspace, observed))
             db.commit()
 
@@ -126,8 +129,10 @@ class Retention:
                           body='', reply_body=NULL, send_target=NULL, send_rejected=0,
                           last_error=CASE WHEN state='needs_review' THEN last_error END,
                           result_json={RETAINED_RESULT_SQL}
-                          WHERE workspace_key=? AND state IN ('replied','simulated','failed','needs_review')
+                          WHERE workspace_key=? AND state IN ('replied','simulated','failed','needs_review','canceled')
                           AND NOT ({pending})""", (stamp, workspace))
+            db.execute("DELETE FROM task_progress WHERE note_id IN "
+                       "(SELECT note_id FROM tasks WHERE workspace_key=? AND workspace_retired=1)", (workspace,))
             db.execute("DELETE FROM sessions WHERE session_key=? OR session_key IN "
                        "(SELECT session_key FROM tasks WHERE workspace_key=?)", (workspace, workspace))
             db.execute("DELETE FROM workspaces WHERE workspace_key=?", (workspace,))
@@ -138,7 +143,8 @@ class Retention:
         # Serialize the last idle check with claim_next() and note enqueue.
         with closing(self.store._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT 1 FROM tasks WHERE workspace_key=? AND state IN (?,?,?) LIMIT 1",
+            placeholders = ",".join("?" for _ in ACTIVE_STATES)
+            if db.execute(f"SELECT 1 FROM tasks WHERE workspace_key=? AND state IN ({placeholders}) LIMIT 1",
                           (workspace, *ACTIVE_STATES)).fetchone():
                 db.rollback()
                 return False
@@ -252,7 +258,7 @@ class Retention:
 
             rows = self.rows(workspace)
             if phase != RETIRING and not requested_close and any(row["state"] in ACTIVE_STATES for row in rows):
-                return {**item, "skip": "MR still has queued, running or sending tasks"}
+                return {**item, "skip": "MR still has queued, running, paused or sending tasks"}
             running = [row for row in rows if row["state"] == "running"]
             sending = [row for row in rows if row["state"] == "sending"]
             if running and apply:

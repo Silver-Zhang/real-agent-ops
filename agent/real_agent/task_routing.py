@@ -65,7 +65,7 @@ def public_model(model):
     return public_model_name(model["model"]) if model else None
 
 
-def runner_start_events(stderr):
+def runner_start_events(stderr, retry=0):
     """Read the bounded runner prefix, stopping before CLI output can grow arbitrarily."""
     events = []
     try:
@@ -80,7 +80,9 @@ def runner_start_events(stderr):
                 if not isinstance(event, dict):
                     break
                 events.append(event)
-                if event.get("stage") in ("AGENT_STARTED", "REVIEW_ROLE_STARTED", "WORKER_EXITED"):
+                if event.get("stage") in ("REVIEW_ROLE_STARTED", "WORKER_EXITED") or (
+                    event.get("stage") == "AGENT_STARTED" and event.get("retry", 0) == retry
+                ):
                     break
     except (OSError, ValueError):
         pass
@@ -256,6 +258,7 @@ class TaskRouter:
 
     def select(self, project, body, previous=None, *, merge_request=True, closed=False, has_history=False, timeout=10):
         defaults = self.defaults_for(project)
+        model_selection_only = bool(self.selector and self.selector["protocol"] == "jev")
         state = {"comment": strip_quoted_blocks(body), "previous": {k: previous.get(k) for k in ROUTE_FIELDS} if previous else None,
                  "defaults": defaults, "merge_request": merge_request, "closed": closed,
                  "has_discussion_history": has_history}
@@ -267,17 +270,23 @@ class TaskRouter:
                                       "task, continuation or change of just one field, choose discussion.",
                      "criteria": {"discussion": "Keep the discussion baseline or use project defaults in a new discussion.",
                                   "project": "Restore all project defaults before applying any explicit overrides."}},
-            "cli": {"instructions": "Return the exact CLI the author explicitly requests, even if it is absent "
-                                    "from the model connections or incompatible with the requested model or effort. "
-                                    "The platform checks availability. If the requested CLI is not listed, choose "
-                                    "unavailable. Use keep only if the author leaves the CLI unchanged. Use project "
-                                    "for an explicit reset of the CLI or the whole project configuration.",
-                    "criteria": {**CHOICE_MODES, **{key: NATIVE_CLIS.get(name, name)
+            "cli": {"instructions": "Decide only which execution program the author asks to use, such as Claude Code "
+                                    "or OpenCode. A model, model family, provider, or effort is a separate field. "
+                                    "When the author changes only one of those fields, choose keep even if its name "
+                                    "is unfamiliar or incompatible. Choose unavailable only for an explicitly requested "
+                                    "execution program outside these options. Choose project for an explicit reset.",
+                    "criteria": {**CHOICE_MODES,
+                                 "keep": "No CLI change requested. This includes switching only the model or provider.",
+                                 "unavailable": "An explicitly requested CLI program is unrecognized. Models are excluded.",
+                                 **{key: NATIVE_CLIS.get(name, name)
                                                    for key, name in self.cli_options.items()}}},
             "model": {"instructions": "This field is independent of CLI and effort. If the author explicitly names "
                                       "a model, use its exact listed model ID, even when they also say to keep everything "
                                       "else. For example choose deepseek-flash when they say DeepSeek Flash, "
-                                      "or deepseek-v4-pro when they say DeepSeek V4 Pro, if listed. Choose a numbered "
+                                      "or deepseek-v4-pro when they say DeepSeek V4 Pro, if listed. A model family "
+                                      "named without a variant selects its only registered model for the chosen or inherited "
+                                      "CLI, e.g. 'continue with DeepSeek' selects deepseek-flash if that is its only match. "
+                                      "Choose a numbered "
                                       "connection instead when the author requests a particular provider or named profile. "
                                       "Only select a concrete model here if the author requests or delegates the model choice. "
                                       "Otherwise use keep; a CLI or effort change alone leaves it unchanged. "
@@ -319,6 +328,8 @@ class TaskRouter:
                                              "to limit delivery. If no real restriction exists, use inline.",
                             "criteria": REVIEW_MODE},
         }
+        if model_selection_only:
+            del questions["action"], questions["review_mode"]
         if defaults["auto_model"]:
             questions["auto_model"] = {
                 "instructions": "Recommend one registered project CLI connection. The recommendation is used only when "
@@ -343,11 +354,11 @@ class TaskRouter:
             logging.getLogger(__name__).warning("Decision model request failed: invalid_decision")
             raise RouteError("任务分流返回了无效结果。请重新发起任务。")
         route = self.resolve(decision, defaults, previous)
-        action = decision["action"]
+        action = decision.get("action", "task")
         if action == "review":
             action = {"execution": "task", "summary": "review_summary"}.get(decision["review_mode"], "review")
         catalog = None
-        if action == "catalog":
+        if model_selection_only or action == "catalog":
             catalog = {backend: [{"profile": name, "model": public_model(model), "vendor": model.get("vendor"),
                                   "provider": "anthropic" if backend == "claude-code" else model.get("provider", "openai-compatible"),
                                   "efforts": list(model_efforts(backend, model))}
@@ -357,4 +368,5 @@ class TaskRouter:
             model_name = public_model_name(self.selector["model"])
             if model_name:
                 route["public"]["selector"] = model_name
+            route["public"]["selector_protocol"] = self.selector["protocol"]
         return RoutePlan(route, action, catalog)

@@ -11,7 +11,7 @@ from .broker import TaskManager, decode_result, trusted_path
 from .config import ConfigError
 from .dependencies import DependencyCache, check_package_sources, check_remotes
 from .executor import (ExecutionResult, ExecutionStatus, ExecutorCanceled, ExecutorNeedsReview,
-                       ExecutorPermanentError, MockExecutor)
+                       ExecutorPreflightError, MockExecutor)
 from .gitlab import GitLabAssignmentDenied, GitLabClient, GitLabPreflightTransient, GitLabSourceAccessError
 from .local_docker import ComputeLimits, STANDARD_IMAGE
 from .site_settings import COMPUTE_MINIMUMS, automatic_profile, model_profiles, opencode_profiles
@@ -119,7 +119,8 @@ class ControlWorkerExecutor:
         except ExecutorCanceled:
             raise
         except TimeoutError:
-            return ExecutionResult(status=ExecutionStatus.TIMED_OUT, error="task expired while waiting for GitLab baseline")
+            return ExecutionResult(status=ExecutionStatus.TIMED_OUT, error="task expired while waiting for GitLab baseline",
+                                   metadata={"preflight_failure": "preflight_timeout"})
         except GitLabAssignmentDenied:
             return ExecutionResult(status=ExecutionStatus.FAILED, error="GitLab assignment access denied",
                                    metadata={"admission_reason": "developer_access_required"})
@@ -127,12 +128,13 @@ class ControlWorkerExecutor:
             return ExecutionResult(status=ExecutionStatus.FAILED, error="GitLab source access unavailable",
                                    metadata={"admission_reason": "source_access", "source_project_id": exc.project_id})
         except Exception:
-            raise ExecutorPermanentError("trusted GitLab baseline unavailable or invalid") from None
+            raise ExecutorPreflightError("trusted GitLab baseline unavailable or invalid") from None
         fields = ("note_id", "project_id", "project_path", "noteable_type", "noteable_iid", "discussion_id",
                   "author_id", "author_username", "body", "mode")
         remaining = context.remaining_seconds()
         if remaining == 0:
-            return ExecutionResult(status=ExecutionStatus.TIMED_OUT, error="task expired before source preparation")
+            return ExecutionResult(status=ExecutionStatus.TIMED_OUT, error="task expired before source preparation",
+                                   metadata={"preflight_failure": "preflight_timeout"})
         budget = self.manager.task_budget(task.project_id)
         if remaining is not None:
             budget = min(remaining, budget) if budget else remaining
@@ -313,7 +315,8 @@ def build_worker_executor(config, *, check_only=False, task_store=None):
                                   adapters=(backend,), compute_image=compute.get("image", STANDARD_IMAGE),
                                   compute_limits=compute_overrides(compute),
                                   dependencies=dependencies, repair_build=True,
-                                  source_profile=project.get("source_profile", "default"))
+                                  source_profile=project.get("source_profile", "default"),
+                                  progress_store=task_store)
 
         manager = TaskManager(task_root, settings["projects"], runtime, factory, worker_workspace=True,
                               agent_commit=agent_commit, max_workers=resources["worker_policy"]["max_workers"], launcher=launcher,

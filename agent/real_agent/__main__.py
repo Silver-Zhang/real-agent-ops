@@ -171,7 +171,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                       dispatch_file=dispatch_file, reply_worker=reply_worker,
                       poll_interval=config.poll_interval, max_attempts=config.max_attempts, dry_run=config.dry_run,
                       timeout_seconds=config.executor_timeout_seconds, workspace_manager=workspace_manager,
-                      on_task_settled=retention.settled if retention else None)
+                      on_task_settled=retention.settled if retention else None, bot_username=config.bot_username)
 
     workers = [consumer(executor, reconcile=True)]
 
@@ -197,7 +197,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     signal.signal(signal.SIGINT, _shutdown)
 
     ingress = Ingress(config, store, mr_recheck=retention.notify if retention else None, gitlab=gitlab_api)
-    server = AgentHTTPServer((config.listen_host, config.listen_port), ingress, store, config)
+    manager = executor.manager if config.executor_name == "worker" and not config.dry_run else None
+    server = AgentHTTPServer((config.listen_host, config.listen_port), ingress, store, config,
+                             request_stop=manager.request_stop if manager else None,
+                             request_pause=manager.request_pause if manager else None,
+                             request_resume=manager.request_resume if manager else None,
+                             request_retry=manager.request_retry if manager else None)
     maintenance = None
     if retention:
         maintenance = retention.serve()

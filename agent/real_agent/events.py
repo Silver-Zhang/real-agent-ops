@@ -9,9 +9,14 @@ and no batch identifier, which is exactly why the service works per comment.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any, Mapping
 
 SUPPORTED_NOTEABLE_TYPES = ("MergeRequest", "Issue")
+PANEL_FOLLOWUP_MARKER = re.compile(
+    r"\n\n<!-- (?:real-agent-followup:[1-9][0-9]*|real-agent-thread-reply:[0-9a-f]{40})"
+    r":[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12} -->\Z"
+)
 
 
 class PayloadError(ValueError):
@@ -124,7 +129,7 @@ def parse_note_event(payload: Mapping[str, Any], delivery_uuid: str | None = Non
         discussion_id=discussion_id,
         author_id=_require_int(attributes, "author_id", "object_attributes"),
         author_username=author_username,
-        body=body,
+        body=PANEL_FOLLOWUP_MARKER.sub("", body) if noteable_type == "MergeRequest" else body,
         note_type=note_type,
         system=bool(attributes.get("system", False)),
         action=str(attributes.get("action") or "create"),

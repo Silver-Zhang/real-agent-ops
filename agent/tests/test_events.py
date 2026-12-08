@@ -34,6 +34,17 @@ class ParseNoteEventTests(unittest.TestCase):
         event = parse_note_event(note_payload(note_type="DiscussionNote"))
         self.assertTrue(event.is_review_comment)
 
+    def test_panel_reply_keeps_original_comment_body(self):
+        body = "@real-agent Continue with this attachment.\n\n[results.txt](/uploads/file/results.txt)"
+        request_id = "30f03a83-01ec-4adf-808e-bbe0760d6a06"
+        for marker in (
+            f"real-agent-followup:35:{request_id}",
+            f"real-agent-thread-reply:{'ab' * 20}:{request_id}",
+        ):
+            with self.subTest(marker=marker):
+                event = parse_note_event(note_payload(body=f"{body}\n\n<!-- {marker} -->"))
+                self.assertEqual(event.body, body)
+
     def test_non_note_object_kind_rejected(self):
         payload = note_payload()
         payload["object_kind"] = "merge_request"

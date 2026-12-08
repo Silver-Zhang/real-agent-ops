@@ -16,14 +16,17 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 from . import evidence, worker_objects
 from .agent_backend import IncompleteReply, backend_for, native_backend
+from .claude_backend import ClaudeCodeBackend
 from .deployment import SITE, SETTINGS, CONTROL_STATE, checked_worker_directory, mr_path
 from .executor import ExecutionArtifacts, ExecutionResult, ExecutionStatus
 from .local_docker import STANDARD_IMAGE
 from .local_runtime import _write_json
+from .progress_stream import ProgressReader
 from .publication import Publication, PublicationRefused
 from .workflows import REGISTERED
 from .runtime_socket import RuntimeClient, RuntimeServer, receive, send
@@ -36,6 +39,10 @@ from .worker_baseline import ReviewObjectPreparationError, ReviewObjectStorageEr
 from .workspace import MergeRequestBaseline, WorkspaceIdentity
 
 WORKER_LOG_LIMIT = SITE["resources"]["worker"]["retained_log_mib"] * 1024**2
+RATE_LIMIT_BACKOFF_SECONDS = (30, 60)
+# Bound a single read burst and the amount drained after the unit has exited.
+PROGRESS_BATCH_EVENTS = 16
+PROGRESS_EXIT_DRAIN_READS = 3
 # Exit status contract with the independently deployed Worker runner.
 WORKER_TIMEOUT_EXIT = 124
 CGROUP_ROOT = Path("/sys/fs/cgroup")
@@ -206,7 +213,8 @@ class WorkerExecutor:
 
     def __init__(self, baseline, runtime, jobs, launcher, model=None, *, adapters=("opencode",),
                  default_adapter="opencode", route=None, compute_image=STANDARD_IMAGE,
-                 compute_limits=None, source_profile="default", dependencies=None, repair_build=False):
+                 compute_limits=None, source_profile="default", dependencies=None, repair_build=False,
+                 progress_store=None):
         self.baseline, self.runtime, self.jobs = baseline, runtime, Path(jobs)
         self.launcher, self.model = launcher, model
         self.adapters = frozenset(adapters)
@@ -214,6 +222,7 @@ class WorkerExecutor:
         self.route = route
         self.dependencies = dependencies
         self.repair_build = repair_build
+        self.progress_store = progress_store
         self.dependency_manifest = {}
         self.packages = {}
         self.mounts_active = False
@@ -233,6 +242,9 @@ class WorkerExecutor:
         self.share_pending = False
         self.fallback_seed = False
         self.query_only = False
+        self.claude_output = None
+        self.provider_retry = None
+        self.provider_failure = None
 
     def cancel(self):
         self.cancelled.set()
@@ -240,10 +252,72 @@ class WorkerExecutor:
     def environment(self, action, **fields):
         return self.runtime.call("environment", key=self.key, lease=self.lease, action=action, **fields)
 
+    def progress(self, task, stage, **fields):
+        if self.progress_store and task and task.mode == "live":
+            self.progress_store.record_progress(task.note_id, stage, **fields)
+
+    def record_runner_start(self, task, spec, stderr, retry):
+        events = runner_start_events(stderr, retry=retry)
+        for event in reversed(events):
+            stage = event.get("stage")
+            if event.get("backend") != spec["adapter"] or type(event.get("resumed")) is not bool:
+                continue
+            if stage == "REVIEW_ROLE_STARTED":
+                context = "isolated"
+            elif stage == "AGENT_STARTED" and event.get("retry", 0) == retry:
+                context = "resumed" if event["resumed"] else "new"
+            else:
+                continue
+            launch = event.get("launch")
+            if not isinstance(launch, dict) or launch.get("backend") != spec["adapter"]:
+                launch = {}
+            selection = spec.get("task_route") or {}
+            if retry or not self.lease_attempted:
+                self.progress(task, "running_agent")
+            self.progress(task, "execution_route", route={
+                **launch, "backend": spec["adapter"], "context": context,
+                "selector": selection.get("selector"), "selector_protocol": selection.get("selector_protocol"),
+            })
+            return True
+        return False
+
+    def publish_cli_updates(self, task, updates):
+        before = updates.offset
+        for fields in deque(updates.read(), maxlen=PROGRESS_BATCH_EVENTS):
+            self.progress(task, fields.pop("stage", "agent_update"), **fields)
+        if usage := updates.take_usage():
+            self.progress(task, "context_usage", usage=usage)
+        return updates.offset > before
+
+    def retry_provider(self, task):
+        previous = self.provider_retry or {}
+        count = previous.get("count", 0)
+        failure = ClaudeCodeBackend.failure(self.claude_output, WORKER_LOG_LIMIT,
+                                           offset=previous.get("output_offset", 0))
+        self.provider_failure = failure["kind"] if failure else None
+        if self.provider_failure not in ("stream", "rate_limit") or count >= len(RATE_LIMIT_BACKOFF_SECONDS):
+            return {}
+        delay = RATE_LIMIT_BACKOFF_SECONDS[count] if self.provider_failure == "rate_limit" else 0
+        if self.task_deadline is not None and time.monotonic() + delay >= self.task_deadline:
+            return {}
+        read_only = failure["read_only"] or previous.get("read_only", False) or self.publication is not None
+        self.provider_retry = {"count": count + 1, "output_offset": failure["output_offset"], "read_only": read_only}
+        reason, self.provider_failure = self.provider_failure, None
+        self.progress(task, "waiting_retry", retry=count + 1, retry_at=time.time() + delay, reason=reason)
+        logging.getLogger(__name__).info("Provider retry %s for note %s (%s, read_only=%s, delay=%ss)",
+                                         count + 1, task.note_id, reason, read_only, delay)
+        return {"session": failure["session"], "read_only": read_only, "delay": delay, "reason": reason,
+                "count": count + 1}
+
     def channel_request(self, message, task=None):
         if self.cancelled.is_set():
             raise ValueError("Worker canceled")
         kind = message.pop("kind")
+        if kind == "retry-provider":
+            with self.lease_lock:
+                if message or self.claude_output is None:
+                    return {}
+                return self.retry_provider(task)
         if self.query_only:
             return {"error": "This task has no source checkout"}
         if kind == "install-objects":
@@ -352,6 +426,7 @@ class WorkerExecutor:
                 if mounts:
                     fields["dependencies"] = mounts
                 self.lease_attempted = True
+                waiting = False
                 while True:
                     now = time.monotonic()
                     remaining = self.compute_deadline - now
@@ -366,10 +441,16 @@ class WorkerExecutor:
                         if lease_limit:
                             self.compute_deadline = min(self.compute_deadline, now + seconds)
                         break
+                    if not waiting:
+                        self.progress(task, "waiting_compute")
+                        waiting = True
                     self.cancelled.wait(.25)
                 self.lease_acquired = True
                 self.mounts_active = bool(mounts)
-            return self.environment(action, **message)
+            response = self.environment(action, **message)
+            if action == "open" and response.get("session"):
+                self.progress(task, "running_compute")
+            return response
 
     def prepare_dependencies(self):
         if not self.dependency_manifest and self.dependencies and self.dependencies.remotes and self.gitlinks:
@@ -631,12 +712,15 @@ class WorkerExecutor:
                     "previous": spec["advance"]["previous"], "next": spec["base"],
                 })
             deadline = context.deadline_monotonic
+            self.task_deadline = deadline
             self.compute_mode, self.compute_deadline = mode, deadline if deadline is not None else math.inf
             _write_json(control / "request.json", {**spec, "deadline_monotonic": deadline})
             (control / "request.json").chmod(0o640)
             for path in (stdout_path, stderr_path):
                 evidence.durable_bytes(path, b"")
             backend = backend_for(spec["adapter"], spec.get("model"))
+            if not workflow_name and isinstance(backend, ClaudeCodeBackend):
+                self.claude_output = stdout_path
             server = WorkerChannel(control / "job.sock", lambda message: self.channel_request(message, task),
                                    self.launcher.uid)
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .1})
@@ -653,9 +737,26 @@ class WorkerExecutor:
             start_attempted = True
             self.launcher.start(self.key)
             start_confirmed = True
+            publish_progress = self.progress_store is not None and task.mode == "live"
+            configured_window = (spec.get("model") or {}).get("context_tokens")
+            updates = (ProgressReader(stdout_path, spec["adapter"], configured_window=configured_window)
+                       if publish_progress and not workflow_name else None)
+            route_attempt = None
             while not (self.cancelled.is_set() or context.expired()):
                 observed = self.launcher.status(self.key)
+                recovery = self.provider_retry or {}
+                retry = recovery.get("count", 0)
+                if publish_progress and route_attempt != retry and self.record_runner_start(task, spec, stderr_path, retry):
+                    route_attempt = retry
+                    if updates and retry:
+                        updates.reset(recovery["output_offset"])
+                if updates and route_attempt == retry:
+                    self.publish_cli_updates(task, updates)
                 if observed["SubState"] in ("exited", "dead", "failed"):
+                    if updates and route_attempt == retry:
+                        for _ in range(PROGRESS_EXIT_DRAIN_READS):
+                            if not self.publish_cli_updates(task, updates):
+                                break
                     unit_exit = observed
                     if (observed["ActiveState"] != "failed" and observed.get("Result") == "success"
                             and observed.get("ExecMainStatus") == "0"
@@ -718,6 +819,8 @@ class WorkerExecutor:
                         workflow_result = workflow.read_result(
                             stdout_path, spec.get("merge_request", {"head_sha": spec["base"]}))
                         body = workflow.summary(workflow_result)
+                    elif self.provider_retry:
+                        body, session = backend.response(stdout_path, offset=self.provider_retry["output_offset"])
                     else:
                         body, session = backend.response(stdout_path, expected)
                 except IncompleteReply as exc:
@@ -789,6 +892,8 @@ class WorkerExecutor:
                                artifacts=ExecutionArtifacts(commit_sha=spec["base"]),
                                metadata={"executor": "worker-cli", **route_metadata,
                                          "adapter": spec["adapter"], "workspace": self.key, "mode": mode,
+                                         **({"provider_retries": self.provider_retry["count"]} if self.provider_retry else {}),
+                                         **({"provider_failure": self.provider_failure} if self.provider_failure else {}),
                                          "compute_unavailable": self.lease_attempted and not self.lease_acquired,
                                          "truncated_worker_logs": truncated_logs,
                                          **({"reply_incomplete": True} if reply_incomplete else {}),

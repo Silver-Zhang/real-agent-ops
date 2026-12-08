@@ -8,7 +8,8 @@ import signal
 import subprocess
 import time
 
-from .agent_backend import backend_for, native_backend
+from .agent_backend import backend_for, launch_route, native_backend
+from .sandbox_client import call
 
 
 WORKER_TIMEOUT_EXIT = 124
@@ -81,25 +82,61 @@ def run_agent(spec, deadline):
         outcome = REGISTERED[spec["workflow"]].run(spec, deadline, report)
         print(json.dumps(outcome, ensure_ascii=False, separators=(",", ":")), flush=True)
         return 0, False
+    result = run_cli(spec, deadline)
+    while spec["adapter"] == "claude-code" and result[0] > 0 and not result[1]:
+        remaining(deadline)
+        try:
+            recovery = call({"kind": "retry-provider"})
+        except (OSError, ValueError):
+            break
+        if "session" not in recovery:
+            break
+        if recovery["delay"]:
+            time.sleep(recovery["delay"])
+        report("AGENT_RETRY", backend=spec["adapter"], read_only=recovery["read_only"],
+               retry=recovery["count"], reason=recovery["reason"], delay_seconds=recovery["delay"])
+        result = run_cli(spec, deadline, recovery)
+    return result
+
+
+def run_cli(spec, deadline, recovery=None):
     name = spec["adapter"]
     backend = backend_for(name, spec.get("model"), gitlab_write=spec.get("gitlab_write") is True)
     continuation = spec.get("continuation") or {}
-    session = continuation.get("session") if continuation.get("previous_adapter") == name else None
+    prior_session = continuation.get("session") if continuation.get("previous_adapter") == name else None
+    session = prior_session
     history = spec.get("previous_notes") or []
     context = {key: spec[key] for key in ("gitlab_context", "merge_request", "workspace_update",
                                         "discussion_history_incomplete", "routing_catalog")
                if key in spec}
+    launch_options = {}
+    if recovery:
+        session = recovery["session"]
+        launch_options["recovery_read_only"] = recovery["read_only"]
+        context["upstream_recovery"] = "A temporary model service failure ended the prior attempt. Continue the same task."
+        if recovery["read_only"]:
+            context["upstream_recovery"] += (
+                " The prior attempt may have written to GitLab or local files. Use read-only tools to verify "
+                " completed actions and report any remaining work. Do not repeat writes."
+            )
     remaining(deadline)
-    argv, env = backend.launch(session)
+    argv, env = backend.launch(session, **launch_options)
     if (session and native_backend(name, spec.get("model"))
             and not backend.session_exists(argv[0], session, env, remaining(deadline))):
-        argv, env = backend.launch(None)
-        session = None
-        context["session_restarted"] = "The native session is missing. Use the available discussion history."
+        fallback = prior_session if recovery and prior_session != session else None
+        if fallback and backend.session_exists(argv[0], fallback, env, remaining(deadline)):
+            session = fallback
+            context["session_restarted"] = "The interrupted session is unavailable. Continue from the preceding turn."
+        else:
+            session = None
+            context["session_restarted"] = "The native session is missing. Use the available discussion history."
+        argv, env = backend.launch(session, **launch_options)
     prompt = json.dumps({**context, "previous_notes": history, "current_goal": spec["goal"]},
                         ensure_ascii=False) if history or context else spec["goal"]
     with subprocess.Popen(argv, stdin=subprocess.PIPE, env=env) as child:
-        report("AGENT_STARTED", backend=name, resumed=session is not None)
+        context_source = "resumed" if session is not None else "new"
+        report("AGENT_STARTED", backend=name, resumed=session is not None, retry=(recovery or {}).get("count", 0),
+               launch=launch_route(name, argv, env, spec.get("model"), context_source))
         timed_out = False
         try:
             child.communicate(input=prompt.encode(), timeout=remaining(deadline))
@@ -127,7 +164,6 @@ def sync_baseline(control, spec, deadline):
     base = spec["base"]
     use_bundle = True
     if "object_owner" in spec:
-        from .sandbox_client import call
         objects = Path(".git/objects")
         shared = objects / "shared/pack"
         shared.mkdir(parents=True, exist_ok=True)

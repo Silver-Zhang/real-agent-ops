@@ -56,6 +56,10 @@ class ExecutorPermanentError(ExecutorError):
     retryable = False
 
 
+class ExecutorPreflightError(ExecutorPermanentError):
+    """The trusted GitLab baseline failed before Worker admission."""
+
+
 class ExecutorNeedsReview(ExecutorPermanentError):
     """A remote model task may have acted; don't replay or claim completion."""
 
