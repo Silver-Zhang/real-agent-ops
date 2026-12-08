@@ -13,11 +13,14 @@ fi
 
 integration=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source_dir=$(cd -- "$1" && pwd)
-patch="$integration/mr-19.5.8-ee.patch"
+source "$integration/source.sh"
+baseline=$(read_gitlab_base "$integration/release/base.json")
+read -r version _ <<< "$baseline"
+patch="$integration/mr.patch"
 overlay="$integration/overlay"
 
-if [[ ! -f "$source_dir/VERSION" ]] || [[ $(<"$source_dir/VERSION") != 19.5.8-ee ]]; then
-    printf 'Expected an isolated GitLab 19.5.8-ee source tree.\n' >&2
+if [[ ! -f "$source_dir/VERSION" ]] || [[ $(<"$source_dir/VERSION") != "$version" ]]; then
+    printf 'Expected an isolated GitLab %s source tree.\n' "$version" >&2
     exit 1
 fi
 
@@ -26,7 +29,7 @@ if git -C "$source_dir" apply --check "$patch" 2>/dev/null; then
 elif git -C "$source_dir" apply --reverse --check "$patch" 2>/dev/null; then
     applied=true
 else
-    printf 'GitLab MR source does not match the 19.5.8-ee integration patch.\n' >&2
+    printf 'GitLab MR source does not match the %s integration patch.\n' "$version" >&2
     exit 1
 fi
 

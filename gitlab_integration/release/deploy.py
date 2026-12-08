@@ -21,7 +21,6 @@ REPOSITORY = "localhost/real-gitlab-web"
 REVISION = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 MAX_ARCHIVE_SIZE = 6 * 1024**3
-GITLAB_BASE_REF = "gitlab/gitlab-ee@sha256:5d1a00cb49a3f0817547d47d8bceca2d67e8fe6591984a0e6a3e8deb94ff90fb"
 
 
 def docker(*args):
@@ -98,6 +97,11 @@ def check_archive(path, ref, config_id, revision, base_layers):
 
 class Deployment:
     def __init__(self, config):
+        base = json.loads(Path(__file__).with_name("base.json").read_text())
+        manifest = base["image_manifest_digest"]
+        if not isinstance(manifest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", manifest):
+            raise ValueError("invalid GitLab base manifest digest")
+        self.base_ref = f"gitlab/gitlab-ee@{manifest}"
         self.config = config
         self.root = Path(config["state_dir"])
         self.state_path = self.root / "state.json"
@@ -123,8 +127,8 @@ class Deployment:
         if container is None:
             raise ValueError("GitLab service must be running before first release")
         active = {"ref": container["Config"]["Image"], "id": container["Image"]}
-        if inspect_image(active["ref"])["Id"] != active["id"] or inspect_image(GITLAB_BASE_REF)["Id"] != active["id"]:
-            raise ValueError("running baseline is not the pinned GitLab 19.5.8 image")
+        if inspect_image(active["ref"])["Id"] != active["id"] or inspect_image(self.base_ref)["Id"] != active["id"]:
+            raise ValueError("running baseline does not match the pinned GitLab image")
         return {"active": active, "previous": None}
 
     def state(self):
@@ -169,24 +173,32 @@ class Deployment:
     def clean(self, state):
         keep = {release["ref"] for release in (state["active"], state["previous"]) if release}
         tags = docker("image", "ls", "--format", "{{.Repository}}:{{.Tag}}", REPOSITORY)
+        failures = []
         for ref in tags.splitlines():
             repo, _, tag = ref.rpartition(":")
             if repo == REPOSITORY and REVISION.fullmatch(tag) and ref not in keep:
-                docker("image", "rm", ref)
-                print(f"Removed superseded image {tag}", flush=True)
+                try:
+                    docker("image", "rm", ref)
+                except subprocess.SubprocessError:
+                    failures.append(tag)
+                else:
+                    print(f"Removed superseded image {tag}", flush=True)
+        if failures:
+            raise RuntimeError(f"Unable to remove superseded GitLab images: {', '.join(failures)}")
 
     def recover(self, state):
         if "pending" in state:
             self.activate(state["active"])
             del state["pending"]
             write_json(self.state_path, state)
-            self.clean(state)
             print("Restored previous GitLab image", flush=True)
+        else:
+            self.wait_ready(state["active"])
+        self.clean(state)
 
     def deploy(self, revision, digest, config_digest):
         state = self.state()
         self.recover(state)
-        self.wait_ready(state["active"])
         ref = f"{REPOSITORY}:{revision}"
         config_id = f"sha256:{config_digest}"
         expected = next(
@@ -198,7 +210,7 @@ class Deployment:
         with tempfile.TemporaryDirectory(prefix="receive-", dir=self.root) as scratch:
             archive = Path(scratch) / "image.tar.gz"
             receive(archive, digest)
-            base_layers = inspect_image(GITLAB_BASE_REF)["RootFS"]["Layers"]
+            base_layers = inspect_image(self.base_ref)["RootFS"]["Layers"]
             layers = check_archive(archive, ref, config_id, revision, base_layers)
             if expected is None:
                 docker("image", "load", "--input", str(archive))
@@ -214,7 +226,6 @@ class Deployment:
             # The Docker store uses its own image ID for activation and rollback.
             expected = {"ref": ref, "id": image["Id"], "config_id": config_id}
         if expected == state["active"]:
-            self.clean(state)
             print(f"GitLab already running {revision}", flush=True)
             return
         state["pending"] = expected

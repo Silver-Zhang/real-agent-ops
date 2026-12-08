@@ -7,7 +7,8 @@ from pathlib import Path
 import re
 import tempfile
 
-from .agent_backend import GITLAB_READ_TOOLS, GITLAB_WRITE_TOOLS, IncompleteReply, PROGRESS_PREFIX, SHARED
+from .agent_backend import (GITLAB_READ_TOOLS, GITLAB_WRITE_TOOLS, IncompleteReply, PROGRESS_PREFIX, SHARED,
+                            strip_leading_progress_codes)
 
 
 UPSTREAM_STREAM_ERROR = re.compile(
@@ -306,7 +307,7 @@ class ClaudeCodeBackend:
         reply = result.get("result", "")
         if not isinstance(reply, str):
             return "", None
-        body = reply_body(texts, visible_text(reply))
+        body = strip_leading_progress_codes(reply_body(texts, visible_text(reply)))
         if result.get("stop_reason") not in ("end_turn", "stop_sequence"):
             raise IncompleteReply(body)
         return body, session

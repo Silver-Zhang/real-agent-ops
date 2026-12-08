@@ -10,7 +10,7 @@ shift 4
 test -f "$source_dir/public/assets/webpack/manifest.rspack.json"
 test -d "$context/rails"
 integration=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-git -C "$source_dir" apply --reverse --check "$integration/mr-19.5.8-ee.patch"
+git -C "$source_dir" apply --reverse --check "$integration/mr.patch"
 
 cd "$source_dir"
 install -D -m 0644 config/routes/merge_requests.rb "$context/rails/config/routes/merge_requests.rb"

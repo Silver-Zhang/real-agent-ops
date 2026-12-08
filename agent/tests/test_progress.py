@@ -303,6 +303,23 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(actual["reported_model"], "claude-sonnet-5-5")
         self.assertNotIn("input_tokens", actual)
 
+    def test_public_updates_keep_one_message_per_activity_and_preserve_new_milestones(self):
+        enqueue(self.store, note_id=1)
+        self.store.claim_next(3)
+        with TemporaryDirectory() as temporary:
+            output = Path(temporary) / "stdout"
+            prefix = "<!-- ra-progress --> message "
+            updates = ["inspect_ci 流水线通过，正在核对作业。", "inspect_ci 已确认流水线成功，逐项核对作业。",
+                       "verify_finding 两项作业均通过。", "inspect_ci 再次确认流水线成功。"]
+            output.write_text("".join(json.dumps({"type": "text", "part": {"text": prefix + update}}) + "\n"
+                                      for update in updates))
+            for event in ProgressReader(output, "opencode").read():
+                self.store.record_progress(1, **event)
+
+        task, = self.request()[2]["tasks"]
+        self.assertEqual([event["message"] for event in task["events"] if event["stage"] == "agent_message"],
+                         ["流水线通过，正在核对作业。", "两项作业均通过。"])
+
     def test_progress_migration_preserves_public_messages_independently_of_event_history(self):
         enqueue(self.store, note_id=1)
         self.store.claim_next(3)

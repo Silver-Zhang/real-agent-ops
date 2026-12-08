@@ -1,0 +1,6 @@
+{
+  "version": "19.5.8-ee",
+  "source_commit": "428faaab5de7c7ad87af213696091c1ac1954b5d",
+  "image_manifest_digest": "sha256:5d1a00cb49a3f0817547d47d8bceca2d67e8fe6591984a0e6a3e8deb94ff90fb",
+  "image_config_digest": "sha256:a79271602ff46e487761e9ca1c9003fc0197cadbbaa7bef507e5847c9a7a2f9d"
+}

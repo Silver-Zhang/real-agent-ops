@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -10,9 +11,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-spec = importlib.util.spec_from_file_location(
-    "gitlab_web_deploy", Path(__file__).resolve().parents[2] / "gitlab_integration/release/deploy.py"
-)
+RELEASE_DIR = Path(__file__).resolve().parents[2] / "gitlab_integration/release"
+spec = importlib.util.spec_from_file_location("gitlab_web_deploy", RELEASE_DIR / "deploy.py")
 deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
 
@@ -20,7 +20,8 @@ REVISION = "a" * 40
 RELEASE_REF = f"{deploy.REPOSITORY}:{REVISION}"
 BASE_LAYER = "sha256:" + "1" * 64
 RELEASE_LAYER = "sha256:" + "2" * 64
-BASE = {"ref": deploy.GITLAB_BASE_REF, "id": "sha256:" + "3" * 64}
+BASE_DIGEST = json.loads((RELEASE_DIR / "base.json").read_text())["image_manifest_digest"]
+BASE = {"ref": f"gitlab/gitlab-ee@{BASE_DIGEST}", "id": "sha256:" + "3" * 64}
 RELEASE_ID = "sha256:" + "4" * 64
 REVISION_LABEL = {"org.opencontainers.image.revision": REVISION}
 
@@ -52,7 +53,7 @@ class GitLabWebDeploymentTest(unittest.TestCase):
             "Config": {"Image": BASE["ref"]}, "Image": BASE["id"],
         }))
         self.enterContext(patch.object(self.deployment, "wait_ready"))
-        self.enterContext(patch.object(self.deployment, "clean"))
+        self.clean = self.enterContext(patch.object(self.deployment, "clean"))
         self.activate = self.enterContext(patch.object(self.deployment, "activate"))
         self.docker = self.enterContext(patch.object(deploy, "docker"))
 
@@ -88,3 +89,30 @@ class GitLabWebDeploymentTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "refusing to replace a retained release tag"):
             self.publish()
         self.assertEqual(self.docker.call_count, 1)
+
+    def test_recovery_cleans_an_orphan_import_without_pending_state(self):
+        del self.images[RELEASE_REF]
+        with self.assertRaises(KeyError):
+            self.publish()
+        self.docker.assert_called_once()
+        state = self.deployment.state()
+        self.assertNotIn("pending", state)
+        self.clean.reset_mock()
+        self.deployment.recover(state)
+        self.activate.assert_not_called()
+        self.clean.assert_called_once_with(state)
+
+    def test_image_cleanup_attempts_other_tags_when_one_removal_fails(self):
+        unreachable = f"{deploy.REPOSITORY}:{'b' * 40}"
+        removable = f"{deploy.REPOSITORY}:{'c' * 40}"
+        self.docker.side_effect = [
+            "\n".join([RELEASE_REF, unreachable, removable]),
+            subprocess.CalledProcessError(1, ["docker"]),
+            "",
+        ]
+        state = {"active": self.release, "previous": BASE}
+        with self.assertRaisesRegex(RuntimeError, "Unable to remove superseded GitLab images"):
+            deploy.Deployment.clean(self.deployment, state)
+        self.assertEqual([call.args for call in self.docker.call_args_list[1:]], [
+            ("image", "rm", unreachable), ("image", "rm", removable),
+        ])

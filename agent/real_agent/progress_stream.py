@@ -3,16 +3,12 @@ import json
 import re
 import unicodedata
 
-from .agent_backend import CREDENTIAL_PREFIX, PROGRESS_PREFIX, ROUTE_CREDENTIAL
+from .agent_backend import (CREDENTIAL_PREFIX, PROGRESS_ACTIVITIES, PROGRESS_PREFIX, PROGRESS_TEST_COUNTS,
+                            ROUTE_CREDENTIAL)
 from .site_settings import VENDOR_NAME, public_model_name
 
 
 PROGRESS_READ_BYTES = 64 * 1024
-ACTIVITIES = frozenset({
-    "inspect_diff", "inspect_ci", "compare_versions", "verify_finding", "prepare_check",
-    "confirmed_finding", "unconfirmed_finding", "build_passed", "build_failed", "writing_summary",
-})
-TEST_COUNTS = re.compile(r"tests_result ([0-9]{1,5}) ([0-9]{1,5})")
 PUBLIC_MESSAGE_LENGTH = 240
 MAX_CONTEXT_TOKENS = 2**31 - 1
 SLUG = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}")
@@ -28,7 +24,7 @@ SECRET_OR_PRIVATE = re.compile(
 def activity_fields(activity, passed=None, failed=None):
     if activity == "tests_result" and all(type(count) is int and 0 <= count <= 99_999 for count in (passed, failed)):
         return {"activity": activity, "passed": passed, "failed": failed}
-    if isinstance(activity, str) and activity in ACTIVITIES and passed is None and failed is None:
+    if isinstance(activity, str) and activity in PROGRESS_ACTIVITIES and passed is None and failed is None:
         return {"activity": activity}
     raise ValueError("invalid public activity")
 
@@ -118,12 +114,16 @@ def public_updates(event, adapter):
             if not line.startswith(PROGRESS_PREFIX):
                 continue
             update = line.removeprefix(PROGRESS_PREFIX).strip()
-            if update in ACTIVITIES:
+            if update in PROGRESS_ACTIVITIES:
                 yield activity_fields(update)
-            elif counts := TEST_COUNTS.fullmatch(update):
+            elif counts := PROGRESS_TEST_COUNTS.fullmatch(update):
                 yield activity_fields("tests_result", int(counts[1]), int(counts[2]))
-            elif update.startswith("message ") and (message := public_message(update.removeprefix("message "))):
-                yield {"stage": "agent_message", "message": message}
+            elif update.startswith("message "):
+                text = update.removeprefix("message ")
+                activity, _, detail = text.partition(" ")
+                fields = activity_fields(activity) if activity in PROGRESS_ACTIVITIES else {}
+                if message := public_message(detail if fields else text):
+                    yield {"stage": "agent_message", "message": message, **fields}
 
 
 def _sum_input(values):

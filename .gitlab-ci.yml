@@ -132,6 +132,29 @@ test:
         podman unshare rm -rf -- "$scratch"
       fi
 
+gitlab-web-patch-check:
+  extends: .runner-vm
+  stage: test
+  interruptible: true
+  timeout: 10m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - gitlab_integration/apply.sh
+        - gitlab_integration/mr.patch
+        - gitlab_integration/source.sh
+        - gitlab_integration/release/base.json
+        - gitlab_integration/overlay/**/*
+  script:
+    - |
+      set -euo pipefail
+      source gitlab_integration/source.sh
+      baseline=$(read_gitlab_base gitlab_integration/release/base.json)
+      read -r version source_commit _ <<< "$baseline"
+      source_dir="$CI_PROJECT_DIR/.gitlab-web-source"
+      checkout_gitlab_source "$source_dir" "$version" "$source_commit"
+      bash gitlab_integration/apply.sh --check "$source_dir"
+
 release-smoke:
   extends: .runner-vm
   stage: rehearsal
