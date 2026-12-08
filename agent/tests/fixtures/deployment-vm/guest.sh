@@ -143,15 +143,6 @@ cp /fixture/archives/* "$RELEASE_HOME/incoming"/
 tar -xOf /fixture/archives/one.tar agent/tools/deploy_agent.py > /usr/local/sbin/real-agent-deploy
 chmod 0555 /usr/local/sbin/real-agent-deploy
 incoming="$RELEASE_HOME/incoming"
-if [[ -f /fixture/fetch-locked-cli ]]; then
-    install -d -m 0700 "$RELEASE_HOME/cli-cache"
-    for cli in opencode claude; do
-        if [[ -f /fixture/$cli ]]; then
-            cli_digest=$(sha256sum "/fixture/$cli" | cut -d ' ' -f 1)
-            install -m 0555 "/fixture/$cli" "$RELEASE_HOME/cli-cache/$cli-$cli_digest"
-        fi
-    done
-fi
 opencode_for() {
     if [[ $1 == one ]]; then
         printf '%s\n' "$baseline_opencode"
@@ -445,7 +436,7 @@ PY
 # Modern releases use these files. The legacy release reads its model key from control.env.
 install -d -m 0700 "$CONFIG_DIR/credentials"
 (umask 077; printf '%s\n' fixture-direct-key > "$CONFIG_DIR/credentials/test-model")
-if [[ -f /fixture/task-decision ]]; then
+if [[ -f /fixture/task-decision-credential ]]; then
     (umask 077; printf '%s\n' fixture-decision-key > "$CONFIG_DIR/credentials/test-decision")
 fi
 if [[ -f /fixture/claude ]]; then
@@ -468,6 +459,16 @@ note 101
 legacy="$WORKER_WORKSPACES/496/mr-1/repo"
 runuser -u "$WORKER_USER" -- sh -c 'cd "$1"; printf legacy > local.txt; git add local.txt; printf dirty >> local.txt' sh "$legacy"
 printf 29 > "$RUNTIME_ENVIRONMENTS/496/mr-1/build/saved-output"
+# The installed baseline prunes assets that no release references yet.
+if [[ -f /fixture/fetch-locked-cli ]]; then
+    install -d -m 0700 "$RELEASE_HOME/cli-cache"
+    for cli in opencode claude; do
+        if [[ -f /fixture/$cli ]]; then
+            cli_digest=$(sha256sum "/fixture/$cli" | cut -d ' ' -f 1)
+            install -m 0555 "/fixture/$cli" "$RELEASE_HOME/cli-cache/$cli-$cli_digest"
+        fi
+    done
+fi
 install -m 0640 -g "$CONTROL_GID" /fixture/candidate.toml "$RA_SITE_PROFILE"
 # Install the candidate's administrative entry point before attempting the switch.
 tar -xOf "$incoming/two.tar" agent/tools/deploy_agent.py > /usr/local/sbin/real-agent-deploy

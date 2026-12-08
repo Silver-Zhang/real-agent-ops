@@ -1,7 +1,9 @@
 {
-  "version": "2.1.333",
+  "version": "2.1.337",
   "platform": "linux-x64",
-  "manifest_url": "https://downloads.claude.ai/claude-code-releases/2.1.333/manifest.json",
-  "binary_url": "https://downloads.claude.ai/claude-code-releases/2.1.333/linux-x64/claude",
-  "binary_sha256": "d8b4eb85b7df544a72d690779048ec5eff60c1475f00cdd4f73d0c473634967b"
+  "manifest_url": "https://downloads.claude.ai/claude-code-releases/2.1.337/manifest.json",
+  "binary_url": "https://downloads.claude.ai/claude-code-releases/2.1.337/linux-x64/claude",
+  "archive_url": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.337.tgz",
+  "archive_sha256": "707ad7e061a871d06bb8bc6ef2d0b8ea9b75402b106bfc31fae0b3e0806740e9",
+  "binary_sha256": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282"
 }
