@@ -107,8 +107,7 @@ class Site(BaseHTTPRequestHandler):
         state = data["state"]
         comment = state["comment"]
         base = "project" if "恢复默认" in comment else "discussion"
-        decision = {"base": base, "cli": "keep", "model": "keep", "effort": "keep", "auto_effort": "low",
-                    "action": "task", "review_mode": "inline"}
+        decision = {"base": base, "cli": "keep", "model": "keep", "effort": "keep", "auto_effort": "low"}
         action = "task"
         if comment == "@real-agent 先在脑子里深挖一下，但沿用原来的执行设置。":
             decision["effort"] = "high"
@@ -121,9 +120,6 @@ class Site(BaseHTTPRequestHandler):
             assert not state["merge_request"] and state["previous"]["effort"] == "high"
         if "REVIEW_PAIR_" in comment:
             action = "review"
-        elif "ACCEPT_ISSUE_WRITE" in comment:
-            assert not state["merge_request"]
-            action = "gitlab_write"
         elif comment == "@real-agent 我同意发布。":
             action = "confirm_publication"
         elif "只查 GitLab" in comment or any(marker in comment for marker in (
@@ -134,7 +130,9 @@ class Site(BaseHTTPRequestHandler):
             marker = "explicit" if "深挖" in comment else "continuation"
             with Path("/var/lib/ra-fixture/decision-discussion").open("a") as stream:
                 print(marker, file=stream)
-        return self.reply({"choices": [{"message": {"content": json.dumps({**decision, "action": action})}}]})
+        if state["merge_request"]:
+            decision.update(action=action, review_mode="inline")
+        return self.reply({"choices": [{"message": {"content": json.dumps(decision)}}]})
 
     def do_POST(self):
         raw = self.rfile.read(int(self.headers["Content-Length"]))
@@ -361,6 +359,10 @@ class Site(BaseHTTPRequestHandler):
             related, = issue["related_merge_requests"]
             assert related == {"reference": "!2"}, related
             delta["content"] = "Original Issue discussion verified with !2"
+        elif "ACCEPT_ISSUE_WRITE" in goal:
+            assert issue["issue"]["title"] == "Fixture Issue"
+            assert not payload.get("tools"), payload.get("tools")
+            delta["content"] = "无法修改 GitLab 内容"
         elif "ACCEPT_COMMAND_REPLY" in goal:
             delta["content"] = "Run the fixture command:\n\n```sh\n/workspace/bin/check --version\n```"
         elif "ACCEPT_CLAUDE_RETURN" in goal and has_tool:

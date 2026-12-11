@@ -20,7 +20,7 @@ from .deployment import SITE
 from .executor import ExecutionArtifacts, ExecutionContext, ExecutionResult, ExecutionStatus
 from . import evidence
 from .gitlab import GitLabError
-from .issue_development import SOURCE_ACTIONS, issue_intent, publish_development, resolve_source
+from .issue_development import draft_allowed, issue_intent, publish_development, resolve_source
 from .task_routing import RouteError
 from .job_tools import recover_edits
 from .local_runtime import TERMINAL, _write_json
@@ -684,13 +684,10 @@ class TaskManager:
                 if self.task_store and task["mode"] == "live":
                     self.task_store.record_progress(task["note_id"], "selecting_route")
                 previous_route = self.task_store.discussion_route(task) if self.task_store else None
-                binding = (self.task_store.issue_publication(task) if issue_task and self.task_store
-                           and project.get("allow_issue_development") is True else None)
                 route = self.task_router.select(
                     project, task["body"], previous_route,
                     merge_request=identity.noteable_type == "MergeRequest", closed=bool(baseline and baseline.closed),
                     has_history=bool(interrupted or request.get("prior", {}).get("discussion_notes")),
-                    has_issue_delivery=bool(binding),
                     timeout=min(10, (timeout - 1) / 4) if timeout else 10,
                 )
                 if active.canceling.is_set():
@@ -731,11 +728,15 @@ class TaskManager:
                 state["issue_context_sha256"] = hashlib.sha256(
                     json.dumps(issue_context, sort_keys=True).encode()
                 ).hexdigest()
-                if route and route.action in SOURCE_ACTIONS:
-                    if project.get("allow_issue_development") is not True:
-                        raise RouteError("本项目尚未启用 Issue 源码开发。")
-                    origin, baseline, development = resolve_source(
-                        self.gitlab, task, project, issue_context, route.action, deadline, binding=binding)
+                resolved = None
+                if project.get("allow_issue_development") is True:
+                    binding = self.task_store.issue_publication(task) if self.task_store else None
+                    try:
+                        resolved = resolve_source(self.gitlab, task, project, issue_context, deadline, binding=binding)
+                    except RouteError as exc:
+                        state["issue_checkout_reason"] = str(exc)
+                if resolved:
+                    origin, baseline, development = resolved
                     state["issue_development"] = development
                     state["request"] = {**request, "baseline": asdict(baseline)}
                     source = WorkerBaseline.prepare(self.repo_cache, origin, baseline, project["remote"])
@@ -835,6 +836,8 @@ class TaskManager:
                 envelope["issue_context"] = issue_context
                 if development := state.get("issue_development"):
                     envelope["issue_development"] = development
+                if reason := state.get("issue_checkout_reason"):
+                    envelope["issue_checkout_reason"] = reason
             if workflow:
                 envelope["workflow"] = workflow
             if unavailable and any(note not in by_note for note in unavailable):
@@ -927,7 +930,7 @@ class TaskManager:
                 result = replace(result, metadata={**result.metadata, "issue_development": state["issue_development"]})
             development = state.get("issue_development") or {}
             if (development and task["mode"] == "live" and not blocked and result.deliverable
-                    and (development["action"] == "issue_draft" or development.get("binding"))):
+                    and draft_allowed(development)):
                 proposal = getattr(active.executor, "publication", None)
                 if result.metadata.get("workspace_verified") and proposal and not context.expired():
                     with self.lock:

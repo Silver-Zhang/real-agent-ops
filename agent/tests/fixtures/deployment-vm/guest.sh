@@ -394,7 +394,7 @@ for _ in range(90):
         assert Path("/var/lib/ra-fixture/mcp-dry-run-read").is_file()
         print("RA_REHEARSAL_MCP_DRY_RUN=ok", flush=True)
         sys.exit(0)
-    if state=="replied" or (sys.argv[4] in ("keep-fault", "issue-write") and state=="failed" and reply):
+    if state=="replied" or (sys.argv[4] == "keep-fault" and state=="failed" and reply):
         break
     if state == "failed" or (state == "needs_review" and note not in (114, 118)):
         raise AssertionError(state)
@@ -661,7 +661,8 @@ if grep -q allow_issue_tasks "$active/real_agent/config.py"; then
     test -d "$WORKER_WORKSPACES/496/issue-1/home"
     test ! -e "$WORKER_WORKSPACES/496/issue-1/repo/.git"
     note 1533 1 issue-write 531
-    test ! -e "$CONTROL_STATE/tasks/jobs/note-1533/agent.stderr.log"
+    grep -Eq '^RA_WORKER .*"stage":"AGENT_STARTED"' "$CONTROL_STATE/tasks/jobs/note-1533/agent.stderr.log"
+    test ! -e "$WORKER_WORKSPACES/496/issue-1/repo/.git"
     # Leave the closed Issue midway through retirement. Removing the Worker
     # owner's slot first leaves the Runtime placeholder and Control channel.
     systemctl stop real-agent-control
@@ -707,8 +708,8 @@ ISSUE_CLOSE
     python3 -B - <<'ISSUE_RECEIPTS'
 import os, sqlite3
 with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3?mode=ro", uri=True) as db:
-    rows = db.execute("SELECT state,reply_note_id,workspace_retired FROM tasks WHERE note_id IN (1531,1532,1534)").fetchall()
-    assert len(rows) == 3 and all(state == "replied" and reply_id and retired for state, reply_id, retired in rows), rows
+    rows = db.execute("SELECT state,reply_note_id,workspace_retired FROM tasks WHERE note_id IN (1531,1532,1533,1534)").fetchall()
+    assert len(rows) == 4 and all(state == "replied" and reply_id and retired for state, reply_id, retired in rows), rows
 ISSUE_RECEIPTS
     echo RA_REHEARSAL_ISSUE_DISCUSSION_AND_RETENTION=ok
 fi
@@ -966,7 +967,7 @@ with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3
     notes.append(102)
     if Path("/var/lib/ra-fixture/issue-1.state").is_file():
         notes.extend([1531, 1532, 1533, 1534])
-        assert db.execute("SELECT state FROM tasks WHERE note_id=1533").fetchone() == ("failed",)
+        assert db.execute("SELECT state FROM tasks WHERE note_id=1533").fetchone() == ("replied",)
     add_parallel(104, 105)
     if Path("/var/lib/ra-fixture/review-pair").exists():
         add_parallel(128, 129)

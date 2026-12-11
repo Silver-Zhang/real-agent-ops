@@ -10,7 +10,6 @@ from .task_routing import RouteError
 from .workspace import MergeRequestBaseline, WorkspaceIdentity
 
 
-SOURCE_ACTIONS = {"issue_source", "issue_edit", "issue_draft"}
 BRANCH = r"[A-Za-z0-9][A-Za-z0-9._/-]*"
 # An explicit creation instruction is shared by admission and destination selection.
 # A determiner after "open" distinguishes the verb from "the open draft MR".
@@ -92,10 +91,15 @@ def explicit_draft(body):
                for sentence in CLAUSES.split(active))
 
 
-def resolve_source(client, task, project, context, action, deadline, *, binding=None):
+def draft_allowed(development):
+    # Older in-flight Issue tasks recorded the publication grant as an action.
+    return development.get("allow_draft", development.get("action") == "issue_draft") is True
+
+
+def resolve_source(client, task, project, context, deadline, *, binding=None):
     pid, iid = task["project_id"], task["noteable_iid"]
     if not client.project_member_has_role(pid, task["author_id"], deadline=deadline):
-        raise RouteError("源码委托需要当前项目的 Developer 权限。")
+        return None
     info = client._issue_get(pid, "", dict, deadline)
     if info.get("id") != pid or info.get("path_with_namespace") != project["path"] or info.get(
             "repository_access_level") not in ("enabled", "private"):
@@ -103,10 +107,7 @@ def resolve_source(client, task, project, context, action, deadline, *, binding=
     body = strip_quoted_blocks(task["body"])
     active = active_request(body)
     wants_draft = explicit_draft(body)
-    new_delivery = bool(NEW_MR.search(active))
-    continuing = bool(binding and action in ("issue_edit", "issue_draft") and not new_delivery)
-    if action == "issue_draft" and not continuing and not wants_draft:
-        raise RouteError("请在原讨论明确委托创建 Draft MR，并说明目标分支。")
+    continuing = bool(binding and not NEW_MR.search(active))
     default = info.get("default_branch")
     branches = set(re.findall(
         rf"(?:目标分支|基线分支|target branch|base branch)\s*(?:为|是|is\s+|[：:=])?\s*`?({BRANCH})"
@@ -125,7 +126,7 @@ def resolve_source(client, task, project, context, action, deadline, *, binding=
     related = {m["reference"] for m in context["related_merge_requests"]}
     use_related = bool(re.search(r"(?:上述|相关|关联|这个|那个|该)\s*MR|(?:that|related|linked)\s+MR", body, re.I))
     default_requested = "默认分支" in body or "default branch" in body.lower()
-    if not numbers and use_related and not binding and not (branches or action == "issue_draft" and default_requested):
+    if not numbers and use_related and not binding and not (branches or wants_draft and default_requested):
         if len(related) != 1 or context.get("related_merge_requests_may_be_truncated"):
             refs = "、".join(sorted(related)) if public_issue_repository(info) else ""
             raise RouteError("请指定作为基线的 MR 编号或上游分支。" + ("当前可引用 " + refs if refs else ""))
@@ -139,7 +140,7 @@ def resolve_source(client, task, project, context, action, deadline, *, binding=
         raise RouteError("无法核实上游目标分支。")
     base = MergeRequestBaseline(project_id=pid, iid=iid, source_project_id=pid, source_branch=target,
                                head_sha=head["commit"]["id"], target_branch=target)
-    delivery = {"action": action, "target_branch": target, "target_sha": base.head_sha,
+    delivery = {"allow_draft": wants_draft and not continuing, "target_branch": target, "target_sha": base.head_sha,
                 "fork": project.get("issue_fork_project_id")}
     identity = WorkspaceIdentity(pid, "Issue", iid)
     if continuing:
@@ -152,11 +153,10 @@ def resolve_source(client, task, project, context, action, deadline, *, binding=
         numbers = {binding["mr_iid"]}
         # A follow-up can use the delivered branch as its baseline while keeping
         # a request for local-only edits entirely inside the private checkout.
-        if (action == "issue_draft" and not forbids_publication(active) and not re.search(r"[?？]", active)
+        if (not forbids_publication(active) and not re.search(r"[?？]", active)
                 and (ADD_TEST.search(active) or UPDATE_BOUND.search(active))):
             delivery["binding"] = binding
-        elif action == "issue_draft":
-            raise RouteError("请明确本次需要更新原 MR，还是另建一个 MR。")
+            delivery["allow_draft"] = True
     if numbers:
         number = next(iter(numbers))
         identity = WorkspaceIdentity(pid, "MergeRequest", number)
@@ -302,6 +302,8 @@ def issue_intent(directory, task, development, baseline_iid):
 
 
 def publish_development(client, source, directory, task, project, development, proposal, deadline):
+    if not draft_allowed(development):
+        raise PublicationRefused("本次评论未明确授权创建或更新 Draft MR，已保留本地成果。")
     intent = issue_intent(directory, task, development, source.mr.iid)
     dest, bot = fork_destination(client, task, project, development, deadline, pending_sha=intent.get("commit"))
     plan = Publication.parse(**proposal)

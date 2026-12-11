@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from real_agent.agent_backend import OpenCodeBackend
 from real_agent.claude_backend import ClaudeCodeBackend
-from real_agent.executor import ExecutionResult
+from real_agent.executor import ExecutionResult, ExecutionStatus
 from real_agent.task_routing import RouteError, TaskRouter, runner_start_events
 from tests.support import DISCUSSION_A, make_store
 from tests.test_opencode import PipelineFixture
@@ -93,16 +93,16 @@ def chat_reply(decision):
 
 
 class TaskRoutingTests(unittest.TestCase):
-    def test_only_issue_development_selector_receives_the_owners_delivery_status(self):
-        choose = Mock(return_value=decision_for(action="issue_edit"))
+    def test_issue_selector_only_gets_execution_settings(self):
+        def choose(_selector, _state, questions, _timeout):
+            self.assertEqual(set(questions), {"base", "cli", "model", "effort", "auto_effort"})
+            return {key: decision_for(cli="claude-code")[key] for key in questions}
+
         router = TaskRouter(settings(), decide=choose)
-        route = router.select({"allow_issue_development": True}, "补一个测试", merge_request=False,
-                              has_issue_delivery=True)
-        self.assertEqual(route.action, "issue_edit")
-        self.assertIs(choose.call_args.args[1]["has_own_issue_delivery"], True)
-        choose.return_value = decision_for()
-        router.select({}, "Review the MR")
-        self.assertNotIn("has_own_issue_delivery", choose.call_args.args[1])
+        for enabled in (False, True):
+            route = router.select({"allow_issue_development": enabled}, "修复缺陷并提 Draft MR", merge_request=False)
+            self.assertEqual(route.action, "task")
+            self.assertEqual(route.first["public"]["backend"], "claude-code")
 
     def test_deepseek_gets_every_comment_and_can_change_one_field_without_phrase_matching(self):
         comments = ("@real-agent 这轮拿 Claude Code 搭 Flash，强度上到 high。",
@@ -157,7 +157,7 @@ class TaskRoutingTests(unittest.TestCase):
                          decision_for(effort=[]), decision_for(model="unavailable"),
                          decision_for(action="review_summary"), None):
             with self.subTest(decision=decision), self.assertRaises(RouteError):
-                TaskRouter(settings(), decide=lambda *args: decision).select({}, "Any wording", merge_request=False)
+                TaskRouter(settings(), decide=lambda *args: decision).select({}, "Any wording")
 
     def test_jev_uses_one_request_with_all_choices_and_does_not_get_secrets(self):
         def respond(request):
@@ -352,14 +352,67 @@ class TaskRoutingTests(unittest.TestCase):
 
 
 class BrokerRoutingTests(PipelineFixture):
-    def test_issue_write_and_text_command_are_rejected_before_worker_start(self):
+    def test_issue_workspace_follows_project_and_actor_permissions(self):
+        factory = Mock()
+        executor = factory.return_value
+        executor.capture_source.return_value = None
+        executor.execute.return_value = ExecutionResult(status=ExecutionStatus.FAILED, error="Worker admission fixture")
+        broker = self.broker(factory, worker_workspace=True)
+        project = broker.projects["98"]
+        project.update(allow_issue_tasks=True, issue_fork_project_id=99)
+        broker.gitlab = Mock()
+        broker.gitlab.issue_context.return_value = {"related_merge_requests": []}
+        tip = self.baseline().head_sha
+        upstream = {"id": 98, "path_with_namespace": project["path"], "repository_access_level": "enabled",
+                    "default_branch": self.origin.branch}
+        head = {"name": self.origin.branch, "commit": {"id": tip}}
+        broker.gitlab._issue_get.side_effect = [upstream, head, upstream, head, upstream]
+
+        def choose(_selector, _state, questions, _timeout):
+            self.assertNotIn("action", questions)
+            return {key: decision_for()[key] for key in questions}
+
+        broker.task_router = TaskRouter(settings(), decide=choose)
+        for note, enabled, member, comment, allow_draft in (
+            (1, False, True, "@real-agent 请修复代码并创建一个 Draft MR。", False),
+            (2, True, False, "@real-agent 请修复代码并创建一个 Draft MR。", False),
+            (3, True, True, "@real-agent 请定位问题，给出方案。", False),
+            (4, True, True, "@real-agent 请修改源码并运行测试。向上游默认分支创建一个 Draft MR。", True),
+            (5, True, True, "@real-agent 请基于 !8 和 !9 分析。", False),
+        ):
+            with self.subTest(note=note, comment=comment):
+                project["allow_issue_development"] = enabled
+                broker.gitlab.project_member_has_role.return_value = member
+                request = self.request(note)
+                request["task"].update(noteable_type="Issue", body=comment)
+                request["baseline"] = None
+                broker.execute(request)
+                self.assertEqual(executor.execute.call_count, note)
+                args = factory.call_args.args
+                envelope = json.loads(executor.execute.call_args.args[0].task.body)
+                self.assertEqual(envelope["current_goal"], comment)
+                if note in (3, 4):
+                    self.assertEqual(args[0].mr.head_sha, tip)
+                    self.assertIs(envelope["issue_development"]["allow_draft"], allow_draft)
+                    self.assertNotIn("query_only", envelope)
+                else:
+                    self.assertIsNone(args[0])
+                    self.assertNotIn("issue_development", envelope)
+                    self.assertTrue(envelope["query_only"])
+                    if note == 5:
+                        self.assertIn("指定一个", envelope["issue_checkout_reason"])
+        self.assertEqual(broker.gitlab.project_member_has_role.call_count, 4)
+
+    def test_issue_rejects_an_extra_action_and_non_native_backend_before_worker_start(self):
         factory = Mock()
         broker = self.broker(factory, worker_workspace=True)
         broker.projects["98"]["allow_issue_tasks"] = True
         broker.gitlab = Mock()
         for note, comment, decision, expected in (
-            (1, "Rename this Issue", decision_for(action="gitlab_write"), "无法修改 GitLab 内容"),
-            (2, "Use text-cli to summarize this Issue", decision_for(cli="text-cli"), "执行后端不支持 Issue 查询"),
+            (1, "Rename this Issue", decision_for(), "分流返回了无效结果"),
+            (2, "Use text-cli to summarize this Issue",
+             {key: value for key, value in decision_for(cli="text-cli").items() if key not in ("action", "review_mode")},
+             "执行后端不支持 Issue 查询"),
         ):
             with self.subTest(comment=comment):
                 broker.task_router = TaskRouter(settings(), decide=Mock(return_value=decision))

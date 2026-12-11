@@ -50,8 +50,8 @@ class IssueDevelopmentTests(unittest.TestCase):
             return {"id": "abc", "notes": [self.note]}
         raise AssertionError((pid, path))
 
-    def resolve(self, action="issue_draft", **kwargs):
-        return dev.resolve_source(self.client, self.task, self.project, self.context, action, None, **kwargs)
+    def resolve(self, **kwargs):
+        return dev.resolve_source(self.client, self.task, self.project, self.context, None, **kwargs)
 
     def test_default_uses_current_tip_and_explicit_target_must_be_enrolled(self):
         scope, pin, job = self.resolve()
@@ -68,8 +68,7 @@ class IssueDevelopmentTests(unittest.TestCase):
         self.task["body"] = "@agent 修复以后向 lab/RMC 默认分支提一个 MR。"
         self.assertEqual(self.resolve()[1].source_branch, "main")
         self.client.project_member_has_role.return_value = False
-        with self.assertRaisesRegex(RouteError, "Developer"):
-            self.resolve("issue_source")
+        self.assertIsNone(self.resolve())
 
     def test_only_authors_active_request_can_authorize_new_draft(self):
         for body in ("@a 不要基于 !4 提一个 MR", "@a 如果 !4 未合并就提一个 MR",
@@ -95,21 +94,21 @@ class IssueDevelopmentTests(unittest.TestCase):
         self.context["related_merge_requests"] = [{"reference": "!1"}, {"reference": "!7"}]
         self.task["body"] = "@agent 继续改那个 MR"
         with self.assertRaises(RouteError) as refused:
-            self.resolve("issue_edit")
+            self.resolve()
         self.assertNotIn("!7", str(refused.exception))
         self.upstream["visibility"] = "public"
         with self.assertRaisesRegex(RouteError, "!1.*!7"):
-            self.resolve("issue_edit")
+            self.resolve()
         self.task["body"] = "@agent 基于 !7 修改"
         pin = MergeRequestBaseline(9, 7, 9, "topic", self.head)
         self.client.baseline.return_value = pin
-        identity, pin, job = self.resolve("issue_edit")
+        identity, pin, job = self.resolve()
         self.assertEqual((identity.iid, pin, job["source_mr"], job["target_branch"]), (7, self.client.baseline.return_value, 7, "main"))
         self.client.baseline.assert_called_once_with(identity, allow_forks=True, require_diff=True,
                                                       require_current_head=True, use_target_mr_ref=True, deadline=None)
         self.task["body"] = "@agent 继续改那个 MR"
         self.context["related_merge_requests"] = [{"reference": "!7"}]
-        self.assertEqual(self.resolve("issue_edit")[0], identity)
+        self.assertEqual(self.resolve()[0], identity)
 
     def test_publish_rechecks_actor_note_fork_ownership_audience_and_target_tip(self):
         _, _, job = self.resolve()
@@ -138,6 +137,14 @@ class IssueDevelopmentTests(unittest.TestCase):
         with self.assertRaisesRegex(PublicationRefused, "权限"):
             check()
 
+    def test_local_workspace_does_not_authorize_a_publication_proposal(self):
+        self.task["body"] = "@agent 修改问题并运行测试，先不推送。"
+        _, _, development = self.resolve()
+        self.client.reset_mock()
+        with self.assertRaisesRegex(PublicationRefused, "未明确授权"):
+            dev.publish_development(self.client, None, None, self.task, self.project, development, {}, None)
+        self.client._issue_get.assert_not_called()
+
     def test_followup_uses_bound_mr_and_local_only_cannot_authorize_a_push(self):
         binding = {"fork": 10, "project": 9, "target_branch": "main", "branch": "real-agent/issue-1-note-10",
                    "commit": self.head, "mr_iid": 4, "issue": 1}
@@ -147,58 +154,58 @@ class IssueDevelopmentTests(unittest.TestCase):
             mr if path == "/merge_requests/4" else self.get(pid, path, kind, deadline))
         self.client.baseline.return_value = MergeRequestBaseline(9, 4, 9, "topic", self.head)
         self.task["body"] = "@agent 补一条测试并更新现有 MR"
-        self.assertNotIn("binding", self.resolve("issue_edit", binding=binding)[2])
-        self.assertEqual(self.resolve("issue_draft", binding=binding)[2]["binding"], binding)
+        self.assertEqual(self.resolve(binding=binding)[2]["binding"], binding)
         for text in ("@agent Add a regression test to the open draft MR", "@agent 补一条测试验证不同提交 SHA，并更新现有 MR。",
                      "@agent Add a regression test to the open MR", "@agent 补一条测试，更新 MR", "@agent 补一条测试，只校验本地解析逻辑。"):
             self.task["body"] = text
-            self.assertEqual(self.resolve("issue_draft", binding=binding)[2]["binding"], binding)
+            self.assertEqual(self.resolve(binding=binding)[2]["binding"], binding)
         for text in ("@agent 补一条测试，不提 Draft MR", "@agent 补一条测试，先别push", "@agent Add a test without pushing", "@agent 补一条测试，暂缓推送",
                      "@agent Add a test without opening a draft MR.", "@agent 仅在本地补一个测试", "@agent 仅在本地改代码并补一个测试", "@agent Add the test locally only"):
             self.task["body"] = text
-            self.assertNotIn("binding", self.resolve("issue_edit", binding=binding)[2])
+            delivery = self.resolve(binding=binding)[2]
+            self.assertFalse(dev.draft_allowed(delivery))
+            self.assertNotIn("binding", delivery)
         for text in ("@agent 修复后创建一个新的 Draft MR", "@agent Create a new draft merge request.",
                      "@agent Fix the parser and create another draft MR.", "@agent Open a separate merge request."):
             self.task["body"] = text
             with self.subTest(text=text):
-                delivery = self.resolve("issue_draft", binding=binding)[2]
-                self.assertEqual(delivery["action"], "issue_draft")
+                delivery = self.resolve(binding=binding)[2]
+                self.assertTrue(dev.draft_allowed(delivery))
                 self.assertNotIn("binding", delivery)
-        self.task["body"] = "@agent 补一条测试"
         for text in ("@agent Create a separate branch and add a test.", "@agent 另建一个分支，补一条测试。"):
             self.task["body"] = text
-            self.assertNotIn("binding", self.resolve("issue_edit", binding=binding)[2])
-            with self.assertRaises(RouteError):
-                self.resolve("issue_draft", binding=binding)
+            delivery = self.resolve(binding=binding)[2]
+            self.assertFalse(dev.draft_allowed(delivery))
+            self.assertNotIn("binding", delivery)
         for statement in ("不向默认分支提 MR", "别向远端推送", "不能提 MR", "不需要提 MR", "不更新现有 MR",
                           "别直接推送", "千万别提 Draft MR", "暂时别推送", "别更新 MR",
                           "不要更新 !4", "不更新 !4", "do not update !4", "不更新已交付 MR",
                           "不开一个 Draft MR", "不开新 MR", "不开 MR", "不开合并请求"):
             self.task["body"] = "@agent 补一条测试，" + statement
             with self.subTest(statement=statement):
-                self.assertNotIn("binding", self.resolve("issue_edit", binding=binding)[2])
-                with self.assertRaises(RouteError):
-                    self.resolve("issue_draft", binding=binding)
-                self.assertEqual(self.resolve("issue_edit")[2]["action"], "issue_edit")
-                with self.assertRaises(RouteError):
-                    self.resolve("issue_draft")
+                delivery = self.resolve(binding=binding)[2]
+                self.assertFalse(dev.draft_allowed(delivery))
+                self.assertNotIn("binding", delivery)
+                self.assertFalse(dev.draft_allowed(self.resolve()[2]))
         for statement in ("修复公开 MR 列表", "修复重开 MR 后的状态", "修复后提一个 MR"):
             self.task["body"] = "@agent " + statement
-            self.assertEqual(self.resolve("issue_edit")[2]["action"], "issue_edit")
+            self.assertEqual(dev.draft_allowed(self.resolve()[2]), statement == "修复后提一个 MR")
         for statement in ("修复公开 MR 列表", "修复重开 MR 后的状态", "修复解析器的一个新问题并跑测试",
                           "修复更新 MR 列表的显示问题", "更新 MR 页面中的状态文本",
                           "Add a feature and run tests", "增加解析器并运行单元测试"):
             self.task["body"] = "@agent " + statement
-            with self.subTest(statement=statement), self.assertRaises(RouteError):
-                self.resolve("issue_draft", binding=binding)
+            with self.subTest(statement=statement):
+                delivery = self.resolve(binding=binding)[2]
+                self.assertFalse(dev.draft_allowed(delivery))
+                self.assertNotIn("binding", delivery)
         for statement in ("修复 !4 的边界错误", "请在同一修复分支修改求和", "请补一条边界测试",
                           "Please add a regression test", "Update the existing MR"):
             self.task["body"] = "@agent " + statement
-            self.assertEqual(self.resolve("issue_draft", binding=binding)[2]["binding"], binding)
+            self.assertEqual(self.resolve(binding=binding)[2]["binding"], binding)
         self.task["body"] = "@agent 补一条测试"
         mr["state"] = "merged"
         with self.assertRaisesRegex(RouteError, "合并"):
-            self.resolve("issue_edit", binding=binding)
+            self.resolve(binding=binding)
 
     def test_lost_creation_receipt_is_recovered_from_exact_author_source_target_and_head(self):
         receipt = {"project": 9, "fork": 10, "issue": 1, "branch": "real-agent/issue-1-note-19",

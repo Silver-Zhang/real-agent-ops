@@ -24,6 +24,7 @@ from .agent_backend import IncompleteReply, backend_for, native_backend
 from .claude_backend import ClaudeCodeBackend
 from .deployment import SITE, SETTINGS, CONTROL_STATE, checked_worker_directory, worker_path
 from .executor import ExecutionArtifacts, ExecutionResult, ExecutionStatus
+from .issue_development import draft_allowed
 from .local_docker import STANDARD_IMAGE
 from .local_runtime import _write_json
 from .progress_stream import ProgressReader
@@ -632,10 +633,8 @@ class WorkerExecutor:
         self.key = self.identity.worker_key
         self.lease = f"note-{task.note_id}"
         if development:
-            if development.get("binding"):
-                self.issue_publication_modes = ("source", "draft")
-            elif development["action"] == "issue_draft":
-                self.issue_publication_modes = ("draft",)
+            if draft_allowed(development):
+                self.issue_publication_modes = ("source", "draft") if development.get("binding") else ("draft",)
             self.key += "-" + self.lease
         directory = self.jobs / self.lease
         try:
@@ -660,7 +659,10 @@ class WorkerExecutor:
             self.source_identity = (info.st_dev, info.st_ino)
             spec, mode = self.policy(context, control)
             if development:
-                spec.update(issue_context=envelope["issue_context"], issue_development=development)
+                spec.update(issue_context=envelope["issue_context"],
+                            issue_development={**development, "allow_draft": bool(self.issue_publication_modes)})
+            if issue_task and envelope.get("issue_checkout_reason"):
+                spec["issue_checkout_reason"] = envelope["issue_checkout_reason"]
             if workflow_name:
                 workflow = REGISTERED[workflow_name]
                 spec["workflow"] = workflow_name
