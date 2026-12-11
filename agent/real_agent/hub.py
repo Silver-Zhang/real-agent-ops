@@ -3,16 +3,23 @@
 from contextlib import closing
 import hashlib
 import json
+import re
 import time
 from uuid import UUID
 
 from .gitlab import GitLabError
+from .issue_development import CLAUSES, HYPOTHETICAL, QUALIFIED, active_request, explicit_draft
 from .progress import ProgressError
 from .store import HUB_NOTE_ID_BASE, utc_now
 
 
 HUB = "Hub"
 CONTACTS = ("hub", "sub", "agent")
+GRANTS = ("draft", "issue_create", "issue_update")
+ISSUE_ACTIONS = {
+    "issue_create": re.compile(r"^\s*(?:请\s*|please\s+)?(?:(?:创建|新建|开)(?:一个|个)?\s*Issue\b|(?:create|open) (?:a |an )?(?:new )?issue\b)", re.I),
+    "issue_update": re.compile(r"^\s*(?:请\s*|please\s+)?(?:(?:更新|修改)\s*(?:Issue\s*)?#\d+\b|(?:update|edit) (?:issue )?#\d+\b)", re.I),
+}
 
 
 def valid_id(value):
@@ -80,7 +87,8 @@ class Hub:
         return {"projects": projects, "conversations": [dict(row) for row in attached]}
 
     def send(self, actor_id, username, fields):
-        if not isinstance(fields, dict) or fields.keys() != {"project_id", "conversation_id", "contact", "body", "request_id"}:
+        required = {"project_id", "conversation_id", "contact", "body", "request_id"}
+        if not isinstance(fields, dict) or not required <= fields.keys() <= required | {"grants", "attachments"}:
             raise ProgressError(400, "invalid_request")
         pid, conversation_id = fields["project_id"], fields["conversation_id"]
         contact, body, request_id = fields["contact"], fields["body"], fields["request_id"]
@@ -88,6 +96,22 @@ class Hub:
             raise ProgressError(400, "invalid_message")
         if len(body.encode()) > 24_000 or not isinstance(request_id, str) or len(request_id) != 36:
             raise ProgressError(400, "invalid_message")
+        grants = fields.get("grants", [])
+        if not isinstance(grants, list) or len(grants) > len(GRANTS) or any(grant not in GRANTS for grant in grants):
+            raise ProgressError(400, "invalid_grants")
+        attachments = fields.get("attachments", [])
+        if (not isinstance(attachments, list) or len(attachments) > 3 or any(
+                not isinstance(item, dict) or item.keys() != {"name", "text"}
+                or not isinstance(item["name"], str) or not 0 < len(item["name"]) <= 180
+                or not isinstance(item["text"], str) for item in attachments)
+                or sum(len(item["text"].encode()) for item in attachments) > 12_000):
+            raise ProgressError(400, "invalid_attachments")
+        if explicit_draft(body) and "draft" not in grants:
+            grants = [*grants, "draft"]
+        active = active_request(body)
+        if not HYPOTHETICAL.search(active) and not re.search(r"如果|\bif\b", active, re.I):
+            grants = [*grants, *(grant for grant, pattern in ISSUE_ACTIONS.items() if grant not in grants and
+                                any(pattern.search(part) and not QUALIFIED.search(part) for part in CLAUSES.split(active)))]
         try:
             if str(UUID(request_id)) != request_id:
                 raise ValueError
@@ -113,18 +137,23 @@ class Hub:
                 conversation_id = conn.execute("""INSERT INTO hub_conversations
                     (owner_id, project_id, contact, title, created_at, updated_at) VALUES (?,?,?,?,?,?)""",
                     (actor_id, pid, contact, title, now, now)).lastrowid
-            request = conn.execute("""INSERT INTO hub_requests (owner_id, request_id, conversation_id, request_sha256)
-                VALUES (?,?,?,?)""", (actor_id, request_id, conversation_id, digest))
+            request = conn.execute("""INSERT INTO hub_requests
+                (owner_id, request_id, conversation_id, request_sha256, grants, attachments) VALUES (?,?,?,?,?,?)""",
+                (actor_id, request_id, conversation_id, digest, json.dumps(grants), json.dumps(attachments)))
             note = HUB_NOTE_ID_BASE + request.lastrowid
             discussion = discussion_id(conversation_id)
             scope = f"{pid}:{HUB}:{conversation_id}"
             inserted = self.store.insert_queued(conn, note, pid, project["path"], HUB, conversation_id, discussion,
-                                                actor_id, username, contact, body, "live", f"{scope}:{discussion}",
+                                                actor_id, username, contact, body, self.mode, f"{scope}:{discussion}",
                                                 scope, None, now)
             if note >= 10**15 or not inserted:
                 raise ProgressError(503, "hub_unavailable")
             conn.execute("UPDATE hub_conversations SET updated_at=? WHERE id=?", (now, conversation_id))
         return {"conversation_id": conversation_id, "note_id": note}
+
+    @property
+    def mode(self):
+        return "dry_run" if getattr(self.config, "dry_run", False) else "live"
 
     def read(self, actor_id, conversation_id, *, before=None):
         conversation = self.owned(actor_id, conversation_id)
@@ -136,7 +165,19 @@ class Hub:
             task = self.store.get_task(turn["note_id"])
             if task is None or task.author_id != actor_id:
                 raise ProgressError(404, "not_found")
-            turn.update(message=task.body, reply=task.reply_body)
+            request = self.store.hub_request(task.note_id, actor_id)
+            turn.update(message=task.body, reply=task.reply_body,
+                        attachments=[item["name"] for item in request["attachments"]] if request else [])
+            result_fields = json.loads(task.result_json or "{}")
+            outputs = []
+            if (mr := result_fields.get("publication", {})).get("status") == "published":
+                outputs.append({"kind": "mr", "iid": mr["mr_iid"], "commit": mr["commit"]})
+            if issue := result_fields.get("hub_issue"):
+                outputs.append({"kind": "issue", "iid": issue["iid"]})
+            turn["outputs"] = outputs
+            turn["artifacts"] = result_fields.get("kept_results", [])
+            turn["checks"] = [{"run_id": item.get("run_id"), "status": item.get("status"), "exit_code": item.get("exit_code")}
+                              for item in result_fields.get("compute_results", [])]
         return result
 
     def act(self, actor_id, fields):

@@ -133,7 +133,8 @@ def _git_commit(source, directory, proposal, branch, note, patch_directory=None,
         # lease also guards against a concurrent rewind or branch creation.
         _write_json(directory / "PUBLICATION-REVIEW.json", {"note": note, "project": source.mr.project_id, "mr": source.mr.iid,
                                                          "branch": branch, "expected": expected, "commit": commit,
-                                                         **({"issue": destination["issue"], "fork": destination["fork"]} if destination else {})})
+                                                         **({key: destination[key] for key in ("issue", "hub", "fork")
+                                                             if key in destination} if destination else {})})
         try:
             pushed = git("push", "--porcelain", "--no-follow-tags", "--no-recurse-submodules",
                          f"--force-with-lease={ref}:{expected}", remote, f"{commit}:{ref}", check=False)

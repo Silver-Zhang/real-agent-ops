@@ -230,6 +230,8 @@ CREATE TABLE IF NOT EXISTS hub_requests (
     request_id TEXT NOT NULL,
     conversation_id INTEGER NOT NULL REFERENCES hub_conversations(id),
     request_sha256 TEXT NOT NULL,
+    grants TEXT NOT NULL DEFAULT '[]',
+    attachments TEXT NOT NULL DEFAULT '[]',
     UNIQUE (owner_id, request_id)
 );
 
@@ -349,6 +351,10 @@ class Store:
     @staticmethod
     def _migrate(conn: sqlite3.Connection) -> None:
         """Bring a database created by an older build up to the current schema."""
+        hub_columns = {row["name"] for row in conn.execute("PRAGMA table_info(hub_requests)")}
+        for name in ("grants", "attachments"):
+            if name not in hub_columns:
+                conn.execute(f"ALTER TABLE hub_requests ADD COLUMN {name} TEXT NOT NULL DEFAULT '[]'")
         progress_columns = {row["name"] for row in conn.execute("PRAGMA table_info(task_progress)")}
         for name in ("execution_route", "context_usage"):
             if name not in progress_columns:
@@ -743,9 +749,15 @@ class Store:
         with closing(self._connect()) as db:
             db.execute("""UPDATE tasks SET result_json=json_set(coalesce(result_json,'{}'),
                           '$.issue_publication_retry_at',unixepoch()+?),state=CASE WHEN ? THEN 'queued' ELSE state END,
-                          updated_at=? WHERE note_id=? AND noteable_type='Issue' AND mode='live'
+                          updated_at=? WHERE note_id=? AND noteable_type IN ('Issue','Hub') AND mode='live'
                           AND state IN ('queued','running') AND send_target IS NULL""",
                        (30 if defer else 0, defer, utc_now(), note_id))
+
+    def hub_request(self, note_id, actor_id):
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT grants,attachments FROM hub_requests WHERE id=? AND owner_id=?",
+                               (note_id - HUB_NOTE_ID_BASE, actor_id)).fetchone()
+        return {key: json.loads(row[key]) for key in ("grants", "attachments")} if row else None
 
     def record_publication(self, note_id, receipt):
         """Reconcile a remote write without changing delivery state or reply ID."""
@@ -1407,7 +1419,7 @@ class Store:
                           p.execution_route, p.context_usage,
                           CASE WHEN :noteable_type='Issue' AND :discussion_id IS NOT NULL
                                THEN json_extract(t.result_json, '$.issue_report') END AS issue_report,
-                          CASE WHEN :noteable_type='Issue' AND :discussion_id IS NOT NULL
+                          CASE WHEN :noteable_type IN ('Issue','Hub') AND :discussion_id IS NOT NULL
                                THEN json_extract(t.result_json, '$.publication.mr_iid') END AS delivery_mr,
                           s.requested_at,
                           pause.requested_at AS pause_requested_at, ({RETRYABLE_TASK_SQL}) AS can_retry,
@@ -1423,7 +1435,7 @@ class Store:
                    FROM tasks t LEFT JOIN task_progress p USING (note_id) LEFT JOIN task_stops s USING (note_id)
                                 LEFT JOIN task_pauses pause USING (note_id)
                    WHERE t.project_id=:project_id AND t.noteable_iid=:iid
-                     AND t.noteable_type=:noteable_type AND t.mode='live'
+                     AND t.noteable_type=:noteable_type AND (t.mode='live' OR :noteable_type='Hub')
                      AND (:discussion_id IS NULL OR t.discussion_id=:discussion_id)
                      AND (:before_note_id IS NULL OR t.note_id<:before_note_id)
                    ORDER BY CASE WHEN :discussion_id IS NOT NULL THEN 0

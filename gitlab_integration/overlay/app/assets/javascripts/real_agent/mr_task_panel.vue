@@ -29,6 +29,7 @@ const I18N = {
   diffLine: s__('RealAgent|%{path} · Line %{line}'),
   commentCount: s__('RealAgent|%{count} comments'),
   original: s__('RealAgent|Open original discussion'),
+  openHub: s__('RealAgent|Open in Real Hub'),
   back: s__('RealAgent|Back to discussion threads'),
   more: s__('RealAgent|Load more discussions'),
   refreshFailed: s__('RealAgent|Could not refresh the discussion. Trying again shortly.'),
@@ -183,6 +184,10 @@ export default {
     },
     noteUrl(noteId) {
       return `${this.mrUrl}#note_${noteId}`;
+    },
+    hubUrl() {
+      const root = window.gon?.relative_url_root || '';
+      return `${root}/-/real-hub?origin=${encodeURIComponent(this.noteUrl(this.thread.root_note_id))}`;
     },
     locationLabel(location) {
       if (!location) return I18N.overview;
@@ -508,6 +513,14 @@ export default {
             :title="$options.i18n.currentTask"
             :aria-label="$options.i18n.currentTask"
             @click="jumpToTask()"
+          />
+          <gl-button
+            v-if="thread"
+            category="tertiary"
+            size="small"
+            icon="comment"
+            :href="hubUrl()"
+            :aria-label="$options.i18n.openHub"
           />
           <gl-button
             v-if="thread"

@@ -20,6 +20,7 @@ export default {
   components: { GlAlert, GlButton, GlFormSelect, GlFormTextarea, GlLoadingIcon },
   props: {
     apiUrl: { type: String, required: true },
+    homeUrl: { type: String, required: true },
     projectId: { type: Number, required: false, default: null },
   },
   data() {
@@ -35,6 +36,7 @@ export default {
       initialCursor: null,
       message: '',
       files: [],
+      grants: [],
       error: '',
       loading: true,
       sending: false,
@@ -42,6 +44,7 @@ export default {
       timer: null,
       generation: 0,
       states: STATES,
+      linkedDiscussion: '',
       contactOptions: [
         { value: 'hub', text: 'Real Hub' },
         { value: 'sub', text: 'Real Sub' },
@@ -93,6 +96,11 @@ export default {
       else location.searchParams.delete('conversation');
       window.history.replaceState(window.history.state, '', location);
     },
+    openLinkedDiscussion() {
+      const url = new URL(this.homeUrl, window.location.origin);
+      url.searchParams.set('origin', this.linkedDiscussion.trim());
+      window.location.assign(url.href);
+    },
     newConversation() {
       clearTimeout(this.timer);
       this.generation += 1;
@@ -103,6 +111,7 @@ export default {
       this.initialCursor = null;
       this.message = '';
       this.files = [];
+      this.grants = [];
       this.pendingRequest = null;
       this.error = '';
       this.syncLocation(null);
@@ -170,13 +179,13 @@ export default {
       if (!this.canSend) return;
 
       const existing = this.conversation;
-      const fileContext = this.files.map(({ name, text }) => `\n\nAttachment ${JSON.stringify(name)}:\n${text}`).join('');
-      const body = this.message.trim() + fileContext;
       const request = {
         project_id: this.project,
         conversation_id: existing,
         contact: this.contact,
-        body,
+        body: this.message.trim(),
+        attachments: this.files,
+        grants: this.grants,
       };
       if (JSON.stringify(request) !== this.pendingRequest?.fingerprint) {
         this.pendingRequest = { fingerprint: JSON.stringify(request), id: crypto.randomUUID() };
@@ -188,6 +197,7 @@ export default {
         this.pendingRequest = null;
         this.message = '';
         this.files = [];
+        this.grants = [];
         this.conversation = result.conversation_id;
         this.syncLocation(this.conversation);
         await this.refresh();
@@ -207,6 +217,13 @@ export default {
       } catch (error) {
         this.showError(error);
       }
+    },
+    outputUrl(output) {
+      const relativeRoot = window.gon?.relative_url_root || '';
+      const project = this.projectOptions.find(({ value }) => value === this.project)?.text;
+      if (!project || !['mr', 'issue'].includes(output.kind) || !Number.isSafeInteger(output.iid)) return null;
+
+      return `${relativeRoot}/${project}/-/${output.kind === 'mr' ? 'merge_requests' : 'issues'}/${output.iid}`;
     },
     showError(error) {
       if (error?.response?.status === 404) this.error = __('This workspace is no longer available to you.');
@@ -238,6 +255,11 @@ export default {
             </gl-button>
           </li>
         </ul>
+        <form class="gl-mt-5" @submit.prevent="openLinkedDiscussion">
+          <label for="real-hub-discussion">{{ __('Open a GitLab discussion') }}</label>
+          <input id="real-hub-discussion" v-model="linkedDiscussion" class="form-control gl-mb-2" :placeholder="__('Link to an issue or merge request comment')" />
+          <gl-button type="submit" size="small" :disabled="!linkedDiscussion.trim()">{{ __('Open') }}</gl-button>
+        </form>
       </aside>
       <main class="gl-min-w-0 gl-flex-1" :aria-label="__('Task conversation')">
         <gl-alert v-if="error" variant="danger" class="gl-mb-4" @dismiss="error = ''">{{ error }}</gl-alert>
@@ -256,8 +278,19 @@ export default {
         <section v-if="messages.length" class="gl-mb-4" role="log" :aria-label="__('Messages')">
           <article v-for="turn in messages" :key="turn.note_id" class="gl-border-b gl-py-4">
             <p class="gl-whitespace-pre-wrap gl-break-words gl-font-semibold">{{ turn.message }}</p>
+            <p v-if="turn.attachments.length" class="gl-text-subtle">{{ turn.attachments.join(', ') }}</p>
             <p v-if="turn.reply" class="gl-whitespace-pre-wrap gl-break-words">{{ turn.reply }}</p>
             <p class="gl-text-subtle">{{ states[turn.state] || turn.state }}</p>
+            <ul v-if="turn.outputs.length || turn.artifacts.length || turn.checks.length" class="gl-mb-3">
+              <li v-for="output in turn.outputs" :key="`${output.kind}-${output.iid}`">
+                <a v-if="outputUrl(output)" :href="outputUrl(output)">{{ output.kind === 'mr' ? __('Merge request') : __('Issue') }} {{ output.iid }}</a>
+                <code v-if="output.commit" class="gl-ml-2">{{ output.commit.slice(0, 12) }}</code>
+              </li>
+              <li v-for="artifact in turn.artifacts" :key="artifact"><code>{{ artifact }}</code></li>
+              <li v-for="check in turn.checks" :key="check.run_id">
+                {{ __('Compute') }} {{ check.run_id }} · {{ check.status }}<template v-if="check.exit_code !== null"> · {{ __('Exit code') }} {{ check.exit_code }}</template>
+              </li>
+            </ul>
             <details v-if="turn.events.length" class="gl-mb-3">
               <summary>{{ __('Execution progress') }}</summary>
               <ul>
@@ -273,6 +306,12 @@ export default {
         <form @submit.prevent="send">
           <label for="real-hub-message">{{ __('What should Real Hub do?') }}</label>
           <gl-form-textarea id="real-hub-message" v-model="message" :disabled="!project || sending" rows="4" />
+          <details class="gl-mt-3">
+            <summary>{{ __('Authorize project changes for this message') }}</summary>
+            <label class="gl-mr-3"><input v-model="grants" value="draft" type="checkbox" :disabled="sending" /> {{ __('Create a draft merge request') }}</label>
+            <label class="gl-mr-3"><input v-model="grants" value="issue_create" type="checkbox" :disabled="sending" /> {{ __('Create an issue') }}</label>
+            <label><input v-model="grants" value="issue_update" type="checkbox" :disabled="sending" /> {{ __('Update the issue named in this message') }}</label>
+          </details>
           <div class="gl-mt-3 gl-flex gl-flex-wrap gl-items-center gl-gap-3">
             <label class="gl-m-0">
               {{ __('Attach text files') }}

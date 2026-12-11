@@ -103,6 +103,7 @@ prepare_rootfs() {
     install -o 0 -g 0 -m 0555 -- "$agent/tools/ra-attachment" "$root/opt/real-agent/bin/ra-attachment"
     install -o 0 -g 0 -m 0555 -- "$agent/tools/ra-compute" "$root/opt/real-agent/bin/ra-compute"
     install -o 0 -g 0 -m 0555 -- "$agent/tools/ra-publish" "$root/opt/real-agent/bin/ra-publish"
+    install -o 0 -g 0 -m 0555 -- "$agent/tools/ra-hub" "$root/opt/real-agent/bin/ra-hub"
     install -o 0 -g 0 -m 0555 -- "$agent/tools/worker-namespace" "$root/opt/real-agent/bin/worker-namespace"
     for name in workspace control build home home/agent tmp proc dev; do
         [[ ! -L $root/$name && ( ! -e $root/$name || -d $root/$name ) ]] ||

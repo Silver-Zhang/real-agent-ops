@@ -20,6 +20,7 @@
 | --- | --- | --- |
 | [ra-attachment](ra-attachment) | Agent | 从 GitLab 下载评论附件，或上传文件并返回回帖用的 Markdown |
 | [ra-compute](ra-compute) | Agent | 通过任务通道使用已批准的计算容器、依赖和构建目录 |
+| [ra-hub](ra-hub) | Real Hub Agent | 读取当前项目的 GitLab 对象和 CI 状态，执行当前任务已获授权的 Issue 更新 |
 | [ra-publish](ra-publish) | Agent | 为当前任务的指定文件生成待确认的发布提案 |
 | [worker-namespace](worker-namespace) | systemd | 设置 Worker 命名空间并启动 Runner |
 | [git-credential-agent](git-credential-agent) | Control 进程中的 Git | 按登记的精确 HTTPS 远端提供读取凭据 |

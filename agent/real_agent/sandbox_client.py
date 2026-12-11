@@ -48,6 +48,9 @@ def call(message):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "hub":
+        hub_cli(sys.argv[2:])
+        return
     if len(sys.argv) > 1 and sys.argv[1] == "publish":
         parser = argparse.ArgumentParser(prog="ra-publish",
                                          description="Request authorized GitLab publication after verification.")
@@ -68,6 +71,30 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
     raise SystemExit("expected publish")
+
+
+def hub_cli(argv):
+    parser = argparse.ArgumentParser(prog="ra-hub", description="Read or act on the authorized GitLab project.")
+    tools = parser.add_subparsers(dest="action", required=True)
+    for kind in ("issue", "mr", "pipeline", "job"):
+        tools.add_parser(kind).add_argument("id", type=int)
+    create = tools.add_parser("create-issue")
+    create.add_argument("--title", required=True)
+    create.add_argument("--description")
+    update = tools.add_parser("update-issue")
+    update.add_argument("id", type=int)
+    update.add_argument("--title")
+    update.add_argument("--description")
+    fields = {key: value for key, value in vars(parser.parse_args(argv)).items() if value is not None}
+    aliases = {"create-issue": "issue_create", "update-issue": "issue_update"}
+    fields["action"] = aliases.get(fields["action"], fields["action"])
+    try:
+        result = call({"kind": "hub-gitlab", **fields})
+    except (OSError, ValueError):
+        parser.exit(1, "Real Hub GitLab tools unavailable\n")
+    if "error" in result:
+        parser.exit(1, result["error"] + "\n")
+    print(json.dumps(result, ensure_ascii=False))
 
 
 if __name__ == "__main__":

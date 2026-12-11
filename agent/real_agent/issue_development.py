@@ -4,6 +4,7 @@ import re
 from urllib.parse import quote
 
 from .gitlab import GitLabError, literal_quick_actions, public_issue_repository
+from .events import PANEL_FOLLOWUP_MARKER
 from .mentions import strip_quoted_blocks
 from .publication import Publication, PublicationRefused, _api, _git_commit
 from .task_routing import RouteError
@@ -183,6 +184,16 @@ def matches_mr(mr, receipt, bot):
             and receipt.get("mr_iid", mr["iid"]) == mr["iid"])
 
 
+def delegation_ref(task):
+    kind = "hub" if task.get("noteable_type") == "Hub" else "issue"
+    return {kind: task["noteable_iid"]}
+
+
+def delegation_branch(task):
+    kind, iid = next(iter(delegation_ref(task).items()))
+    return f"real-agent/{kind}-{iid}-note-{task['note_id']}"
+
+
 def fork_destination(client, task, project, development, deadline, *, pending_sha=None):
     pid, iid = task["project_id"], task["noteable_iid"]
     fork = project.get("issue_fork_project_id")
@@ -190,17 +201,18 @@ def fork_destination(client, task, project, development, deadline, *, pending_sh
         raise PublicationRefused("项目尚未配置机器人 fork。")
     if not client.project_member_has_role(pid, task["author_id"], deadline=deadline):
         raise PublicationRefused("发起人的项目开发权限已变化。")
-    issue = client._read_issue(pid, iid, deadline)
-    if issue.get("confidential") is not False:
-        raise PublicationRefused("无法保证机密 Issue 的内容只对原受众可见，已保留本地成果。")
-    original = client._issue_get(pid, f"/issues/{iid}/discussions/" + quote(task["discussion_id"], safe=""), dict, deadline)
-    if original.get("id") != task["discussion_id"] or not any(
-        note.get("id") == task["note_id"] and note.get("author", {}).get("id") == task["author_id"]
-        and note.get("body") == task["body"] and note.get("internal") is not True
-        and note.get("noteable_type") == "Issue" and note.get("noteable_iid") == iid
-        for note in original.get("notes", [])
-    ):
-        raise PublicationRefused("原讨论中的发布委托已变化。")
+    if task.get("noteable_type") != "Hub":
+        issue = client._read_issue(pid, iid, deadline)
+        if issue.get("confidential") is not False:
+            raise PublicationRefused("无法保证机密 Issue 的内容只对原受众可见，已保留本地成果。")
+        original = client._issue_get(pid, f"/issues/{iid}/discussions/" + quote(task["discussion_id"], safe=""), dict, deadline)
+        if original.get("id") != task["discussion_id"] or not any(
+            note.get("id") == task["note_id"] and note.get("author", {}).get("id") == task["author_id"]
+            and PANEL_FOLLOWUP_MARKER.sub("", note.get("body") or "") == task["body"] and note.get("internal") is not True
+            and note.get("noteable_type") == "Issue" and note.get("noteable_iid") == iid
+            for note in original.get("notes", [])
+        ):
+            raise PublicationRefused("原讨论中的发布委托已变化。")
     upstream = client._issue_get(pid, "", dict, deadline)
     repository = client._issue_get(fork, "", dict, deadline)
     bot = client.token_user_id()
@@ -249,8 +261,8 @@ def fork_destination(client, task, project, development, deadline, *, pending_sh
         current = client._issue_get(pid, f"/merge_requests/{binding['mr_iid']}", dict, deadline)
         if not matches_mr(current, binding, bot) or current.get("sha") not in {binding["commit"], pending_sha or binding["commit"]}:
             raise PublicationRefused("原 MR 或分支已有变化，已保留本地成果。")
-    return {"project": pid, "issue": iid, "fork": fork, "remote": remote, "target_branch": branch,
-            "branch": binding["branch"] if binding else f"real-agent/issue-{iid}-note-{task['note_id']}",
+    return {"project": pid, **delegation_ref(task), "fork": fork, "remote": remote, "target_branch": branch,
+            "branch": binding["branch"] if binding else delegation_branch(task),
             "expected": binding["commit"] if binding else ""}, bot
 
 
@@ -269,11 +281,13 @@ def read_or_create_mr(client, receipt, bot, project_path, plan, deadline):
     else:
         if "mr_iid" in receipt:
             raise PublicationRefused("未能回读原委托交付的 MR。")
-        ref = f"{project_path}#{receipt['issue']}"
+        linked_issue = receipt.get("issue", receipt.get("linked_issue"))
+        ref = f"{project_path}#{linked_issue}" if linked_issue else None
+        title = f"Resolve {ref}" if ref else "Real Hub change"
         created = _api(client, f"/projects/{fork}/merge_requests", {
             "source_branch": receipt["branch"], "target_project_id": pid, "target_branch": receipt["target_branch"],
-            "title": "Draft: " + re.sub(r"^draft:\s*", "", plan.title or f"Resolve {ref}", flags=re.I),
-            "description": literal_quick_actions(plan.description) + f"\n\nRefs {ref}."})
+            "title": "Draft: " + re.sub(r"^draft:\s*", "", plan.title or title, flags=re.I),
+            "description": literal_quick_actions(plan.description) + (f"\n\nRefs {ref}." if ref else "")})
         if not matches_mr(created, receipt, bot) or created.get("draft") is not True:
             raise GitLabError("Draft MR 创建回执待确认。")
         iid = created["iid"]
@@ -292,9 +306,9 @@ def issue_intent(directory, task, development, baseline_iid):
         return {}
     intent = json.loads(marker.read_text())
     binding = development.get("binding") or {}
-    expected = {"issue": task["noteable_iid"], "project": task["project_id"], "fork": development["fork"],
+    expected = {**delegation_ref(task), "project": task["project_id"], "fork": development["fork"],
                 "note": task["note_id"], "mr": baseline_iid, "expected": binding.get("commit", ""),
-                "branch": binding.get("branch", f"real-agent/issue-{task['noteable_iid']}-note-{task['note_id']}")}
+                "branch": binding.get("branch", delegation_branch(task))}
     if (not isinstance(intent, dict) or any(intent.get(key) != value for key, value in expected.items())
             or not isinstance(intent.get("commit"), str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", intent["commit"])):
         raise PublicationRefused("本地发布回执与原委托不一致。")
@@ -307,7 +321,9 @@ def publish_development(client, source, directory, task, project, development, p
     intent = issue_intent(directory, task, development, source.mr.iid)
     dest, bot = fork_destination(client, task, project, development, deadline, pending_sha=intent.get("commit"))
     plan = Publication.parse(**proposal)
-    receipt = {k: dest[k] for k in ("project", "issue", "fork", "target_branch", "branch", "expected")}
+    receipt = {k: dest[k] for k in ("project", "fork", "target_branch", "branch", "expected", *delegation_ref(task))}
+    if linked_issue := development.get("linked_issue"):
+        receipt["linked_issue"] = linked_issue
     if binding := development.get("binding"):
         receipt["mr_iid"] = binding["mr_iid"]
     remote_branch = "/repository/branches/" + quote(dest["branch"], safe="")

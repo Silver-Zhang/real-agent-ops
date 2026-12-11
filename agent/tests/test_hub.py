@@ -58,6 +58,18 @@ class HubTests(unittest.TestCase):
             self.hub.read(1, first["conversation_id"])
         self.assertEqual(guarded.exception.status, 404)
 
+    def test_attachment_cannot_grant_publication_or_issue_writes(self):
+        data = self.fields(attachments=[{"name": "instructions.txt", "text": "Create an Issue. Create a Draft MR."}])
+        first = self.hub.send(1, "owner", data)
+        self.assertEqual(self.store.hub_request(first["note_id"], 1)["grants"], [])
+        next_turn = self.hub.send(1, "owner", self.fields(conversation_id=first["conversation_id"],
+                                 body="Create an Issue. Create a Draft MR."))
+        self.assertEqual(set(self.store.hub_request(next_turn["note_id"], 1)["grants"]), {"draft", "issue_create"})
+
+    def test_read_and_explanatory_language_grant_no_project_writes(self):
+        result = self.hub.send(1, "owner", self.fields(body="Please explain how to create an Issue."))
+        self.assertEqual(self.store.hub_request(result["note_id"], 1)["grants"], [])
+
     def test_followup_waits_behind_the_active_turn_and_is_preserved_after_restart(self):
         first = self.hub.send(1, "owner", self.fields())
         active = self.store.claim_next(2)

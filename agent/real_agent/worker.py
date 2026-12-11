@@ -532,7 +532,8 @@ def _inline_pending(task):
 
 def _result_fields(result: ExecutionResult) -> dict:
     value = result.as_dict()
-    for key in ("task_route", "route_error", "mr_review", "review_baseline_verified", "provider_failure", "provider_retries"):
+    for key in ("task_route", "route_error", "mr_review", "review_baseline_verified", "provider_failure", "provider_retries",
+                "hub_issue", "compute_results"):
         if key in result.metadata:
             value[key] = result.metadata[key]
     if preflight := result.metadata.get("preflight_failure"):

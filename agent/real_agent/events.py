@@ -129,7 +129,7 @@ def parse_note_event(payload: Mapping[str, Any], delivery_uuid: str | None = Non
         discussion_id=discussion_id,
         author_id=_require_int(attributes, "author_id", "object_attributes"),
         author_username=author_username,
-        body=PANEL_FOLLOWUP_MARKER.sub("", body) if noteable_type == "MergeRequest" else body,
+        body=PANEL_FOLLOWUP_MARKER.sub("", body),
         note_type=note_type,
         system=bool(attributes.get("system", False)),
         action=str(attributes.get("action") or "create"),

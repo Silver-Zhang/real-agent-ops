@@ -25,6 +25,7 @@ from .claude_backend import ClaudeCodeBackend
 from .deployment import SITE, SETTINGS, CONTROL_STATE, checked_worker_directory, worker_path
 from .executor import ExecutionArtifacts, ExecutionResult, ExecutionStatus
 from .issue_development import draft_allowed
+from .hub_gitlab import HubGitLab
 from .local_docker import STANDARD_IMAGE
 from .local_runtime import _write_json
 from .progress_stream import ProgressReader
@@ -215,7 +216,7 @@ class WorkerExecutor:
     def __init__(self, baseline, runtime, jobs, launcher, model=None, *, adapters=("opencode",),
                  default_adapter="opencode", route=None, compute_image=STANDARD_IMAGE,
                  compute_limits=None, source_profile="default", dependencies=None, repair_build=False,
-                 progress_store=None):
+                 progress_store=None, hub_gitlab=None):
         self.baseline, self.runtime, self.jobs = baseline, runtime, Path(jobs)
         self.launcher, self.model = launcher, model
         self.adapters = frozenset(adapters)
@@ -224,6 +225,8 @@ class WorkerExecutor:
         self.dependencies = dependencies
         self.repair_build = repair_build
         self.progress_store = progress_store
+        self.hub_gitlab = hub_gitlab
+        self.hub_tools = None
         self.dependency_manifest = {}
         self.packages = {}
         self.mounts_active = False
@@ -322,6 +325,16 @@ class WorkerExecutor:
                 return self.retry_provider(task)
         if self.query_only:
             return {"error": "This task has no source checkout"}
+        if kind == "hub-gitlab":
+            if self.hub_tools is None:
+                return {"error": "Real Hub GitLab tools are not enabled for this task"}
+            with self.lease_lock:
+                if self.cancelled.is_set():
+                    return {"error": "Task canceled"}
+                try:
+                    return self.hub_tools.command(message)
+                except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+                    return {"error": str(exc)[:240] if isinstance(exc, ValueError) else "GitLab operation not confirmed"}
         if kind == "install-objects":
             with self.lease_lock:
                 if message or not self.share_pending:
@@ -348,10 +361,8 @@ class WorkerExecutor:
             if self.baseline.mr.source_project_id != task.project_id and task.noteable_type != "Issue":
                 return {"error": "Publication currently supports same-project MRs"}
             mode = message.pop("mode", None)
-            if task.noteable_type == "Hub":
-                return {"error": "This Real Hub task has no remote publication grant"}
-            if task.noteable_type == "Issue" and mode not in self.issue_publication_modes:
-                return {"error": "Publication mode is outside this Issue delegation"}
+            if task.noteable_type in ("Issue", "Hub") and mode not in self.issue_publication_modes:
+                return {"error": "Publication mode is outside this task's delegation"}
             try:
                 plan = Publication.parse(mode=mode, **message)
             except (PublicationRefused, TypeError) as exc:
@@ -682,6 +693,10 @@ class WorkerExecutor:
                 spec["gitlab_write"] = task.mode == "live" and task.noteable_type == "MergeRequest"
             if task.noteable_type == "Hub":
                 spec["hub_context"] = envelope["hub_context"]
+                if self.hub_gitlab is not None:
+                    self.hub_tools = HubGitLab(self.hub_gitlab, task, directory, spec["hub_context"]["grants"])
+                if task.mode == "live" and "draft" in spec["hub_context"]["grants"]:
+                    self.issue_publication_modes = ("draft",)
             if native and task.noteable_type == "MergeRequest":
                 spec["gitlab_context"] = {
                     "project_id": str(task.project_id), "merge_request_iid": task.noteable_iid,
@@ -913,6 +928,8 @@ class WorkerExecutor:
                             ("ActiveState", "SubState", "Result", "ExecMainCode", "ExecMainStatus")
                             if field in unit_exit}} if unit_exit else {}
         route_metadata = self.route.metadata(start_events) if self.route else {}
+        if self.hub_tools and (receipt := self.hub_tools.receipt()):
+            route_metadata["hub_issue"] = receipt
         if cleanup:
             return ExecutionResult(status=ExecutionStatus.FAILED, error="Worker cleanup requires review",
                                    metadata={"cleanup_blocked": True, "cleanup_failures": cleanup, **route_metadata, **unit_diagnostic})

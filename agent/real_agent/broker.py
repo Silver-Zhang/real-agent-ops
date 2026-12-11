@@ -394,7 +394,14 @@ class TaskManager:
         result = decode_result(state["issue_result"])
         try:
             self.verify_artifact(directory, state)
-            if not issue_tasks_enabled(project) or project.get("allow_issue_development") is not True:
+            if task.get("noteable_type") == "Hub":
+                saved = self.task_store.get_task(task["note_id"]) if self.task_store is not None else None
+                grant = self.task_store.hub_request(task["note_id"], task["author_id"]) if saved else None
+                if (project.get("allow_hub_tasks") is not True or grant is None or "draft" not in grant["grants"]
+                        or saved.body != task["body"] or saved.mode != "live" or saved.project_id != task["project_id"]
+                        or saved.noteable_iid != task["noteable_iid"]):
+                    raise PublicationRefused("本次 Real Hub 委托未获远端发布授权。")
+            elif not issue_tasks_enabled(project) or project.get("allow_issue_development") is not True:
                 raise PublicationRefused("项目当前未授权 Issue 源码发布。")
             baseline = MergeRequestBaseline(**state["request"]["baseline"])
             source = WorkerBaseline(self.repo_cache, self.repo_cache.repo_path(baseline.cache_project_id), baseline)
@@ -598,6 +605,9 @@ class TaskManager:
                     or registered.workspace_key != identity.key or registered.author_id != task["author_id"]
                     or registered.discussion_id != task["discussion_id"] or registered.body != task["body"]):
                 raise ValueError("Real Hub task is outside the registered scope")
+            hub_request = self.task_store.hub_request(task["note_id"], task["author_id"])
+            if hub_request is None or registered.mode != task["mode"]:
+                raise ValueError("Real Hub request authorization is unavailable")
         if issue_task and self.repo_cache is None:
             return encode_result(ExecutionResult(status=ExecutionStatus.FAILED,
                 error="Issue queries require the repository-backed Worker broker",
@@ -753,6 +763,15 @@ class TaskManager:
                     query_only = False
                 else:
                     state["issue_references_only"] = True
+            elif hub_task:
+                source = WorkerBaseline.prepare(self.repo_cache, identity, baseline, project["remote"])
+                state["hub_context"] = {"contact": registered.note_type, "project": task["project_path"],
+                                        "project_id": task["project_id"], "conversation_id": identity.iid,
+                                        "attachments": hub_request["attachments"],
+                                        "grants": hub_request["grants"] if task["mode"] == "live" else []}
+                if "draft" in state["hub_context"]["grants"]:
+                    state["issue_development"] = {"allow_draft": True, "fork": project.get("issue_fork_project_id"),
+                                                  "target_branch": baseline.target_branch, "target_sha": baseline.head_sha}
             elif workflow:
                 # Verify open MRs against the usual source. A closed MR may only
                 # retain the target project's MR head ref after source deletion.
@@ -841,8 +860,7 @@ class TaskManager:
                 history.append(interrupted)
             envelope = {"previous_notes": history[-2:], "current_goal": task["body"], "discussion_session": session}
             if hub_task:
-                envelope["hub_context"] = {"contact": registered.note_type, "project": task["project_path"],
-                                           "project_id": task["project_id"], "conversation_id": identity.iid}
+                envelope["hub_context"] = state["hub_context"]
             if query_only:
                 envelope["query_only"] = True
             if issue_task:
@@ -858,7 +876,7 @@ class TaskManager:
             if reinitialized:
                 envelope["workspace_reinitialized"] = reinitialized
             if "prior" in request:
-                envelope["workspace_predecessor"] = None if state.get("issue_development") else prior["workspace_note"]
+                envelope["workspace_predecessor"] = None if issue_task and state.get("issue_development") else prior["workspace_note"]
             goal = json.dumps(envelope, ensure_ascii=False)
             state["context_note_ids"] = [item["note_id"] for item in history[-2:]]
             state["context_sha256"] = hashlib.sha256(goal.encode()).hexdigest()
@@ -939,9 +957,11 @@ class TaskManager:
                                  metadata={**result.metadata, "evidence_verified": False, "review_required": True,
                                            "cleanup_blocked": blocked})
                 _write_json(directory / "EVIDENCE-REVIEW.json", {"reason": state["artifact_error"]})
-            if state.get("issue_development"):
+            if issue_task and state.get("issue_development"):
                 result = replace(result, metadata={**result.metadata, "issue_development": state["issue_development"]})
             development = state.get("issue_development") or {}
+            if hub_task and development and (linked_issue := result.metadata.get("hub_issue")):
+                development["linked_issue"] = linked_issue["iid"]
             if (development and task["mode"] == "live" and not blocked and result.deliverable
                     and draft_allowed(development)):
                 proposal = getattr(active.executor, "publication", None)
@@ -968,7 +988,7 @@ class TaskManager:
                 with self.lock:
                     del self.active_tasks[task["note_id"]]
                 return encode_result(result)
-            if not issue_task and self.repo_cache is not None and not blocked and result.status is ExecutionStatus.SUCCEEDED:
+            if identity.noteable_type == "MergeRequest" and self.repo_cache is not None and not blocked and result.status is ExecutionStatus.SUCCEEDED:
                 result = self.propose_publication(state, active, baseline, result, context)
             with self.lock:
                 # Cancellation may have failed after execute() returned but

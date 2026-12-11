@@ -336,7 +336,7 @@ def build_worker_executor(config, *, check_only=False, task_store=None):
                                   compute_limits=compute_overrides(compute),
                                   dependencies=dependencies, repair_build=True,
                                   source_profile=project.get("source_profile", "default"),
-                                  progress_store=task_store)
+                                  progress_store=task_store, hub_gitlab=client)
 
         manager = TaskManager(task_root, settings["projects"], runtime, factory, worker_workspace=True,
                               agent_commit=agent_commit, max_workers=resources["worker_policy"]["max_workers"], launcher=launcher,
