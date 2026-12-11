@@ -87,6 +87,9 @@ describe('Real Hub pending receipts', () => {
     post.mockResolvedValue({ data: { thread: {}, tasks: [], can_reply: true } });
     await RealHubDiscussion.methods.refresh.call(view);
     expect(view.tasks[3]).toBe('replied');
-    expect(admission.read()).toEqual([]);
+    const reopened = { ...RealHubDiscussion.data(), origin, closed: true };
+    await RealHubDiscussion.mounted.call(reopened);
+    expect(reopened.tasks[3]).toBe('replied');
+    expect(reopened.pendingNotes).toEqual([]);
   });
 });

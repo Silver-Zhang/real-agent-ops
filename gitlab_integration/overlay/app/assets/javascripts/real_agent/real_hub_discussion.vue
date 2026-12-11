@@ -21,7 +21,9 @@ export default {
   },
   async mounted() {
     this.admission = await discussionAdmission(this.origin);
-    this.pendingNotes = this.admission.read();
+    const tracked = this.admission.read();
+    this.pendingNotes = tracked.filter(({ state }) => !TERMINAL.has(state));
+    this.tasks = Object.fromEntries(tracked.filter(({ state }) => TERMINAL.has(state)).map(({ id, state }) => [id, state]));
     if (!this.closed) this.refresh();
   },
   beforeDestroy() {
@@ -39,7 +41,7 @@ export default {
         this.tasks = Object.fromEntries([...completed, ...data.tasks.map((task) => [task.note_id, task.state])]);
         this.canReply = data.can_reply;
         const settled = this.pendingNotes.filter(({ id }) => TERMINAL.has(this.tasks[id]));
-        settled.forEach(({ id }) => this.admission.clear(id));
+        settled.forEach((note) => this.admission.save({ ...note, state: this.tasks[note.id] }));
         this.pendingNotes = this.pendingNotes.filter(({ id }) => !TERMINAL.has(this.tasks[id]));
         const waiting = this.pendingNotes.filter(({ id }) => !this.tasks[id]);
         this.waitingForAdmission = waiting.length > 0;
