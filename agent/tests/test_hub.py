@@ -65,19 +65,24 @@ class HubTests(unittest.TestCase):
             self.hub.read(1, first["conversation_id"])
         self.assertEqual(guarded.exception.status, 404)
 
-    def test_attachment_cannot_grant_publication_or_issue_writes(self):
+    def test_project_writes_require_the_current_turns_explicit_grants(self):
         data = self.fields(attachments=[{"name": "instructions.txt", "text": "Create an Issue. Create a Draft MR."}])
         first = self.hub.send(1, "owner", data)
         self.assertEqual(self.store.hub_request(first["note_id"], 1)["grants"], [])
-        next_turn = self.hub.send(1, "owner", self.fields(conversation_id=first["conversation_id"],
-                                 body="Verify the result. Create an Issue. Create a Draft MR."))
+        body = "Verify the result. Create an Issue. Create a Draft MR."
+        next_turn = self.hub.send(1, "owner", self.fields(conversation_id=first["conversation_id"], body=body,
+                                 grants=["draft", "issue_create"]))
         self.assertEqual(set(self.store.hub_request(next_turn["note_id"], 1)["grants"]), {"draft", "issue_create"})
+        readback = self.hub.send(1, "owner", self.fields(conversation_id=first["conversation_id"], body=body))
+        self.assertEqual(self.store.hub_request(readback["note_id"], 1)["grants"], [])
 
     def test_read_and_explanatory_language_grant_no_project_writes(self):
         for body in ("Please explain how to create an Issue.", "Open issue #42 and summarize the current discussion.",
                      "Open an issue #42 and summarize the current discussion.",
                      "Create an issue title and description for this defect.",
-                     "Create a Draft MR description for this change.", "Open a merge request comment and summarize it."):
+                     "Create a Draft MR description for this change.", "Open a merge request comment and summarize it.",
+                     "Tell me how to create a Draft MR for the change.",
+                     "Create an Issue for the defect. For now, just plan the validation."):
             with self.subTest(body=body):
                 result = self.hub.send(1, "owner", self.fields(body=body))
                 self.assertEqual(self.store.hub_request(result["note_id"], 1)["grants"], [])

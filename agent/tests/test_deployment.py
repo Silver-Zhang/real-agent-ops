@@ -244,6 +244,29 @@ class DeploymentTests(unittest.TestCase):
         self.assertTrue(self.host.active(deploy.RUNTIME))
         self.assertTrue((self.host.state / "pending").exists())
 
+    def test_interrupted_switch_restarts_control_when_an_older_release_admits_after_drain(self):
+        (self.new / "real_agent").mkdir()
+        (self.new / "real_agent/hub.py").touch()
+        self.host.switch(self.new)
+        with sqlite3.connect(self.host.database) as db:
+            db.executescript("""CREATE TABLE hub_conversations (id INTEGER);
+                ALTER TABLE tasks ADD COLUMN noteable_type TEXT;""")
+        (self.host.state / "previous").rename(self.host.state / "pending")
+        stop = self.host.stop
+
+        def admit_then_stop():
+            with sqlite3.connect(self.host.database) as db:
+                db.execute("INSERT INTO tasks VALUES (500000000000001,NULL,'queued',NULL,'Hub')")
+            stop()
+
+        with mock.patch.object(self.host, "stop", side_effect=admit_then_stop), \
+                self.assertRaisesRegex(deploy.DeploymentError, "drain the queue"):
+            self.host.switch()
+        self.assertEqual(self.host.current(), self.new)
+        self.assertTrue(self.host.active(deploy.CONTROL))
+        self.assertEqual(self.host.rows("SELECT state FROM tasks WHERE noteable_type='Hub'"), [("queued",)])
+        self.assertTrue((self.host.state / "pending").exists())
+
     def test_legacy_hub_can_read_issue_receipts_preserved_on_new_versions(self):
         (self.old / "real_agent").mkdir()
         (self.old / "real_agent/hub.py").touch()

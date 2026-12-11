@@ -11,7 +11,6 @@ from uuid import UUID
 
 from .deployment import SETTINGS
 from .gitlab import GitLabError
-from .issue_development import CLAUSES, DRAFT_REQUEST, HYPOTHETICAL, QUALIFIED, active_request, explicit_draft
 from .progress import ProgressError
 from .store import HUB_NOTE_ID_BASE, utc_now
 
@@ -19,16 +18,6 @@ from .store import HUB_NOTE_ID_BASE, utc_now
 HUB = "Hub"
 CONTACTS = ("hub", "sub", "agent")
 GRANTS = ("draft", "issue_create", "issue_update")
-ISSUE_ACTIONS = {
-    "issue_create": re.compile(
-        r"^\s*(?:请\s*|please\s+)?(?:(?:创建|新建)(?:一个|个)?\s*Issue\b|开(?:一个|个)\s*Issue\b)"
-        r"(?=\s*(?:[.:：]|$|用于|记录|标题(?:为|是)|并))|"
-        r"^\s*(?:please\s+)?(?:(?:create (?:a |an )?)|(?:open (?:a |an )))"
-        r"(?:new )?issue\b(?=\s*(?:[.:]|$|(?:for|about|titled|named|with)\b))", re.I),
-    "issue_update": re.compile(r"^\s*(?:请\s*|please\s+)?(?:(?:更新|修改)\s*(?:Issue\s*)?#\d+\b|(?:update|edit) (?:issue )?#\d+\b)", re.I),
-}
-DRAFT_DESTINATION = re.compile(r"^\s*(?:[.:：]|$|并|到|至|向|进行|合入|合并到|"
-                               r"(?:against|for|from|in|into|named|targeting|titled|to|with)\b)", re.I)
 
 
 def valid_id(value):
@@ -132,15 +121,6 @@ class Hub:
                 or not isinstance(item["text"], str) for item in attachments)
                 or sum(len(item["text"].encode()) for item in attachments) > 12_000):
             raise ProgressError(400, "invalid_attachments")
-        active = active_request(body)
-        clauses = [sentence for part in CLAUSES.split(active) for sentence in re.split(r"(?<=\.)\s+", part)]
-        if "draft" not in grants and explicit_draft(body) and any(
-            (match := DRAFT_REQUEST.search(clause)) and DRAFT_DESTINATION.match(clause[match.end():]) for clause in clauses
-        ):
-            grants = [*grants, "draft"]
-        if not HYPOTHETICAL.search(active) and not re.search(r"如果|\bif\b", active, re.I):
-            grants = [*grants, *(grant for grant, pattern in ISSUE_ACTIONS.items() if grant not in grants and
-                                any(pattern.search(sentence) and not QUALIFIED.search(sentence) for sentence in clauses))]
         try:
             if str(UUID(request_id)) != request_id:
                 raise ValueError

@@ -7,7 +7,7 @@
 1. 登录 GitLab，从 Your work 或项目侧栏打开 **Real Hub**。全局入口位于 `/-/real-hub`，项目入口预选当前项目。
 2. 选择 Real Hub、Real Sub 或项目 Real Agent，直接给出目标。可提供 GitLab 对象链接或随消息附上最多三个文本文件，合计 12,000 字节。Hub 和 Sub 可按需调用原生 CLI 的子 Agent 读取源码、核对交付，主执行会话负责修改和发布。
 3. 在同一会话追加要求，当前轮执行期间可以继续提交。新一轮在当前轮结清后接单。侧栏可打开旧会话，重新登录后仍可通过会话链接打开自己的历史。
-4. 需要修改 GitLab 时，在同一条消息明确授权创建 Issue、更新指定 Issue 或创建 Draft MR。编辑、测试、分析和计算按目标执行。Control 核对项目授权与交付回执，结果区显示已确认的 Issue、Draft MR 和计算状态。
+4. 需要修改 GitLab 时，发送消息前勾选这轮允许的操作。可授权创建 Issue、更新消息中指定的 Issue 或创建 Draft MR。Agent 按自然语言目标分析、编辑、测试和计算，并在当前授权内自动完成交付。Control 核对项目权限与交付回执，结果区显示已确认的 Issue、Draft MR 和计算状态。
 5. 从原有 Issue 或 MR 的 Real Agent 侧栏进入 Hub，可以继续同一条 GitLab 讨论。私人会话生成的 Issue 或 MR 在其侧栏向会话发起人提供返回会话的链接。共享讨论遵循 GitLab 的可见规则，私人消息、附件以及 Worker 上下文留在会话中。
 
 ## 隔离运行与验证

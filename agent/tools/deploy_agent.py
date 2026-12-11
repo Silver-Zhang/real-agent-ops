@@ -807,8 +807,16 @@ class Deployment:
                     self.quiescent()
                     self.require_compatible_queue(wanted)
                 running_timer = self.active(TIMER)
-                self.stop()
-                self.check_stopped_switch(wanted, running_timer, receipts)
+                try:
+                    self.stop()
+                    self.require_compatible_queue(wanted)
+                except (OSError, subprocess.SubprocessError, ValueError, KeyError, DeploymentError, KeyboardInterrupt):
+                    # Older Control releases can still admit a turn before they stop.
+                    # Reopen the installed release so the accepted turn can drain.
+                    installed = self.current()
+                    self.require_compatible_queue(installed)
+                    self.start(installed, running_timer, receipts)
+                    raise
                 self.restore(pending, meta)
                 self.start(wanted, meta["timer_active"], receipts)
                 shutil.rmtree(pending)

@@ -33,6 +33,7 @@ export default {
   methods: {
     async refresh() {
       clearTimeout(this.timer);
+      const loadError = __('This GitLab discussion could not be loaded.');
       try {
         const tracked = this.pendingNotes.slice(0, 20).map(({ id }) => id);
         const { data } = await axios.post(this.apiUrl, { operation: 'thread', origin: this.origin, tracked });
@@ -40,6 +41,7 @@ export default {
         const completed = Object.entries(this.tasks).filter(([, state]) => TERMINAL.has(state));
         this.tasks = Object.fromEntries([...completed, ...data.tasks.map((task) => [task.note_id, task.state])]);
         this.canReply = data.can_reply;
+        if (this.error === loadError) this.error = '';
         const settled = this.pendingNotes.filter(({ id }) => TERMINAL.has(this.tasks[id]));
         settled.forEach((note) => this.admission.save({ ...note, state: this.tasks[note.id] }));
         this.pendingNotes = this.pendingNotes.filter(({ id }) => !TERMINAL.has(this.tasks[id]));
@@ -48,9 +50,8 @@ export default {
         this.unconfirmed = waiting.some(({ sent }) => Date.now() - sent > 45000);
       } catch (error) {
         this.thread = null;
-        this.tasks = {};
         this.canReply = false;
-        this.error = __('This GitLab discussion could not be loaded.');
+        this.error = loadError;
       } finally {
         if (!this.closed) this.timer = setTimeout(() => this.refresh(), 4000);
       }
