@@ -24,8 +24,9 @@ module RealAgent
       raise Unavailable
     end
 
-    def progress(project_id, iid, discussion_id: nil, before_note_id: nil)
-      query = { project_id: project_id, iid: iid, discussion_id: discussion_id, before_note_id: before_note_id }.compact
+    def progress(project_id, iid, discussion_id: nil, before_note_id: nil, tracked_note_ids: nil)
+      query = { project_id: project_id, iid: iid, discussion_id: discussion_id, before_note_id: before_note_id,
+                tracked_note_ids: tracked_note_ids&.join(',') }.compact
       response = Gitlab::HTTP.get(endpoint(@path), **options, query: query)
       raise Unavailable unless response.code == 200
 

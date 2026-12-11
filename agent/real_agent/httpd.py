@@ -174,14 +174,23 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 params = parse_qs(urlsplit(self.path).query, strict_parsing=True, keep_blank_values=True, max_num_fields=4)
                 project, = params["project_id"]
                 iid, = params["iid"]
-                if params.keys() - {"project_id", "iid", "discussion_id", "before_note_id"}:
+                if params.keys() - {"project_id", "iid", "discussion_id", "before_note_id", "tracked_note_ids"}:
                     raise ValueError("unexpected MR locator")
                 discussion_id, = params.get("discussion_id", (None,))
                 if discussion_id is not None and not re.fullmatch(r"[0-9a-f]{40}", discussion_id):
                     raise ValueError("invalid discussion locator")
                 before, = params.get("before_note_id", (None,))
+                tracked, = params.get("tracked_note_ids", (None,))
                 if before is not None and discussion_id is None:
                     raise ValueError("cursor requires a discussion locator")
+                if tracked is not None:
+                    if before is not None or discussion_id is None or not re.fullmatch(
+                        r"[1-9][0-9]{0,15}(?:,[1-9][0-9]{0,15}){0,19}", tracked
+                    ):
+                        raise ValueError("tracked note IDs require a discussion locator")
+                    tracked = [int(value) for value in tracked.split(",")]
+                    if not all(map(_valid_id, tracked)):
+                        raise ValueError("invalid tracked note ID")
                 raw_ids = (project, iid) if before is None else (project, iid, before)
                 if any(len(value) > 16 or not value.isascii() or not value.isdecimal() for value in raw_ids):
                     raise ValueError("invalid MR locator")
@@ -190,7 +199,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("invalid MR locator")
                 project_id, iid = ids[:2]
                 result = bridge.read(project_id, iid, discussion_id, ids[2] if before is not None else None,
-                                     noteable_type=noteable_type)
+                                     noteable_type=noteable_type, note_ids=tracked)
         except ProgressError as exc:
             if action:
                 self.close_connection = True

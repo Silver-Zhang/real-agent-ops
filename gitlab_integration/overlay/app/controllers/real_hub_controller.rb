@@ -30,7 +30,7 @@ class RealHubController < ApplicationController
     end
 
     fields = request.request_parameters.except('operation')
-    return read_thread(fields['origin']) if operation == 'thread'
+    return read_thread(fields) if operation == 'thread'
     return followup(fields) if operation == 'followup'
 
     data, status = ::RealAgent::ProgressBridge.new.hub(operation, current_user, fields)
@@ -77,16 +77,32 @@ class RealHubController < ApplicationController
     nil
   end
 
-  def read_thread(origin)
-    source = source_discussion(origin)
+  def read_thread(fields)
+    source = source_discussion(fields['origin'])
     return render_404 unless source
+
+    tracked = fields.fetch('tracked', [])
+    valid_ids = tracked.is_a?(Array) && tracked.size <= 20 && tracked.all? do |id|
+      id.is_a?(Integer) && id.between?(1, ::RealAgent::ProgressBridge::MAX_CURSOR)
+    end
+    return render json: { status: 'invalid_note_ids' }, status: :bad_request unless valid_ids
 
     project, target, service, root = source.values_at(:project, :target, :service, :root)
     bridge = ::RealAgent::ProgressBridge.new(noteable_type: target.class.polymorphic_name)
     data = bridge.progress(project.id, target.iid, discussion_id: root.discussion_id)
-    visible = service.visible_notes.where(id: data['tasks'].pluck('note_id'))
+    progress = data['tasks']
+    if tracked.present?
+      missing = tracked - progress.pluck('note_id')
+      owned = service.visible_notes.with_discussion_ids(root.discussion_id)
+        .where(id: missing, author_id: current_user.id).select { |note| service.visible?(note) }.map(&:id)
+      if owned.present?
+        progress += bridge.progress(project.id, target.iid, discussion_id: root.discussion_id,
+          tracked_note_ids: owned)['tasks']
+      end
+    end
+    visible = service.visible_notes.where(id: progress.pluck('note_id'))
     visible_ids = visible.select { |note| service.visible?(note) }.map(&:id).to_set
-    tasks = data['tasks'].filter_map do |task|
+    tasks = progress.filter_map do |task|
       task.slice('note_id', 'state', 'updated_at') if visible_ids.include?(task['note_id'])
     end
     render json: { thread: service.thread(root.discussion_id), tasks: tasks, bot: data['bot_username'],

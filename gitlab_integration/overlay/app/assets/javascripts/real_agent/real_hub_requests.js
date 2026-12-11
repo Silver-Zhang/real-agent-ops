@@ -7,28 +7,38 @@ async function storageKey(scope, fields) {
   return `real-hub:${window.gon?.current_user_id}:${scope}:${new Uint8Array(fingerprint).join('.')}`;
 }
 
+function withRequestLock(key, handle) {
+  return window.navigator?.locks ? window.navigator.locks.request(key, handle) : handle();
+}
+
+function savedId(key) {
+  const existing = window.localStorage.getItem(key);
+  return existing?.startsWith('{') ? JSON.parse(existing).id : existing;
+}
+
 export async function pendingRequest(scope, fields) {
   const key = await storageKey(scope, fields);
-  let id = window.crypto.randomUUID();
-  try {
-    const existing = window.localStorage.getItem(key);
-    if (existing) {
-      // Earlier candidates stored this UUID with an expiry. Preserve it too.
-      id = existing.startsWith('{') ? JSON.parse(existing).id : existing;
-    } else {
-      window.localStorage.setItem(key, id);
+  const id = await withRequestLock(key, () => {
+    const proposed = window.crypto.randomUUID();
+    try {
+      const existing = savedId(key);
+      if (existing) return existing;
+      window.localStorage.setItem(key, proposed);
+    } catch {
+      // The active request can still use its UUID if browser storage is blocked.
     }
-  } catch {
-    // The active request can still use its UUID if browser storage is blocked.
-  }
+    return proposed;
+  });
   return {
     id,
     clear() {
-      try {
-        window.localStorage.removeItem(key);
-      } catch {
-        // Storage may be unavailable in a restricted browsing context.
-      }
+      return withRequestLock(key, () => {
+        try {
+          if (savedId(key) === id) window.localStorage.removeItem(key);
+        } catch {
+          // Storage may be unavailable in a restricted browsing context.
+        }
+      });
     },
   };
 }
@@ -38,17 +48,27 @@ export async function discussionAdmission(origin) {
   return {
     read() {
       try {
-        return JSON.parse(window.localStorage.getItem(key));
+        return Object.keys(window.localStorage)
+          .filter((entry) => entry.startsWith(`${key}:`))
+          .map((entry) => JSON.parse(window.localStorage.getItem(entry)))
+          .filter((note) => Number.isSafeInteger(note?.id) && Number.isFinite(note?.sent))
+          .sort((a, b) => a.id - b.id);
       } catch {
-        return null;
+        return [];
       }
     },
     save(note) {
       try {
-        if (note) window.localStorage.setItem(key, JSON.stringify(note));
-        else window.localStorage.removeItem(key);
+        window.localStorage.setItem(`${key}:${note.id}`, JSON.stringify(note));
       } catch {
         // Admission is still displayed in the active tab.
+      }
+    },
+    clear(id) {
+      try {
+        window.localStorage.removeItem(`${key}:${id}`);
+      } catch {
+        // Admission is still cleared in the active tab.
       }
     },
   };

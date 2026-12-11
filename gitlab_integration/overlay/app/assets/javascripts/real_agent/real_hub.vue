@@ -218,7 +218,7 @@ export default {
       try {
         const pending = await pendingRequest('conversation', request);
         const result = await this.exchange('send', { ...request, request_id: pending.id });
-        pending.clear();
+        await pending.clear();
         this.message = '';
         this.files = [];
         this.grants = [];

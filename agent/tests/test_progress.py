@@ -247,6 +247,9 @@ class ProgressTests(unittest.TestCase):
         first = self.request(url=url)[2]
         self.assertEqual([task["note_id"] for task in first["tasks"]], list(range(25, 5, -1)))
         self.assertEqual(first["next_before_note_id"], 6)
+        tracked = self.request(url=f"{url}&tracked_note_ids=1,5,99")[2]
+        self.assertEqual([task["note_id"] for task in tracked["tasks"]], [5, 1])
+        self.assertIsNone(tracked["next_before_note_id"])
         final = self.request(url=f"{url}&before_note_id={first['next_before_note_id']}")[2]
         self.assertEqual([task["note_id"] for task in final["tasks"]], [5, 4, 3, 2, 1])
         self.assertEqual(final["tasks"][-1]["state"], "running")
@@ -257,6 +260,8 @@ class ProgressTests(unittest.TestCase):
         for invalid in ("0", "bad", "", str(2**53), "1&before_note_id=2"):
             self.assertEqual(self.request(url=f"{url}&before_note_id={invalid}")[0], 400)
         self.assertEqual(self.request(url="/progress/mr?project_id=98&iid=893&before_note_id=2")[0], 400)
+        self.assertEqual(self.request(url="/progress/mr?project_id=98&iid=893&tracked_note_ids=1")[0], 400)
+        self.assertEqual(self.request(url=f"{url}&tracked_note_ids=1&before_note_id=5")[0], 400)
 
     def test_invalid_scope_and_stop_identity_are_rejected(self):
         self.assertEqual(self.request(url="/progress/mr?project_id=../x&iid=893")[0], 400)

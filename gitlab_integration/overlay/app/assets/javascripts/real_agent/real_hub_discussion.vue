@@ -14,12 +14,12 @@ export default {
     origin: { type: String, required: true },
   },
   data() {
-    return { thread: null, tasks: {}, canReply: false, error: '', body: '', sending: false, pendingNote: null,
+    return { thread: null, tasks: {}, canReply: false, error: '', body: '', sending: false, pendingNotes: [],
       unconfirmed: false, admission: null, timer: null, closed: false };
   },
   async mounted() {
     this.admission = await discussionAdmission(this.origin);
-    this.pendingNote = this.admission.read();
+    this.pendingNotes = this.admission.read();
     if (!this.closed) this.refresh();
   },
   beforeDestroy() {
@@ -30,17 +30,15 @@ export default {
     async refresh() {
       clearTimeout(this.timer);
       try {
-        const { data } = await axios.post(this.apiUrl, { operation: 'thread', origin: this.origin });
+        const tracked = this.pendingNotes.slice(0, 20).map(({ id }) => id);
+        const { data } = await axios.post(this.apiUrl, { operation: 'thread', origin: this.origin, tracked });
         this.thread = data.thread;
         this.tasks = Object.fromEntries(data.tasks.map((task) => [task.note_id, task.state]));
         this.canReply = data.can_reply;
-        if (this.pendingNote && this.tasks[this.pendingNote.id]) {
-          this.pendingNote = null;
-          this.unconfirmed = false;
-          this.admission.save(null);
-        } else if (this.pendingNote) {
-          this.unconfirmed = Date.now() - this.pendingNote.sent > 45000;
-        }
+        const admitted = this.pendingNotes.filter(({ id }) => this.tasks[id]);
+        admitted.forEach(({ id }) => this.admission.clear(id));
+        this.pendingNotes = this.pendingNotes.filter(({ id }) => !this.tasks[id]);
+        this.unconfirmed = this.pendingNotes.some(({ sent }) => Date.now() - sent > 45000);
       } catch (error) {
         this.thread = null;
         this.tasks = {};
@@ -59,9 +57,10 @@ export default {
         const fields = { origin: this.origin, body };
         const pending = await pendingRequest('discussion', fields);
         const { data } = await axios.post(this.apiUrl, { operation: 'followup', ...fields, request_id: pending.id });
-        pending.clear();
-        this.pendingNote = { id: data.note_id, sent: Date.now() };
-        this.admission.save(this.pendingNote);
+        await pending.clear();
+        const note = { id: data.note_id, sent: Date.now() };
+        if (!this.pendingNotes.some(({ id }) => id === note.id)) this.pendingNotes.push(note);
+        this.admission.save(note);
         this.unconfirmed = false;
         this.body = '';
         await this.refresh();
@@ -83,7 +82,7 @@ export default {
     <gl-loading-icon v-else-if="!thread" />
     <template v-if="thread">
       <a :href="thread.discussion_url">{{ __('Open original discussion') }}</a>
-      <p v-if="pendingNote" role="status">
+      <p v-if="pendingNotes.length" role="status">
         {{ unconfirmed ? __('Comment posted. Real Agent acceptance is unconfirmed.') : __('Comment posted. Waiting for Real Agent to accept the task.') }}
       </p>
       <section role="log" :aria-label="__('Discussion messages')">
