@@ -1,16 +1,24 @@
 # Real Hub V1
 
-Base `71a79e9b48c4f1b7d47deff946fb8e9f0a0ce73e`. Developed on `feature/real-hub-v1` in a separate worktree.
+开发分支为 `feature/real-hub-v1`，起点为 `71a79e9b48c4f1b7d47deff946fb8e9f0a0ce73e`。
 
-## Acceptance checklist
+## 使用
 
-- [ ] Start a personal conversation from the GitLab global and project entries. Reopen it, submit a follow-up while work is running, attach authorized context, and open the same discussion from the existing Issue and MR entries. Verify isolation with a second account.
-- [ ] Run a project task without a pre-existing Issue or MR. Reuse the installed Worker, Runtime and GitLab credentials. Verify code analysis, a source change, an actual RMC build or suitable case, an Issue update or creation, and an authorized Draft MR with remote readback.
-- [ ] Verify queueing, stop, safe retry, and recovery across a service restart. Check that resubmission and lost receipts do not create extra tasks, branches or GitLab objects.
-- [ ] Run regressions and preserve the GitLab object IDs, source SHA, execution output and access results. Obtain a review in a new Codex session on a separate checkout and bind the review to the final candidate SHA.
+1. 登录 GitLab，从 Your work 或项目侧栏打开 **Real Hub**。全局入口位于 `/-/real-hub`，项目入口预选当前项目。
+2. 选择 Real Hub、Real Sub 或项目 Real Agent，直接给出目标。可提供 GitLab 对象链接或随消息附上最多三个文本文件，合计 12,000 字节。Hub 和 Sub 可按需调用原生 CLI 的子 Agent 读取源码、核对交付，主执行会话负责修改和发布。
+3. 在同一会话追加要求，当前轮执行期间可以继续提交。新一轮在当前轮结清后接单。侧栏可打开旧会话，重新登录后仍可通过会话链接打开自己的历史。
+4. 需要修改 GitLab 时，在同一条消息明确授权创建 Issue、更新指定 Issue 或创建 Draft MR。编辑、测试、分析和计算按目标执行。Control 核对项目授权与交付回执，结果区显示已确认的 Issue、Draft MR 和计算状态。
+5. 从原有 Issue 或 MR 的 Real Agent 侧栏进入 Hub，可以继续同一条 GitLab 讨论。私人会话生成的 Issue 或 MR 在其侧栏向会话发起人提供返回会话的链接。共享讨论遵循 GitLab 的可见规则，私人消息、附件以及 Worker 上下文留在会话中。
 
-## Implementation progress
+## 隔离运行与验证
 
-The existing GitLab session and Control bridge will authenticate the browser. A Hub conversation has an owner and a project scope. Project work will use the same durable queue, provisioned Worker and Runtime as comments. A GitLab discussion keeps its own visibility when opened from Hub. An authorized delivery can link a private conversation to a GitLab object without copying the private transcript.
+- 复用已部署的 Control、Worker、Runtime、GitLab Rails 登录和进度桥。用当前提交构建 Agent 归档和锁定版本的 GitLab Rails/前端补丁。 [Agent 部署](deployment.md) · [GitLab 构建与代理路径](../gitlab_integration/README.md)
+- 在隔离 Agent 站点的 Worker 配置中给验收项目增加 `allow_hub_tasks: true`。起单人需要当前项目 Developer 权限。Draft MR 使用项目登记的 `issue_fork_project_id`，指向机器人名下的直接 fork。Issue/MR 评论使用原有 Webhook 和项目准入。
+- 登录隔离 GitLab 后打开 `/-/real-hub`，使用第二个项目成员和独立的无权限账户核对隔离。验证停止、符合安全条件的重试、Control 重启后的状态和原会话续问。
+- 从仓库根目录运行 `cd agent && python3 -B -m unittest discover -v`。GitLab 固定源码中运行 `node ./node_modules/jest/bin/jest.js --runInBand --ci spec/frontend/real_agent`，并构建 Rspack 前端。
+- Control 的旧版回退沿用线上数据库。回退到未提供 Hub 的版本前先结清已接收的 Hub 任务，以免旧 Worker 读取这些任务。Hub 私有执行日志位于任务根目录的 `hub-jobs`，与 Issue/MR 执行日志独立。重新启用 Hub 后继续使用保留的数据。
+- 如果 Runtime 已恢复计算结果而 Hub 回执缺失，可由 Control 服务账号在当前版本目录运行 `python3 -B -m real_agent.retention --project <项目ID> --hub <会话ID> --retry-keep`，将已保存的结果登记回对应任务。
 
-Hub, Sub and Agent are contact roles for the same task history and queue. The selected executor receives the user's goal and chooses how to work. The platform verifies the scope of actions that change GitLab or remote Git state.
+## 验收记录
+
+独立验收记录应包括准确候选 SHA、GitLab 实例与账户角色、实际 RMC 文件或算例版本、Worker 结果、GitLab 对象和分支回读、恢复测试与最终独立审查结论。

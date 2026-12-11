@@ -58,7 +58,7 @@ export default {
       return [...this.earlierTurns, ...this.turns];
     },
     running() {
-      return this.turns.some((turn) => ACTIVE.includes(turn.state));
+      return this.messages.some((turn) => ACTIVE.includes(turn.state));
     },
     canSend() {
       return Boolean(this.project && this.message.trim() && !this.sending);
@@ -154,6 +154,14 @@ export default {
         const moved = this.turns.filter(({ note_id: id }) => id < oldest);
         this.earlierTurns = [...this.earlierTurns, ...moved];
         this.turns = data.tasks.slice().reverse();
+        const tracked = this.earlierTurns.filter(({ state }) => ACTIVE.includes(state))
+          .slice(0, 20).map(({ note_id: id }) => id);
+        if (tracked.length) {
+          const updated = await this.exchange('read', { conversation_id: this.conversation, tracked });
+          if (generation !== this.generation) return;
+          const byId = new Map(updated.tasks.map((task) => [task.note_id, task]));
+          this.earlierTurns = this.earlierTurns.map((task) => byId.get(task.note_id) || task);
+        }
         if (this.initialCursor === null) {
           this.before = data.next_before_note_id;
           this.initialCursor = data.next_before_note_id || 0;
@@ -301,6 +309,9 @@ export default {
             <p class="gl-text-subtle">{{ states[turn.state] || turn.state }}</p>
             <p v-if="turn.draft_delivery === 'unconfirmed'" class="gl-text-orange-600">
               {{ __('Draft merge request delivery requires attention.') }}
+            </p>
+            <p v-if="turn.issue_delivery === 'unconfirmed'" class="gl-text-orange-600">
+              {{ __('Issue delivery requires attention.') }}
             </p>
             <ul v-if="turn.outputs.length || turn.artifacts.length || turn.checks.length" class="gl-mb-3">
               <li v-for="output in turn.outputs" :key="`${output.kind}-${output.iid}`">

@@ -157,11 +157,12 @@ class Hub:
     def mode(self):
         return "dry_run" if getattr(self.config, "dry_run", False) else "live"
 
-    def read(self, actor_id, conversation_id, *, before=None):
+    def read(self, actor_id, conversation_id, *, before=None, tracked=None):
         conversation = self.owned(actor_id, conversation_id)
         pid = conversation["project_id"]
         project = self.project(actor_id, pid)
-        result = self.progress.read(pid, conversation_id, discussion_id(conversation_id), before, noteable_type=HUB)
+        result = self.progress.read(pid, conversation_id, discussion_id(conversation_id), before, noteable_type=HUB,
+                                    note_ids=tracked)
         result["conversation"] = {**conversation, "project_path": project["path"]}
         for turn in result["tasks"]:
             task = self.store.get_task(turn["note_id"])
@@ -179,6 +180,9 @@ class Hub:
             turn["outputs"] = outputs
             if request and "draft" in request["grants"] and turn["state"] in ("replied", "failed", "needs_review"):
                 turn["draft_delivery"] = "published" if any(item["kind"] == "mr" for item in outputs) else "unconfirmed"
+            if (request and {"issue_create", "issue_update"}.intersection(request["grants"])
+                    and turn["state"] in ("replied", "failed", "needs_review")):
+                turn["issue_delivery"] = "confirmed" if any(item["kind"] == "issue" for item in outputs) else "unconfirmed"
             turn["artifacts"] = result_fields.get("kept_results", [])
             turn["checks"] = [{"run_id": item.get("run_id"), "status": item.get("status"), "exit_code": item.get("exit_code")}
                               for item in result_fields.get("compute_results", [])]

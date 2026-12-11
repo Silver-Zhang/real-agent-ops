@@ -278,6 +278,15 @@ class Deployment:
     def receipts(self):
         return set(self.rows("SELECT note_id, reply_note_id FROM tasks WHERE reply_note_id IS NOT NULL"))
 
+    def require_compatible_queue(self, release):
+        if (release / "real_agent/hub.py").is_file() or not self.rows(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_conversations'"
+        ):
+            return
+        busy = self.rows("SELECT count(*) FROM tasks WHERE noteable_type='Hub' AND state IN "
+                         "('queued','running','paused','sending')")
+        require(not (busy and busy[0][0]), "settle active Real Hub tasks before switching to a release without Real Hub")
+
     @property
     def worker_settings(self):
         return self.config / "worker.json"
@@ -742,8 +751,10 @@ class Deployment:
                 verify_release(wanted)
                 self.check_rollback_backends(wanted, meta)
                 self.quiescent()
+                self.require_compatible_queue(wanted)
                 receipts = self.receipts()
                 self.stop()
+                self.require_compatible_queue(wanted)
                 self.restore(pending, meta)
                 self.start(wanted, meta["timer_active"], receipts)
                 shutil.rmtree(pending)
@@ -774,6 +785,7 @@ class Deployment:
             if current != wanted:
                 verify_release(current)
             self.quiescent()
+            self.require_compatible_queue(wanted)
             self.locate_worker_cache(wanted, apply=False)
             if wanted == current:
                 print(f"Already running {current.name}")
@@ -789,6 +801,7 @@ class Deployment:
                 changed = False
                 try:
                     self.stop()
+                    self.require_compatible_queue(wanted)
                     # Freeze a coherent recovery copy after the last Control writer exits.
                     # A normal rollback continues to use the live database and its new receipts.
                     with sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True) as source:

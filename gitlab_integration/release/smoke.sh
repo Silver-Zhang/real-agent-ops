@@ -24,6 +24,43 @@ timeout 10m "$@" exec "$container" bash -ec '
     done
 '
 assets=$("$@" exec "$container" gitlab-rails runner '
+  require "socket"
+  require "tempfile"
+
+  Tempfile.create("real-hub-smoke") do |key_file|
+    key = SecureRandom.hex(24)
+    key_file.write(key)
+    key_file.flush
+    TCPServer.open("127.0.0.1", 0) do |server|
+      ENV["REAL_AGENT_PROGRESS_URL"] = "http://127.0.0.1:#{server.addr[1]}"
+      ENV["REAL_AGENT_PROGRESS_KEY_FILE"] = key_file.path
+      fixture = Thread.new do
+        socket = server.accept
+        begin
+          line = socket.gets
+          headers = []
+          while (header = socket.gets) && header != "\r\n"
+            headers << header
+          end
+          length = headers.find { |h| h.downcase.start_with?("content-length:") }.to_s.split(":").last.to_i
+          payload = Gitlab::Json.parse(socket.read(length))
+          expected = { "operation" => "list", "actor_id" => 7, "username" => "smoke", "fields" => {} }
+          valid = line&.start_with?("POST /progress/hub ") && payload == expected &&
+            headers.any? { |h| h.split(":", 2).first.casecmp?("Authorization") && h.strip.end_with?("Bearer #{key}") }
+          response = valid ? %q({"projects":[],"conversations":[]}) : "{}"
+          status = valid ? "200 OK" : "400 Bad Request"
+          socket.write("HTTP/1.1 #{status}\r\nContent-Type: application/json\r\n" \
+            "Content-Length: #{response.bytesize}\r\nConnection: close\r\n\r\n#{response}")
+        ensure
+          socket.close
+        end
+      end
+      actor = Struct.new(:id, :username).new(7, "smoke")
+      data, status = RealAgent::ProgressBridge.new.hub("list", actor, {})
+      abort "Real Hub bridge smoke failed" unless fixture.join(5) && status == 200 && data["projects"] == []
+    end
+  end
+
   %w[issues merge_requests].each do |kind|
     has_route = Rails.application.routes.routes.any? do |route|
       route.defaults[:controller] == "projects/#{kind}/real_agent" && route.defaults[:action] == "thread"
@@ -55,6 +92,7 @@ if [[ $page != *"$runtime"* ]]; then
     printf 'GitLab HTML did not select the Rspack runtime %s\n' "$runtime" >&2
     exit 1
 fi
-"$@" exec "$container" curl --fail --silent --show-error --max-time 10 \
-    "http://127.0.0.1:8181$asset" "http://127.0.0.1:8181$issue" "http://127.0.0.1:8181$hub" >/dev/null
+for path in "$asset" "$issue" "$hub"; do
+    "$@" exec "$container" curl --fail --silent --show-error --max-time 10 "http://127.0.0.1:8181$path" >/dev/null
+done
 printf 'Verified Rails routes, served MR, Issue and Real Hub assets, and Rspack HTML from %s\n' "$image"

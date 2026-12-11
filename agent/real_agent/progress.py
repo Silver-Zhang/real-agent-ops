@@ -26,8 +26,9 @@ class MRProgress:
         if len(headers) != 1 or not compare_digest(headers[0].encode("utf-8"), self.authorization):
             raise ProgressError(401, "unauthorized")
 
-    def read(self, project_id, iid, discussion_id=None, before_note_id=None, *, noteable_type="MergeRequest"):
-        tasks = self.store.mr_progress(project_id, iid, discussion_id, before_note_id, noteable_type=noteable_type)
+    def read(self, project_id, iid, discussion_id=None, before_note_id=None, *, noteable_type="MergeRequest", note_ids=None):
+        tasks = self.store.mr_progress(project_id, iid, discussion_id, before_note_id, noteable_type=noteable_type,
+                                       note_ids=note_ids)
         more = len(tasks) > PROGRESS_TASK_LIMIT
         if more:
             tasks.pop()

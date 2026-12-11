@@ -110,6 +110,15 @@ class TaskManager:
             # Keep these journals opaque to a pre-Hub release during rollback.
             self.hub_jobs = self.root / "hub-jobs"
             self.hub_jobs.mkdir(mode=0o700, exist_ok=True)
+            for entry in self.jobs.glob("note-*"):
+                number = entry.name.removeprefix("note-")
+                if number.isascii() and number.isdigit() and int(number) >= HUB_NOTE_ID_BASE:
+                    destination = self.hub_jobs / entry.name
+                    if not entry.is_dir() or entry.is_symlink() or os.path.lexists(destination):
+                        raise ValueError("conflicting Real Hub journal during migration")
+                    entry.rename(destination)
+                    evidence.sync_directory(self.jobs)
+                    evidence.sync_directory(self.hub_jobs)
             self.storage = None if worker_workspace else StorageBudget(self.root)
             self.repo_cache = self.manager = None
             if worker_workspace:

@@ -1410,7 +1410,8 @@ class Store:
             )
 
     def mr_progress(self, project_id: int, iid: int, discussion_id: str | None = None,
-                    before_note_id: int | None = None, *, noteable_type: str = "MergeRequest") -> list[dict[str, Any]]:
+                    before_note_id: int | None = None, *, noteable_type: str = "MergeRequest",
+                    note_ids: list[int] | None = None) -> list[dict[str, Any]]:
         """Return bounded progress for one Issue or MR; scoped pages include a one-row lookahead."""
         with closing(self._connect()) as conn:
             rows = conn.execute(
@@ -1438,12 +1439,14 @@ class Store:
                      AND t.noteable_type=:noteable_type AND (t.mode='live' OR :noteable_type='Hub')
                      AND (:discussion_id IS NULL OR t.discussion_id=:discussion_id)
                      AND (:before_note_id IS NULL OR t.note_id<:before_note_id)
+                     AND (:note_ids IS NULL OR t.note_id IN (SELECT value FROM json_each(:note_ids)))
                    ORDER BY CASE WHEN :discussion_id IS NOT NULL THEN 0
                                  WHEN t.state IN ('running','sending','paused') THEN 0
                                  WHEN t.state='queued' THEN 1 ELSE 2 END,
                             t.note_id DESC LIMIT :limit""",
                 {"noteable_type": noteable_type, "project_id": project_id, "iid": iid, "discussion_id": discussion_id, "before_note_id": before_note_id,
-                 "limit": PROGRESS_TASK_LIMIT + int(discussion_id is not None), "event_limit": PROGRESS_EVENT_LIMIT},
+                 "limit": PROGRESS_TASK_LIMIT + int(discussion_id is not None), "event_limit": PROGRESS_EVENT_LIMIT,
+                 "note_ids": json.dumps(note_ids) if note_ids is not None else None},
             ).fetchall()
         tasks = []
         for row in rows:

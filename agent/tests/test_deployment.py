@@ -171,6 +171,17 @@ class DeploymentTests(unittest.TestCase):
         for path, content in self.original_files.items():
             self.assertEqual(path.read_bytes(), content)
 
+    def test_switch_to_pre_hub_release_cannot_consume_parked_hub_tasks(self):
+        with sqlite3.connect(self.host.database) as db:
+            db.executescript("""CREATE TABLE hub_conversations (id INTEGER);
+                ALTER TABLE tasks ADD COLUMN noteable_type TEXT;
+                INSERT INTO tasks VALUES (500000000000001, NULL, 'queued', NULL, 'Hub');""")
+        self.host.dispatch("pause")
+        with self.assertRaisesRegex(deploy.DeploymentError, "settle active Real Hub tasks"):
+            self.host.switch(self.new)
+        self.assertEqual(self.host.current(), self.old)
+        self.assertEqual(self.host.rows("SELECT state FROM tasks WHERE noteable_type='Hub'"), [("queued",)])
+
     def test_managed_model_profile_is_verified_and_restored_by_release(self):
         host_profile = self.old / "deployment.toml"
         location = agent_profile_path(self.host.site["hostname"])

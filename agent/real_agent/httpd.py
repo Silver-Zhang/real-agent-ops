@@ -121,9 +121,15 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             hub = self.server.hub
             if operation == "list" and fields.keys() <= {"project_id", "before"} and all(map(_valid_id, fields.values())):
                 result = hub.list(actor, fields.get("project_id"), before=fields.get("before"))
-            elif (operation == "read" and fields.keys() in ({"conversation_id"}, {"conversation_id", "before"})
-                  and all(map(_valid_id, fields.values()))):
-                result = hub.read(actor, fields["conversation_id"], before=fields.get("before"))
+            elif operation == "read" and _valid_id(fields.get("conversation_id")):
+                extra = fields.keys() - {"conversation_id"}
+                if not extra or extra == {"before"} and _valid_id(fields["before"]):
+                    result = hub.read(actor, fields["conversation_id"], before=fields.get("before"))
+                elif (extra == {"tracked"} and isinstance(fields["tracked"], list) and 0 < len(fields["tracked"]) <= 20
+                      and all(map(_valid_id, fields["tracked"]))):
+                    result = hub.read(actor, fields["conversation_id"], tracked=fields["tracked"])
+                else:
+                    raise ValueError("invalid conversation read")
             elif operation == "send":
                 result = hub.send(actor, username, fields)
             elif operation == "act":

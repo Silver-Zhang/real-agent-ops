@@ -87,6 +87,18 @@ class HubTests(unittest.TestCase):
             self.assertEqual(related["id"], first["conversation_id"])
             self.assertEqual(self.hub.related(2, subject)["conversations"], [])
 
+    def test_tracked_older_turn_refreshes_its_authoritative_result(self):
+        first = self.hub.send(1, "owner", self.fields(grants=["issue_create"]))
+        self.store.claim_next(1)
+        for _ in range(21):
+            self.hub.send(1, "owner", self.fields(conversation_id=first["conversation_id"]))
+        self.store.begin_send(first["note_id"], "Could not create issue", target="replied")
+        self.store.complete_replied(first["note_id"], first["note_id"])
+        latest = self.hub.read(1, first["conversation_id"])["tasks"]
+        self.assertNotIn(first["note_id"], {turn["note_id"] for turn in latest})
+        [older] = self.hub.read(1, first["conversation_id"], tracked=[first["note_id"]])["tasks"]
+        self.assertEqual((older["state"], older["issue_delivery"]), ("replied", "unconfirmed"))
+
     def test_hub_compute_slot_is_not_a_retention_candidate_for_the_same_numbered_mr(self):
         manager = Mock(projects=self.projects)
         manager.client.call.return_value = {"keys": ["98-hub-1", "98-mr-1"]}
@@ -126,6 +138,30 @@ class HubTests(unittest.TestCase):
         self.assertFalse((manager.jobs / directory.name).exists())
         self.assertEqual(consumer.resolve_baseline(identity, context).head_sha, pinned["head_sha"])
         self.gitlab.project_baseline.assert_called_once()
+
+    def test_existing_hub_journal_moves_out_of_the_legacy_worker_directory_on_start(self):
+        note = self.hub.send(1, "owner", self.fields())["note_id"]
+        root = self.store_path.parent / "broker"
+        root.mkdir(mode=0o700)
+        original = root / "jobs" / f"note-{note}"
+        original.mkdir(parents=True)
+        state = {"status": "completed", "result": {"body": "Existing result"}}
+        (original / "state.json").write_text(json.dumps(state))
+        manager = TaskManager(root, self.projects, Mock(), Mock(), task_store=self.store)
+        self.addCleanup(manager.close)
+        self.assertFalse(original.exists())
+        self.assertEqual(manager.status(note), state)
+
+    def test_kept_results_recovery_targets_the_hub_scope_and_restores_the_receipt(self):
+        turn = self.hub.send(1, "owner", self.fields())
+        manager = Mock(projects=self.projects)
+        path = f"/results/note-{turn['note_id']}/output.txt"
+        manager.client.call.return_value = {"paths": [path]}
+        retention = Retention(self.store, manager, Mock(), self.gitlab)
+        retention.run(project=98, hub=turn["conversation_id"], build_action="retry-keep")
+        manager.client.call.assert_called_once_with("retention", action="retry-keep", key=f"98-hub-{turn['conversation_id']}")
+        [task] = self.hub.read(1, turn["conversation_id"])["tasks"]
+        self.assertEqual(task["artifacts"], [path])
 
     def test_followup_waits_behind_the_active_turn_and_is_preserved_after_restart(self):
         first = self.hub.send(1, "owner", self.fields())

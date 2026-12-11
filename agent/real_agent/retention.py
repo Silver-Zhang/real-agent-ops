@@ -388,10 +388,23 @@ class Retention:
         except FAILURES as exc:
             return {**item, "skip": "cleanup requires retry or operator review", "error": type(exc).__name__}
 
-    def run(self, *, project=None, mr=None, issue=None, apply=False, build_action=None, recover_orphan=False, note=None):
+    def run(self, *, project=None, mr=None, issue=None, hub=None, apply=False, build_action=None, recover_orphan=False,
+            note=None):
         if (mr is not None or issue is not None) and (project is None or mr is not None and issue is not None):
             raise ValueError("a project and one MR or Issue are required")
         with self.lock:
+            if hub is not None:
+                if project is None or mr is not None or issue is not None or build_action != "retry-keep":
+                    raise ValueError("select one enrolled Real Hub conversation for --retry-keep")
+                identity = WorkspaceIdentity(project, "Hub", hub)
+                with closing(self.store._connect()) as db:
+                    registered = db.execute("SELECT 1 FROM hub_conversations WHERE id=? AND project_id=?",
+                                            (hub, project)).fetchone()
+                settings = self.manager.projects.get(str(project))
+                if (not registered or not settings or
+                        self.projects is not None and str(project) not in self.projects and settings["path"] not in self.projects):
+                    raise ValueError("Real Hub conversation is outside the enrolled scope")
+                return self.retry_kept_results(identity, identity.worker_key)
             if recover_orphan and (issue is None or project is None):
                 raise ValueError("orphan recovery requires one project and Issue")
             scopes, inventory, disk = self.scopes(project, mr, issue)
@@ -407,11 +420,7 @@ class Retention:
                     key += f"-note-{note}"
                 elif note is not None:
                     raise ValueError("only Issue development workspaces are note-scoped")
-                result = self.runtime(build_action, key=key)
-                if result.get("paths"):
-                    note = int(Path(result["paths"][0]).parent.name.removeprefix("note-"))
-                    self.store.record_kept_results(identity.key, note, result["paths"])
-                return result
+                return self.retry_kept_results(identity, key)
             errors = inventory.get("issue_inventory_errors", {})
             output = [{"project": pid, "kind": "Issue slots", "skip": "owner inventory unavailable", "error": reason}
                       for pid, reason in errors.items()]
@@ -437,6 +446,13 @@ class Retention:
                     output.append({"kind": "service log", "skip": type(exc).__name__})
             return {"mode": "apply" if apply else "dry-run", "items": output,
                     "estimated_bytes": sum(item.get("bytes", 0) for item in output)}
+
+    def retry_kept_results(self, identity, key):
+        result = self.runtime("retry-keep", key=key)
+        if result.get("paths"):
+            note = int(Path(result["paths"][0]).parent.name.removeprefix("note-"))
+            self.store.record_kept_results(identity.key, note, result["paths"])
+        return result
 
 
 def serve(retention):
@@ -472,18 +488,22 @@ def main():
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--mr", type=int)
     target.add_argument("--issue", type=int)
+    target.add_argument("--hub", type=int, help="Real Hub conversation for --retry-keep")
     args = parser.parse_args()
-    if (args.mr is not None or args.issue is not None) and args.project is None:
-        parser.error("--mr and --issue require --project")
+    if any(value is not None for value in (args.mr, args.issue, args.hub)) and args.project is None:
+        parser.error("--mr, --issue and --hub require --project")
     if args.recover_orphan and (args.issue is None or args.build_action):
         parser.error("--recover-orphan requires --issue and a preview or apply")
     if args.note is not None and (not args.build_action or args.issue is None):
         parser.error("--note requires --retry-keep and --issue")
-    if args.build_action and args.mr is None and (args.note is None or args.issue is None):
-        parser.error("--retry-keep requires --mr or --issue with --note")
+    if args.hub is not None and not args.build_action:
+        parser.error("--hub requires --retry-keep")
+    if args.build_action and args.mr is None and args.hub is None and (args.note is None or args.issue is None):
+        parser.error("--retry-keep requires --mr, --hub or --issue with --note")
     result = RuntimeClient(SOCKET, expected_uid=control_uid()).call(
         "cleanup", project=args.project, mr=args.mr, issue=args.issue, apply=args.apply, build_action=args.build_action,
-        recover_orphan=args.recover_orphan, **({"note": args.note} if args.note is not None else {}))
+        recover_orphan=args.recover_orphan, **({"note": args.note} if args.note is not None else {}),
+        **({"hub": args.hub} if args.hub is not None else {}))
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 

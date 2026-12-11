@@ -14,7 +14,8 @@ export default {
     origin: { type: String, required: true },
   },
   data() {
-    return { thread: null, tasks: {}, canReply: false, error: '', body: '', sending: false, pendingNote: null, timer: null, closed: false };
+    return { thread: null, tasks: {}, canReply: false, error: '', body: '', sending: false, pendingNote: null,
+      unconfirmed: false, timer: null, closed: false };
   },
   mounted() {
     this.refresh();
@@ -31,7 +32,12 @@ export default {
         this.thread = data.thread;
         this.tasks = Object.fromEntries(data.tasks.map((task) => [task.note_id, task.state]));
         this.canReply = data.can_reply;
-        if (this.tasks[this.pendingNote]) this.pendingNote = null;
+        if (this.pendingNote && this.tasks[this.pendingNote.id]) {
+          this.pendingNote = null;
+          this.unconfirmed = false;
+        } else if (this.pendingNote) {
+          this.unconfirmed = Date.now() - this.pendingNote.sent > 45000;
+        }
       } catch (error) {
         this.thread = null;
         this.tasks = {};
@@ -51,7 +57,8 @@ export default {
         const pending = await pendingRequest('discussion', fields);
         const { data } = await axios.post(this.apiUrl, { operation: 'followup', ...fields, request_id: pending.id });
         pending.clear();
-        this.pendingNote = data.note_id;
+        this.pendingNote = { id: data.note_id, sent: Date.now() };
+        this.unconfirmed = false;
         this.body = '';
         await this.refresh();
       } catch (error) {
@@ -72,7 +79,9 @@ export default {
     <gl-loading-icon v-else-if="!thread" />
     <template v-if="thread">
       <a :href="thread.discussion_url">{{ __('Open original discussion') }}</a>
-      <p v-if="pendingNote" role="status">{{ __('Comment posted. Waiting for Real Agent to accept the task.') }}</p>
+      <p v-if="pendingNote" role="status">
+        {{ unconfirmed ? __('Comment posted. Real Agent acceptance is unconfirmed.') : __('Comment posted. Waiting for Real Agent to accept the task.') }}
+      </p>
       <section role="log" :aria-label="__('Discussion messages')">
         <article v-for="note in thread.notes" :key="note.id" class="gl-border-b gl-py-4">
           <strong>{{ note.author?.name }}</strong>
