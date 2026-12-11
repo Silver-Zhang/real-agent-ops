@@ -47,8 +47,8 @@ class WorkerBaseline:
 
     @classmethod
     def prepare(cls, cache, identity, mr, remote_url, *, review_mr_ref=False):
-        if (identity.noteable_type != "MergeRequest"
-                or (mr.project_id, mr.iid) != (identity.project_id, identity.iid)):
+        if ((mr.project_id, mr.iid) != (identity.project_id, identity.iid)
+                or identity.noteable_type == "Issue" and (mr.source_project_id != identity.project_id or mr.use_target_mr_ref or review_mr_ref)):
             raise WorkspaceBaselineError("baseline belongs to another workspace")
         target_ref = mr.use_target_mr_ref or review_mr_ref
         if mr.source_project_id != identity.project_id and not target_ref:

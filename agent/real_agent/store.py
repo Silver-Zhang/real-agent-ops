@@ -41,7 +41,7 @@ PROGRESS_EVENT_LIMIT = 24
 PROGRESS_MESSAGE_LIMIT = 24
 PROGRESS_TASK_LIMIT = 20
 PROGRESS_STAGES = frozenset({
-    "checking_mr", "selecting_route", "preparing_worker", "running_agent",
+    "checking_mr", "checking_issue", "selecting_route", "preparing_worker", "running_agent",
     "waiting_compute", "running_compute", "waiting_retry", "agent_update", "agent_message",
     "execution_route", "context_usage",
 })
@@ -494,15 +494,19 @@ class Store:
                     "SELECT t.*, (SELECT max(r.previous_attempts) FROM task_retries r WHERE r.note_id=t.note_id) "
                     "AS previous_attempts FROM tasks t "
                     "WHERE state = ? AND (? IS NULL OR t.project_id=?) "
+                    "AND coalesce(json_extract(t.result_json,'$.issue_publication_retry_at'),0)<=unixepoch() "
+                    "AND (? OR json_type(t.result_json,'$.issue_publication_retry_at') IS NULL) "
                     "AND (? OR t.mode<>'live' OR t.send_target IS NULL) AND NOT EXISTS (SELECT 1 FROM workspace_cleanup c "
                     "WHERE c.workspace_key=t.workspace_key AND c.retiring<>?) AND NOT EXISTS (SELECT 1 FROM tasks busy "
                     "WHERE busy.workspace_key = t.workspace_key AND "
                     "(busy.state IN ('running','sending') "
                     "OR (busy.state='paused' AND (busy.started_at IS NOT NULL "
                     "OR (t.send_target IS NULL AND busy.note_id<t.note_id))) "
+                    "OR (busy.state='queued' AND busy.note_id < t.note_id AND "
+                    "json_type(busy.result_json,'$.issue_publication_retry_at') IS NOT NULL) "
                     "OR (busy.state='queued' AND busy.send_target IS NOT NULL AND t.send_target IS NULL))) "
                     "ORDER BY note_id LIMIT 1",
-                    (STATE_QUEUED, project_id, project_id, allow_prepared_delivery, MR_CLEANUP_COMPLETE),
+                    (STATE_QUEUED, project_id, project_id, allow_prepared_delivery, allow_prepared_delivery, MR_CLEANUP_COMPLETE),
                 ).fetchone()
                 if row is None:
                     conn.execute("COMMIT")
@@ -510,13 +514,14 @@ class Store:
                 prepared = row["mode"] == "live" and row["send_target"] is not None
                 previous_attempts = row["previous_attempts"]
                 attempt_limit = max_attempts if previous_attempts is None else previous_attempts + 1
-                exhausted = not prepared and row["attempts"] >= attempt_limit
+                publishing = "issue_publication_retry_at" in json.loads(row["result_json"] or "{}")
+                exhausted = not (prepared or publishing) and row["attempts"] >= attempt_limit
                 now = utc_now()
                 updated = conn.execute(
                     "UPDATE tasks SET state = ?, attempts = attempts + ?, "
                     "started_at = ?, updated_at = ? WHERE note_id = ? AND state = ?",
-                    (STATE_SENDING if prepared else STATE_RUNNING, int(not (exhausted or prepared)),
-                     row["started_at"] if exhausted or prepared else now,
+                    (STATE_SENDING if prepared else STATE_RUNNING, int(not (exhausted or prepared or publishing)),
+                     row["started_at"] if exhausted or prepared or publishing else now,
                      now, row["note_id"], STATE_QUEUED),
                 )
                 if updated.rowcount != 1:  # pragma: no cover - single worker
@@ -545,18 +550,20 @@ class Store:
         finally:
             conn.close()
 
-    def request_stop(self, project_id, iid, note_id, actor_id, *, running_allowed):
+    def request_stop(self, project_id, iid, note_id, actor_id, *, running_allowed, noteable_type="MergeRequest"):
         """Serialize a user stop with queue claims and the first delivery write."""
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                """SELECT state, s.requested_at FROM tasks t LEFT JOIN task_stops s USING (note_id)
-                   WHERE note_id=? AND project_id=? AND noteable_iid=? AND noteable_type='MergeRequest' AND mode='live'""",
-                (note_id, project_id, iid),
+                """SELECT state, s.requested_at, json_type(t.result_json,'$.issue_publication_retry_at') AS publishing FROM tasks t LEFT JOIN task_stops s USING (note_id)
+                   WHERE note_id=? AND project_id=? AND noteable_iid=? AND noteable_type=? AND mode='live'""",
+                (note_id, project_id, iid, noteable_type),
             ).fetchone()
             if row is None:
                 return "not_found"
             state = row["state"]
+            if row["publishing"]:
+                return "cannot_stop"
             if state == STATE_CANCELED and row["requested_at"]:
                 return "canceled"
             if state == STATE_RUNNING and row["requested_at"]:
@@ -572,20 +579,23 @@ class Store:
             conn.execute("COMMIT")
         return "stopping" if state == STATE_RUNNING else "canceled"
 
-    def request_pause(self, project_id, iid, note_id, actor_id, *, running_allowed):
+    def request_pause(self, project_id, iid, note_id, actor_id, *, running_allowed, noteable_type="MergeRequest"):
         """Record an intent; park queued work now and running work at a checkpoint."""
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                """SELECT t.state, p.requested_at, s.note_id AS stopped
+                """SELECT t.state, p.requested_at, s.note_id AS stopped,
+                          json_type(t.result_json,'$.issue_publication_retry_at') AS publishing
                    FROM tasks t LEFT JOIN task_pauses p USING (note_id) LEFT JOIN task_stops s USING (note_id)
                    WHERE t.note_id=? AND t.project_id=? AND t.noteable_iid=?
-                     AND t.noteable_type='MergeRequest' AND t.mode='live'""",
-                (note_id, project_id, iid),
+                     AND t.noteable_type=? AND t.mode='live'""",
+                (note_id, project_id, iid, noteable_type),
             ).fetchone()
             if row is None:
                 return "not_found"
             state = row["state"]
+            if row["publishing"]:
+                return "cannot_pause"
             if state == STATE_PAUSED:
                 return STATE_PAUSED
             if row["stopped"] or (state != STATE_QUEUED and (state != STATE_RUNNING or not running_allowed)):
@@ -599,13 +609,13 @@ class Store:
             conn.execute("COMMIT")
         return STATE_PAUSED if state == STATE_QUEUED else "pausing"
 
-    def resume_paused(self, project_id, iid, note_id):
+    def resume_paused(self, project_id, iid, note_id, *, noteable_type="MergeRequest"):
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 """SELECT state, workspace_key FROM tasks WHERE note_id=? AND project_id=?
-                     AND noteable_iid=? AND noteable_type='MergeRequest' AND mode='live'""",
-                (note_id, project_id, iid),
+                     AND noteable_iid=? AND noteable_type=? AND mode='live'""",
+                (note_id, project_id, iid, noteable_type),
             ).fetchone()
             if row is None:
                 return "not_found"
@@ -620,7 +630,7 @@ class Store:
             conn.execute("COMMIT")
         return STATE_QUEUED
 
-    def retry_failed(self, project_id, iid, note_id, actor_id, expected_attempt):
+    def retry_failed(self, project_id, iid, note_id, actor_id, expected_attempt, *, noteable_type="MergeRequest"):
         """Requeue a specific failure that occurred before Worker admission."""
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -628,8 +638,8 @@ class Store:
                 f"""SELECT t.attempts, t.reply_note_id, json_extract(t.result_json,'$.preflight_failure') AS failure,
                            ({RETRYABLE_TASK_SQL}) AS eligible
                     FROM tasks t WHERE t.note_id=? AND t.project_id=? AND t.noteable_iid=?
-                         AND t.noteable_type='MergeRequest' AND t.mode='live'""",
-                (note_id, project_id, iid),
+                         AND t.noteable_type=? AND t.mode='live'""",
+                (note_id, project_id, iid, noteable_type),
             ).fetchone()
             if row is None:
                 return "not_found"
@@ -704,6 +714,15 @@ class Store:
         with closing(self._connect()) as conn:
             return conn.execute("SELECT 1 FROM task_stops WHERE note_id=?", (note_id,)).fetchone() is not None
 
+    def issue_publication_checkpoint(self, note_id, *, defer=False):
+        """Keep one live delivery claim for the frozen plan across broker and consumer restarts."""
+        with closing(self._connect()) as db:
+            db.execute("""UPDATE tasks SET result_json=json_set(coalesce(result_json,'{}'),
+                          '$.issue_publication_retry_at',unixepoch()+?),state=CASE WHEN ? THEN 'queued' ELSE state END,
+                          updated_at=? WHERE note_id=? AND noteable_type='Issue' AND mode='live'
+                          AND state IN ('queued','running') AND send_target IS NULL""",
+                       (30 if defer else 0, defer, utc_now(), note_id))
+
     def record_publication(self, note_id, receipt):
         """Reconcile a remote write without changing delivery state or reply ID."""
         conn = self._connect()
@@ -712,6 +731,13 @@ class Store:
                          "'$.publication',json(?)) WHERE note_id=?", (json.dumps(receipt), note_id))
         finally:
             conn.close()
+
+    def project_issue_reply(self, task, body):
+        """Record the exact audience-checked POST before delivery or a proven refusal retry."""
+        with closing(self._connect()) as db:
+            return db.execute("""UPDATE tasks SET reply_body=?,updated_at=?
+                                 WHERE note_id=? AND noteable_type='Issue' AND state='sending'
+                                 AND reply_body=?""", (body, utc_now(), task.note_id, task.reply_body)).rowcount == 1
 
     def begin_send(self, note_id: int, reply_body: str, *, target: str | None = None,
                    result_json: str | None = None, error: str | None = None, uncertain=False) -> bool:
@@ -989,8 +1015,8 @@ class Store:
     # -- context ----------------------------------------------------------
 
     def discussion_route(self, task):
-        """Use the last actually started route before this MR note, including after cleanup."""
-        if task["noteable_type"] != "MergeRequest" or not task["discussion_id"]:
+        """Use the last actually started route in this discussion, including after cleanup."""
+        if task["noteable_type"] not in ("MergeRequest", "Issue") or not task["discussion_id"]:
             return None
         with closing(self._connect()) as conn:
             row = conn.execute(
@@ -1001,6 +1027,19 @@ class Store:
                 (task["project_id"], task["noteable_type"], task["noteable_iid"],
                  task["discussion_id"], task["mode"], task["note_id"]),
             ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def issue_publication(self, task):
+        """Only a delivered, bot-created MR in this author's original discussion can be continued."""
+        with closing(self._connect()) as db:
+            row = db.execute("""SELECT json_extract(result_json,'$.publication') FROM tasks
+                                WHERE project_id=? AND noteable_type='Issue' AND noteable_iid=? AND discussion_id=?
+                                AND author_id=? AND note_id<? AND state='replied' AND reply_note_id IS NOT NULL
+                                AND json_extract(result_json,'$.publication.status')='published'
+                                AND json_type(result_json,'$.publication.issue')='integer'
+                                ORDER BY note_id DESC LIMIT 1""",
+                             (task["project_id"], task["noteable_iid"], task["discussion_id"],
+                              task["author_id"], task["note_id"])).fetchone()
         return json.loads(row[0]) if row else None
 
     def latest_discussion_reply(self, task):
@@ -1305,7 +1344,7 @@ class Store:
                     """INSERT INTO task_progress(note_id, events)
                        SELECT note_id, json_array(json(:event)) FROM tasks
                        WHERE note_id=:note_id AND state='running' AND mode='live'
-                         AND noteable_type='MergeRequest'
+                         AND noteable_type IN ('MergeRequest','Issue')
                        ON CONFLICT(note_id) DO UPDATE SET events=json_insert(
                            CASE WHEN json_array_length(events)>=:limit THEN json_remove(events,'$[0]')
                                 ELSE events END, '$[#]', json(:event))
@@ -1321,7 +1360,7 @@ class Store:
             conn.execute(
                 """INSERT INTO task_progress(note_id, events, execution_route)
                    SELECT note_id, '[]', ? FROM tasks
-                   WHERE note_id=? AND state='running' AND mode='live' AND noteable_type='MergeRequest'
+                   WHERE note_id=? AND state='running' AND mode='live' AND noteable_type IN ('MergeRequest','Issue')
                    ON CONFLICT(note_id) DO UPDATE SET execution_route=excluded.execution_route, context_usage=NULL""",
                 (payload, note_id),
             )
@@ -1330,23 +1369,28 @@ class Store:
                 """UPDATE task_progress SET context_usage=?
                    WHERE note_id=? AND execution_route IS NOT NULL
                    AND EXISTS (SELECT 1 FROM tasks t WHERE t.note_id=task_progress.note_id
-                               AND t.state='running' AND t.mode='live' AND t.noteable_type='MergeRequest')""",
+                               AND t.state='running' AND t.mode='live' AND t.noteable_type IN ('MergeRequest','Issue'))""",
                 (payload, note_id),
             )
 
     def mr_progress(self, project_id: int, iid: int, discussion_id: str | None = None,
-                    before_note_id: int | None = None) -> list[dict[str, Any]]:
-        """Return bounded MR progress; scoped pages include a one-row lookahead."""
+                    before_note_id: int | None = None, *, noteable_type: str = "MergeRequest") -> list[dict[str, Any]]:
+        """Return bounded progress for one Issue or MR; scoped pages include a one-row lookahead."""
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 f"""SELECT t.note_id, t.discussion_id, t.state, t.attempts, t.created_at, t.updated_at,
                           t.started_at, t.finished_at, t.reply_note_id, p.events, p.messages,
                           p.execution_route, p.context_usage,
+                          CASE WHEN :noteable_type='Issue' AND :discussion_id IS NOT NULL
+                               THEN json_extract(t.result_json, '$.issue_report') END AS issue_report,
+                          CASE WHEN :noteable_type='Issue' AND :discussion_id IS NOT NULL
+                               THEN json_extract(t.result_json, '$.publication.mr_iid') END AS delivery_mr,
                           s.requested_at,
                           pause.requested_at AS pause_requested_at, ({RETRYABLE_TASK_SQL}) AS can_retry,
                           (SELECT json_group_array(json_object('stage','manual_retry','at',requested_at,'reason',failure))
                              FROM (SELECT requested_at,failure FROM task_retries retry WHERE retry.note_id=t.note_id
                                    ORDER BY previous_attempts DESC LIMIT :event_limit)) AS retry_events,
+                          json_type(t.result_json, '$.issue_publication_retry_at') AS publishing,
                           t.send_target, json_extract(t.result_json, '$.reply_refused') AS reply_refused,
                           json_extract(t.result_json, '$.provider_failure') AS provider_failure,
                           coalesce(json_extract(t.result_json, '$.preflight_failure'),
@@ -1355,19 +1399,23 @@ class Store:
                    FROM tasks t LEFT JOIN task_progress p USING (note_id) LEFT JOIN task_stops s USING (note_id)
                                 LEFT JOIN task_pauses pause USING (note_id)
                    WHERE t.project_id=:project_id AND t.noteable_iid=:iid
-                     AND t.noteable_type='MergeRequest' AND t.mode='live'
+                     AND t.noteable_type=:noteable_type AND t.mode='live'
                      AND (:discussion_id IS NULL OR t.discussion_id=:discussion_id)
                      AND (:before_note_id IS NULL OR t.note_id<:before_note_id)
                    ORDER BY CASE WHEN :discussion_id IS NOT NULL THEN 0
                                  WHEN t.state IN ('running','sending','paused') THEN 0
                                  WHEN t.state='queued' THEN 1 ELSE 2 END,
                             t.note_id DESC LIMIT :limit""",
-                {"project_id": project_id, "iid": iid, "discussion_id": discussion_id, "before_note_id": before_note_id,
+                {"noteable_type": noteable_type, "project_id": project_id, "iid": iid, "discussion_id": discussion_id, "before_note_id": before_note_id,
                  "limit": PROGRESS_TASK_LIMIT + int(discussion_id is not None), "event_limit": PROGRESS_EVENT_LIMIT},
             ).fetchall()
         tasks = []
         for row in rows:
             task = dict(row)
+            if not task.get("delivery_mr"):
+                task.pop("delivery_mr", None)
+            if report := task.pop("issue_report"):
+                task["issue_report"] = json.loads(report)
             events = []
             messages = json.loads(task.pop("messages") or "[]")
             for event in json.loads(task["events"] or "[]"):
@@ -1395,7 +1443,10 @@ class Store:
             elif pause_requested_at and task["state"] in (STATE_RUNNING, STATE_PAUSED):
                 events = events[-(PROGRESS_EVENT_LIMIT - 1):]
                 events.append({"stage": "pause_requested", "at": pause_requested_at})
-            task["can_pause"] = task["state"] in (STATE_QUEUED, STATE_RUNNING) and not (
+            publishing = bool(task.pop("publishing"))
+            if publishing:
+                task["can_stop"] = False
+            task["can_pause"] = not publishing and task["state"] in (STATE_QUEUED, STATE_RUNNING) and not (
                 requested_at or pause_requested_at)
             task["can_resume"] = task["state"] == STATE_PAUSED
             task["can_retry"] = bool(task["can_retry"])
@@ -1405,7 +1456,7 @@ class Store:
                     event = json.loads(encoded)
                     if fields := validator(event):
                         supplemental_events.append({"stage": stage, "at": event["at"], **fields})
-            for event in messages:
+            for event in messages if noteable_type == "MergeRequest" else ():
                 if message := public_message(event.get("message")):
                     supplemental_events.append({"stage": "agent_message", "at": event["at"], "message": message})
             if supplemental_events:

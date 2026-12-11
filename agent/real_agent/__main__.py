@@ -196,7 +196,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
-    ingress = Ingress(config, store, mr_recheck=retention.notify if retention else None, gitlab=gitlab_api)
+    ingress = Ingress(config, store, mr_recheck=retention.notify if retention else None, gitlab=gitlab_api,
+                      issue_recheck=(lambda pid, iid: retention.notify(pid, iid, "Issue")) if retention else None)
     manager = executor.manager if config.executor_name == "worker" and not config.dry_run else None
     server = AgentHTTPServer((config.listen_host, config.listen_port), ingress, store, config,
                              request_stop=manager.request_stop if manager else None,

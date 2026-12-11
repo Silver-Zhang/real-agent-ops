@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from real_agent.gitlab import (
     GitLabClient, GitLabError, GitLabMCP, GitLabPreflightTransient, GitLabReplyNotSent, GitLabReplyRefused,
-    GitLabSourceAccessError, RecordingTransport, reply_rejected,
+    GitLabSourceAccessError, ISSUE_RESPONSE_LIMIT, RecordingTransport, reply_rejected,
 )
 from real_agent.workspace import WorkspaceBaselineError, WorkspaceIdentity
 
@@ -22,6 +22,60 @@ class GitLabClientTests(unittest.TestCase):
     def client(self, transport, token="tok"):
         return GitLabClient(base_url="https://gitlab.example.invalid/", token=token,
                             transport=transport)
+
+    def test_issue_context_with_restricted_code_visibility_exposes_only_same_project_references(self):
+        transport = RecordingTransport([
+            (200, b'{"project_id":98,"iid":7,"title":"Issue"}'),
+            (200, b'{"id":98,"visibility":"internal","issues_access_level":"enabled",'
+                  b'"merge_requests_access_level":"private","repository_access_level":"private"}'),
+            (200, b'[{"target_project_id":98,"iid":5,"title":"Restricted MR","description":"Private code"},'
+                  b'{"target_project_id":99,"iid":6,"title":"Cross-project"}]'),
+        ])
+        context = self.client(transport).issue_context(98, 7, deadline=time.monotonic() + 2)
+        self.assertEqual(context["related_merge_requests"], [{"reference": "!5"}])
+        self.assertNotIn("Private code", json.dumps(context))
+        self.assertEqual([req["method"] for req in transport.requests], ["GET", "GET", "GET"])
+
+    def test_confidential_issue_uses_only_mr_references_even_when_repository_is_visible(self):
+        transport = RecordingTransport([
+            (200, b'{"project_id":98,"iid":7,"confidential":true,"title":"Issue"}'),
+            (200, b'{"id":98,"visibility":"public","issues_access_level":"enabled",'
+                  b'"merge_requests_access_level":"enabled","repository_access_level":"enabled"}'),
+            (200, b'[{"target_project_id":98,"iid":5,"title":"MR title","description":"Code detail"}]'),
+        ])
+        context = self.client(transport).issue_context(98, 7, deadline=time.monotonic() + 2)
+        self.assertEqual(context["related_merge_requests"], [{"reference": "!5"}])
+        self.assertEqual(len(transport.requests), 3)
+
+    def test_issue_response_is_bounded_at_http_read_before_json_decode(self):
+        client = GitLabClient("https://gitlab.example.invalid", "fixture")
+        with mock.patch("real_agent.gitlab._OPENER.open") as open_request, \
+                mock.patch("real_agent.gitlab.json.loads") as decode:
+            response = open_request.return_value.__enter__.return_value
+            response.status = 200
+            response.read.side_effect = lambda size: b"x" * size
+            with self.assertRaises(GitLabError) as caught:
+                client.issue_context(98, 7, deadline=time.monotonic() + 2)
+            self.assertEqual(caught.exception.status, 413)
+            response.read.assert_called_once_with(ISSUE_RESPONSE_LIMIT + 1)
+            decode.assert_not_called()
+
+    def test_issue_context_survives_disabled_mrs_and_keeps_details_out_of_shared_replies(self):
+        issue = (200, b'{"project_id":98,"iid":7,"title":"Issue"}')
+        disabled = RecordingTransport([issue, (200, b'{"id":98,"merge_requests_access_level":"disabled"}')])
+        self.assertEqual(self.client(disabled).issue_context(98, 7, deadline=time.monotonic() + 2)
+                         ["related_merge_requests"], [])
+        self.assertEqual(len(disabled.requests), 2)
+        enabled = RecordingTransport([
+            issue,
+            (200, b'{"id":98,"visibility":"internal","issues_access_level":"enabled",'
+                  b'"merge_requests_access_level":"enabled","repository_access_level":"enabled"}'),
+            (200, b'[{"target_project_id":98,"iid":5,"title":"Changed permissions","description":"Code detail"},'
+                  b'{"target_project_id":98,"iid":6,"title":"Deleted file"}]'),
+        ])
+        context = self.client(enabled).issue_context(98, 7, deadline=time.monotonic() + 2)
+        self.assertEqual(context["related_merge_requests"], [{"reference": "!5"}, {"reference": "!6"}])
+        self.assertEqual(len(enabled.requests), 3)
 
     def test_mcp_reply_rejects_a_credential_for_another_user_before_sending(self):
         with TemporaryDirectory() as directory:

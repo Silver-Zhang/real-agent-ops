@@ -133,7 +133,7 @@ class ClaudeCodeBackend:
             raise ValueError("invalid native session path")
         return path.is_file()
 
-    def launch(self, session, *, review_dir=None, session_home=None, recovery_read_only=False):
+    def launch(self, session, *, review_dir=None, session_home=None, recovery_read_only=False, context_only=False, source_read_only=False):
         settings = self.model
         credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
         credential_id = settings.get("credential_id", "claude-api-key")
@@ -181,9 +181,9 @@ class ClaudeCodeBackend:
         })])
         if settings.get("effort"):
             argv.extend(["--effort", settings["effort"]])
-        if review_dir is None and SHARED.is_dir():
+        if review_dir is None and not context_only and SHARED.is_dir():
             argv.extend(["--add-dir", str(SHARED)])
-        guidance = worker_guidance(Path.cwd()) if review_dir is None else None
+        guidance = worker_guidance(Path.cwd()) if review_dir is None and not context_only else None
         if guidance:
             # The Worker owns a private /tmp for this task. Keep the prompt out of argv.
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False) as prompt:
@@ -192,10 +192,13 @@ class ClaudeCodeBackend:
 
         allowed = ["Bash", "Edit", "Write", *READ_TOOLS]
         token = credentials / "gitlab-mcp-token"
-        if review_dir is not None or recovery_read_only:
+        if context_only:
+            allowed = []
+            argv.extend(["--tools", ""])
+        elif review_dir is not None or recovery_read_only or source_read_only:
             allowed = list(READ_TOOLS)
             argv.extend(["--tools", ",".join(allowed)])
-        if review_dir is None and token.is_file():
+        if review_dir is None and not context_only and not source_read_only and token.is_file():
             gitlab_write = self.gitlab_write and not recovery_read_only
             tools = GITLAB_READ_TOOLS + GITLAB_WRITE_TOOLS if gitlab_write else GITLAB_READ_TOOLS
             allowed.extend(f"mcp__gitlab__{tool}" for tool in tools)
@@ -215,7 +218,8 @@ class ClaudeCodeBackend:
             ) as mcp:
                 json.dump({"mcpServers": {"gitlab": server}}, mcp)
             argv.extend(["--mcp-config", mcp.name])
-        argv.extend(["--allowedTools", ",".join(allowed)])
+        if allowed:
+            argv.extend(["--allowedTools", ",".join(allowed)])
         if session is not None:
             argv.extend(["--resume", str(self._session_path(session, env))])
         return argv, env

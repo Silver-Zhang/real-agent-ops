@@ -13,14 +13,20 @@ policy=$(/usr/bin/setpriv --reuid="$RA_WORKER_UID" --regid="$RA_WORKER_GID" --cl
 import json
 with open("/control/request.json") as request:
     spec = json.load(request)
-print("query" if spec.get("query_only") is True else "workspace",
-      "live" if spec.get("task_mode") == "live" else "dry-run", sep=":")
+mode = "issue-development" if isinstance(spec.get("issue_development"), dict) else "workspace"
+if spec.get("query_only") is True:
+    mode = "issue" if isinstance(spec.get("issue_context"), dict) else "query"
+print(mode, "live" if spec.get("task_mode") == "live" else "dry-run", sep=":")
 ')
 exec /usr/bin/unshare --mount --pid --fork --kill-child --propagation private /bin/sh -ec '
     /usr/bin/mount -n -t proc -o ro,nosuid,nodev,noexec,subset=pid proc /proc
-    if [ "$3" = query ]; then
+    if [ "$3" = query ] || [ "$3" = issue ]; then
         scratch=$(/usr/bin/mktemp -d /tmp/ra-query.XXXXXXXX)
         for path in /workspace /build /home/agent; do
+            # Issue sessions already have a dedicated persistent home.
+            if [ "$3" = issue ] && [ "$path" = /home/agent ]; then
+                continue
+            fi
             leaf="$scratch/${path##*/}"
             /usr/bin/mkdir "$leaf"
             /usr/bin/chmod 0777 "$leaf"
@@ -28,13 +34,16 @@ exec /usr/bin/unshare --mount --pid --fork --kill-child --propagation private /b
         done
         cd /workspace
     fi
-    if [ "$4" = dry-run ] && [ -n "${CREDENTIALS_DIRECTORY:-}" ]; then
+    if { [ "$4" = dry-run ] || [ "$3" = issue-development ]; } && [ -n "${CREDENTIALS_DIRECTORY:-}" ]; then
         # Mask live GitLab credentials in this private namespace before the
         # Runner or any agent code starts. A missing read-only token leaves
         # the MCP path as a non-regular file, which both backends ignore.
         credentials=$CREDENTIALS_DIRECTORY
         if [ -e "$credentials/gitlab-api-header" ]; then
             /usr/bin/mount --bind /dev/null "$credentials/gitlab-api-header"
+        fi
+        if [ "$3" = issue-development ] && [ -e "$credentials/gitlab-mcp-dry-run-token" ]; then
+            /usr/bin/mount --bind /dev/null "$credentials/gitlab-mcp-dry-run-token"
         fi
         if [ -e "$credentials/gitlab-mcp-token" ]; then
             token=/dev/null

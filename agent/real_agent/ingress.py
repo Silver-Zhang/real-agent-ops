@@ -30,7 +30,9 @@ EVENT_HEADER = "X-Gitlab-Event"
 TOKEN_HEADER = "X-Gitlab-Token"
 UUID_HEADER = "X-Gitlab-Webhook-UUID"
 NOTE_EVENT_NAME = "Note Hook"
+CONFIDENTIAL_NOTE_EVENT_NAME = "Confidential Note Hook"
 MR_EVENT_NAME = "Merge Request Hook"
+ISSUE_EVENT_NAMES = ("Issue Hook", "Confidential Issue Hook")
 
 
 def _header(headers: Mapping[str, str], name: str) -> str | None:
@@ -47,6 +49,7 @@ class Ingress:
     store: Store
     mr_recheck: Callable[[int, int], None] | None = None
     gitlab: GitLabClient | None = None
+    issue_recheck: Callable[[int, int], None] | None = None
 
     def handle(self, headers: Mapping[str, str], body: bytes,
                remote_addr: str | None) -> tuple[int, dict[str, Any]]:
@@ -65,7 +68,9 @@ class Ingress:
         # Routing, not authentication: a hook subscribed to the wrong events
         # should be visible in the response but must not cause retries.
         event_name = _header(headers, EVENT_HEADER) or ""
-        if event_name and event_name != NOTE_EVENT_NAME and not (event_name == MR_EVENT_NAME and self.mr_recheck):
+        if (event_name not in ("", NOTE_EVENT_NAME, CONFIDENTIAL_NOTE_EVENT_NAME)
+                and not (event_name == MR_EVENT_NAME and self.mr_recheck)
+                and not (event_name in ISSUE_EVENT_NAMES and self.issue_recheck)):
             return 200, {"status": "ignored", "reason": "unsupported_event"}
 
         try:
@@ -77,6 +82,13 @@ class Ingress:
 
         if event_name == MR_EVENT_NAME:
             return self.handle_mr(payload)
+        if event_name in ISSUE_EVENT_NAMES:
+            return self.handle_issue(payload)
+        if event_name == CONFIDENTIAL_NOTE_EVENT_NAME and (
+            not isinstance(payload.get("object_attributes"), dict)
+            or payload["object_attributes"].get("noteable_type") != "Issue"
+        ):
+            return 200, {"status": "ignored", "reason": "unsupported_event"}
         delivery_uuid = _header(headers, UUID_HEADER)
         return self.handle_payload(payload, delivery_uuid)
 
@@ -99,6 +111,9 @@ class Ingress:
         if event.system:
             return self._ignore(delivery_uuid, event.note_id, event.project_path,
                                 "system_note")
+        attrs = payload["object_attributes"]
+        if event.noteable_type == "Issue" and (attrs.get("internal") is True or attrs.get("confidential") is True):
+            return self._ignore(delivery_uuid, event.note_id, event.project_path, "internal_issue_note")
         if event.action != "create":
             return self._ignore(delivery_uuid, event.note_id, event.project_path,
                                 f"action_{event.action}")
@@ -147,9 +162,9 @@ class Ingress:
             mode="dry_run" if self.config.dry_run else "live",
         )
         if inserted:
-            if (self.mr_recheck and event.noteable_type == "MergeRequest"
-                    and self.store.mr_cleanup_pending(event.workspace_key)):
-                self.mr_recheck(event.project_id, event.noteable_iid)
+            recheck = self.issue_recheck if event.noteable_type == "Issue" else self.mr_recheck
+            if recheck and self.store.mr_cleanup_pending(event.workspace_key):
+                recheck(event.project_id, event.noteable_iid)
             LOGGER.info("queued note %s from %s on %s %s!%s (%s)",
                         event.note_id, event.author_username, event.project_path,
                         "MR" if event.noteable_type == "MergeRequest" else "issue",
@@ -178,6 +193,22 @@ class Ingress:
             return 200, {"status": "ignored", "reason": "mr_not_managed"}
         self.mr_recheck(pid, iid)
         return 200, {"status": "queued", "project_id": pid, "mr_iid": iid}
+
+    def handle_issue(self, payload):
+        attrs, project = payload.get("object_attributes"), payload.get("project")
+        if payload.get("object_kind") != "issue" or not isinstance(attrs, dict) or not isinstance(project, dict):
+            return 400, {"status": "rejected", "reason": "invalid_issue_payload"}
+        if attrs.get("action") not in ("close", "reopen"):
+            return 200, {"status": "ignored", "reason": "unsupported_issue_action"}
+        pid, iid = attrs.get("project_id"), attrs.get("iid")
+        if (type(pid) is not int or pid < 1 or type(iid) is not int or iid < 1 or project.get("id") != pid):
+            return 400, {"status": "rejected", "reason": "invalid_issue_scope"}
+        path = project.get("path_with_namespace")
+        if (not isinstance(path, str) or not self.config.project_allowed(path, pid)
+                or not self.config.assignment_allowed(pid, "Issue", iid)):
+            return 200, {"status": "ignored", "reason": "project_not_allowed"}
+        self.issue_recheck(pid, iid)
+        return 200, {"status": "queued", "project_id": pid, "issue_iid": iid}
 
     def _is_self(self, event) -> bool:
         if self.config.bot_user_id is not None and event.author_id == self.config.bot_user_id:

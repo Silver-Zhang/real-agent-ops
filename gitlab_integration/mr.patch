@@ -115,3 +115,134 @@
            <note-actions
              class="gl-pt-1"
              :author-id="authorId"
+diff --git a/app/assets/javascripts/work_items/components/notes/work_item_note.vue b/app/assets/javascripts/work_items/components/notes/work_item_note.vue
+index dcfcb9a4..8bf2e68c 100644
+--- a/app/assets/javascripts/work_items/components/notes/work_item_note.vue
++++ b/app/assets/javascripts/work_items/components/notes/work_item_note.vue
+@@ -16,6 +16,7 @@ import gfmEventHub from '~/vue_shared/components/markdown/eventhub';
+ import EditedAt from '~/issues/show/components/edited.vue';
+ import TimelineEntryItem from '~/vue_shared/components/notes/timeline_entry_item.vue';
+ import NoteHeader from '~/notes/components/note_header.vue';
++import RealAgentThreadEntryButton from '~/real_agent/thread_entry_button.vue';
+ import glFeatureFlagsMixin from '~/vue_shared/mixins/gl_feature_flags_mixin';
+ import { i18n, TRACKING_CATEGORY_SHOW, VIEW_CONTEXT } from '../../constants';
+ import updateWorkItemMutation from '../../graphql/update_work_item.mutation.graphql';
+@@ -35,6 +36,7 @@ export default {
+     TimelineEntryItem,
+     NoteBody,
+     NoteHeader,
++    RealAgentThreadEntryButton,
+     NoteActions,
+     GlAlert,
+     NoteSessionBar: defineAsyncComponent(
+@@ -501,6 +503,7 @@ export default {
+               />
+             </template>
+           </note-header>
++          <real-agent-thread-entry-button v-if="!note.internal" :note-id="note.id" work-item />
+           <div class="gl-inline-flex">
+             <note-actions
+               v-if="!isEditing"
+diff --git a/app/assets/javascripts/work_items/components/work_item_detail.vue b/app/assets/javascripts/work_items/components/work_item_detail.vue
+index d79c395b..6c13ba1c 100644
+--- a/app/assets/javascripts/work_items/components/work_item_detail.vue
++++ b/app/assets/javascripts/work_items/components/work_item_detail.vue
+@@ -1,6 +1,7 @@
+ <script>
+ import { defineAsyncComponent } from 'vue';
+ import { isEmpty } from 'lodash-es';
++import { issuePanelProps } from '~/real_agent/issue_panel';
+ import {
+   GlAlert,
+   GlButton,
+@@ -33,6 +34,7 @@ import {
+   WIDGET_TYPE_WORKPLAN,
+   WIDGET_TYPE_DESCRIPTION,
+   WORK_ITEM_TYPE_NAME_OBJECTIVE,
++  WORK_ITEM_TYPE_NAME_ISSUE,
+   WIDGET_TYPE_DESIGNS,
+   WORK_ITEM_REFERENCE_CHAR,
+   WORK_ITEM_TYPE_NAME_EPIC,
+@@ -117,6 +119,7 @@ export default {
+   SHOW_SIDEBAR_STORAGE_KEY: 'work_item_show_sidebar',
+   ENABLE_TRUNCATION_STORAGE_KEY: 'work_item_truncate_descriptions',
+   components: {
++    RealAgentPanel: defineAsyncComponent(() => import('~/real_agent/mr_task_panel.vue')),
+     DesignDropzone,
+     DesignWidget,
+     DesignUploadButton,
+@@ -174,6 +177,9 @@ export default {
+     },
+     isGroup: {},
+   },
++  provide() {
++    return { realAgentIssueUrl: () => this.realAgentPanel?.mrUrl };
++  },
+   props: {
+     workItemId: {
+       type: String,
+@@ -347,6 +353,12 @@ export default {
+     workItemLoading() {
+       return isEmpty(this.workItem) && this.$apollo.queries.workItem.loading;
+     },
++    realAgentPanel() {
++      if (this.isDetailPanel || this.error || this.workItemType !== WORK_ITEM_TYPE_NAME_ISSUE ||
++          String(this.workItem.iid) !== this.workItemIid) return null;
++
++      return issuePanelProps(this.workItemFullPath, this.workItemIid);
++    },
+     workItemType() {
+       return this.workItem.workItemType?.name;
+     },
+@@ -996,6 +1008,7 @@ export default {
+     >
+       <!-- Do not remove the element below, it allows for scrolling to top on click of sticky header -->
+       <div id="top"></div>
++      <real-agent-panel v-if="realAgentPanel" :key="realAgentPanel.mrUrl" v-bind="realAgentPanel" />
+       <detail-layout :loading="workItemLoading" :show-sidebar="showSidebar">
+         <template #loading>
+           <work-item-loading />
+diff --git a/app/views/projects/work_items/index.html.haml b/app/views/projects/work_items/index.html.haml
+index 14f5e7f2..586ed676 100644
+--- a/app/views/projects/work_items/index.html.haml
++++ b/app/views/projects/work_items/index.html.haml
+@@ -19,3 +19,5 @@
+   project_path: @project.full_path } }
+
+ #js-work-items{ data: work_item_views_only_data(@project) }
++
++= render 'projects/issues/real_agent_scope'
+diff --git a/app/views/projects/work_items/show.html.haml b/app/views/projects/work_items/show.html.haml
+index 496c1b81..1aa118e8 100644
+--- a/app/views/projects/work_items/show.html.haml
++++ b/app/views/projects/work_items/show.html.haml
+@@ -11,3 +11,5 @@
+ = ai_context_block(@project)
+
+ #js-work-items{ data: work_item_views_only_data(@project) }
++
++= render 'projects/issues/real_agent_scope'
+diff --git a/config/routes/issues.rb b/config/routes/issues.rb
+index 3869300b..c27790e9 100644
+--- a/config/routes/issues.rb
++++ b/config/routes/issues.rb
+@@ -13,6 +13,19 @@
+     get :realtime_changes
+     post :create_merge_request
+     get :discussions, format: :json
++    get :real_agent, to: 'issues/real_agent#show', defaults: { format: :json }
++    post 'real_agent/stop', to: 'issues/real_agent#stop', as: :real_agent_stop,
++      defaults: { format: :json }
++    get 'real_agent/discussions', to: 'issues/real_agent#discussions', as: :real_agent_discussions,
++      defaults: { format: :json }
++    get 'real_agent/thread', to: 'issues/real_agent#thread', as: :real_agent_thread,
++      defaults: { format: :json }
++    post 'real_agent/pause', to: 'issues/real_agent#pause', as: :real_agent_pause,
++      defaults: { format: :json }
++    post 'real_agent/resume', to: 'issues/real_agent#resume', as: :real_agent_resume,
++      defaults: { format: :json }
++    post 'real_agent/retry', to: 'issues/real_agent#retry', as: :real_agent_retry,
++      defaults: { format: :json }
+     get '/designs(/*vueroute)', to: 'issues#designs', as: :designs, format: false
+     get '/:incident_tab',
+       action: :show,

@@ -1,5 +1,6 @@
 <script>
 import { GlAlert, GlAvatar, GlButton, GlSkeletonLoader } from '@gitlab/ui';
+import { uniqueId } from 'lodash';
 import { MountingPortal } from 'portal-vue';
 import axios from '~/lib/utils/axios_utils';
 import { confirmAction } from '~/lib/utils/confirm_via_gl_modal/confirm_action';
@@ -75,12 +76,14 @@ export default {
     },
   },
   props: {
+    issue: { type: Boolean, default: false },
     mrUrl: { type: String, required: true },
     urls: { type: Object, required: true },
     currentUsername: { type: String, required: true },
   },
   data() {
     return {
+      railId: uniqueId('real-agent-rail-'),
       open: false,
       discussions: [],
       nextCursor: null,
@@ -145,6 +148,16 @@ export default {
       return states;
     },
   },
+  beforeMount() {
+    const layout = document.querySelector('.js-page-layout');
+    if (layout) {
+      this.rail = document.createElement('div');
+      this.rail.id = this.railId;
+      this.rail.className = 'real-agent-rail';
+      layout.append(this.rail);
+      document.documentElement.classList.add('page-with-real-agent');
+    }
+  },
   mounted() {
     document.addEventListener('visibilitychange', this.visibilityChanged);
     document.addEventListener(ORIGIN_EVENT, this.openOrigin);
@@ -155,6 +168,10 @@ export default {
     clearTimeout(this.timer);
     document.removeEventListener('visibilitychange', this.visibilityChanged);
     document.removeEventListener(ORIGIN_EVENT, this.openOrigin);
+    if (this.rail) {
+      this.rail.remove();
+      if (!document.querySelector('.real-agent-rail')) document.documentElement.classList.remove('page-with-real-agent');
+    }
   },
   methods: {
     isShortMessage,
@@ -194,7 +211,11 @@ export default {
       if (focusHeading) this.$nextTick(() => this.$refs.heading?.focus());
     },
     openOrigin(event) {
-      const { detail } = event;
+      let { detail } = event;
+      if (this.issue) {
+        if (detail?.issueUrl !== this.mrUrl) return;
+        detail = detail.noteId;
+      }
       const noteId = typeof detail === 'string' && /^\d+$/.test(detail) ? Number(detail) : detail;
       if (!Number.isSafeInteger(noteId) || noteId < 1) return;
       this.returnFocus = document.activeElement;
@@ -431,7 +452,7 @@ export default {
 
 <template>
   <div>
-    <mounting-portal mount-to="#real-agent-rail" append>
+    <mounting-portal :mount-to="`#${railId}`" append>
       <gl-button
         ref="trigger"
         category="tertiary"
@@ -635,7 +656,7 @@ export default {
   --ai-navigation-rail-size: 2.5rem;
 }
 
-#real-agent-rail {
+.real-agent-rail {
   grid-area: ai-navigation-rail;
   align-self: end;
   justify-self: end;
@@ -644,12 +665,12 @@ export default {
 }
 
 @media (min-width: 992px) {
-  #real-agent-rail {
+  .real-agent-rail {
     align-self: start;
     padding-top: 0.25rem;
   }
 
-  .page-with-ai-panel #real-agent-rail {
+  .page-with-ai-panel .real-agent-rail {
     margin-top: 2.5rem;
   }
 }

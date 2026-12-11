@@ -70,6 +70,24 @@
 
 申请 Git 子模块或额外软件源时，登记核准的仓库、镜像及版本，用小型构建核对下载、挂载和复用。调整资源或时限前先读回实际配置，再用新任务核对生效结果。 [资源与时限](configuration-reference.md) · [Agent 运行配置与工具](agent-configuration.md)
 
+### Issue 评论派单
+
+在使用正式 Worker 的站点上，在项目的 `worker.json` 条目设置 `"allow_issue_tasks": true` 后，已获派单权限的用户可以在 Issue 评论里显式提及 `@real-agent`。沿用同一项目的评论 Webhook 和发起人规则。设有 `merge_requests` 白名单的项目仍按该名单接单。内部备注跳过派单，机密 Issue 则通过 GitLab 的机密评论事件接单。
+
+Issue 任务使用 OpenCode 或 Claude Code 回答上下文查询。Control 读取 Issue 标题、正文和同项目关联 MR，并复用同一讨论中近期符合当前共享范围的 Agent 问答。Issue 回帖面向所有可阅读该讨论的成员，关联 MR 仅提供 `!IID` 引用。修改 GitLab 内容的请求会收到能力说明。结果由 Control 发回原 Issue 讨论，使用 Issue 自己的会话目录。
+
+### Issue 源码开发
+
+在同一项目条目启用 `allow_issue_development` 后，当前 Developer 可以在 Issue 中委托源码定位、方案、修改和运行测试。另以 `issue_fork_project_id` 登记机器人账号名下直接 fork 的 GitLab 数字项目 ID，明确要求创建 MR 时才发布。普通接入和仅启用 `allow_issue_tasks` 的项目保持讨论模式。目标默认为上游默认分支，额外获准的分支在 `issue_target_branches` 列出。
+
+在原讨论继续已交付的 MR，可回复“@real-agent 补一条边界测试”或“@real-agent 请在同一修复分支修改求和逻辑”。需要本地验证时可写“仅在本地修改，不推送”。讨论中提到其他问题或描述 MR 页面时，Agent 会要求明确交付目标后再更新远端。
+
+例如，在同一条讨论中先评论“@real-agent 定位并修复这个问题，跑相关测试，在你的 fork 建分支，向上游默认分支提一个 MR”，再评论“@real-agent 再补一个边界测试”。首条委托建立独立分支和 Draft MR。续改使用已交付的分支和提交。另一个讨论独立选择来源。引用多个 MR 时可以用本项目的 `!IID` 指定源码基线。
+
+每次源码委托使用 `<项目>/issue-<IID>-note-<评论ID>` 的私有 Worker 检出和 Runtime 构建槽位。讨论会话使用同项目的 `issue-<IID>`。Issue 的 REAL Agent 侧栏使用 MR 的任务面板。普通 Issue 回复按当前受众投递，受限源码结果在经 GitLab 仓库权限校验的讨论侧栏查看。机密 Issue 保留本地成果，标准 fork 和上游 MR 的受众无法保证与机密 Issue 相同。
+
+对启用了 Issue 派单的项目，Webhook 的 Work item events 和每日巡检都会核对 Issue 状态。关闭后等任务与回帖结清再回收临时文件。关闭项目的 Issue 派单开关也会暂停该项目的 Issue 留存回收。 [Issue 留存](operations.md#issue-留存)
+
 ## 撤回项目接入
 
 通知项目成员暂停发起新任务，等待已有任务和回复完成。恢复此次接入涉及的项目登记、Webhook 和机器人权限，并检查组级 Webhook 是否仍覆盖该项目。以测试评论确认已停止入队，保留历史任务、工作区和回执。

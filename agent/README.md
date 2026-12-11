@@ -9,6 +9,8 @@
 
 使用和运维文档见 [仓库首页](../README.md)。
 
+Issue 开发的冻结范围与完成判据见 [Issue 发起开发与交付 MR 的功能清单](../docs/issue-development-goals.md)。
+
 ## 本地测试
 
 从仓库根目录运行下面的检查。

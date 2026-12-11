@@ -132,7 +132,7 @@ RA_MODEL_API_KEY=fixture-model
 ENV
 cat > "$CONFIG_DIR/worker.json" <<'JSON'
 {"backend":"opencode","backends":{"opencode":{"binary":"RELEASE_MANAGED"}},
-"projects":{"496":{"path":"lab/fixture","remote":"git://127.0.0.1/fixture.git","allow_developer_members":true}}}
+ "projects":{"496":{"path":"lab/fixture","remote":"git://127.0.0.1/fixture.git","allow_developer_members":true,"allow_issue_tasks":true}}}
 JSON
 chmod 0600 "$CONFIG_DIR/control.env"
 chown "root:$CONTROL_GID" "$CONFIG_DIR/worker.json"
@@ -251,6 +251,7 @@ from pathlib import Path
 from urllib import request
 note, iid = int(sys.argv[1]), int(sys.argv[3])
 simulated = sys.argv[4] == "dry-run"
+issue = sys.argv[4] in ("issue-first", "issue-continue", "issue-write")
 prompt = ("workspace: none\n" if sys.argv[4] == "query" and not Path("/fixture/task-decision").is_file() else "") + "@real-agent diagnose the CI trace"
 if sys.argv[4] == "query" and Path("/fixture/task-decision").is_file():
     prompt += "，只查 GitLab。"
@@ -294,6 +295,13 @@ if sys.argv[4] == "decision":
     prompt = "@real-agent 先在脑子里深挖一下，但沿用原来的执行设置。"
 if sys.argv[4] == "continue":
     prompt = "@real-agent 继续"
+if sys.argv[4] == "issue-write":
+    prompt = "@real-agent Rename this Issue. ACCEPT_ISSUE_WRITE"
+    expected = "无法修改 GitLab 内容"
+elif issue:
+    suffix = "FIRST" if sys.argv[4] == "issue-first" else "CONTINUE"
+    prompt = f"@real-agent ACCEPT_ISSUE_DISCUSSION_{suffix}"
+    expected = "Original Issue discussion verified with !2"
 if sys.argv[4] == "review":
     prompt = f"@real-agent 请审查这个 MR。REVIEW_PAIR_{note}"
     expected = "MR 审查已完成"
@@ -325,6 +333,10 @@ body = {"object_kind":"note","event_type":"note","user":{"id":99,"username":"dev
           "created_at":"2026-11-23T00:00:00Z","updated_at":"2026-11-23T00:00:00Z"},
         "merge_request":{"id":122+iid,"iid":iid,"state":"opened","source_branch":branch,"target_branch":"main",
             "source_project_id":496,"target_project_id":496}}
+if issue:
+    body["object_attributes"]["noteable_type"] = "Issue"
+    del body["merge_request"]
+    body["issue"] = {"id": 122 + iid, "iid": iid, "state": "opened"}
 url=sys.argv[2]
 headers={"Content-Type":"application/json","X-Gitlab-Token":"fixture-webhook","X-Gitlab-Event":"Note Hook"}
 def send():
@@ -382,7 +394,7 @@ for _ in range(90):
         assert Path("/var/lib/ra-fixture/mcp-dry-run-read").is_file()
         print("RA_REHEARSAL_MCP_DRY_RUN=ok", flush=True)
         sys.exit(0)
-    if state=="replied" or (sys.argv[4]=="keep-fault" and state=="failed" and reply):
+    if state=="replied" or (sys.argv[4] in ("keep-fault", "issue-write") and state=="failed" and reply):
         break
     if state == "failed" or (state == "needs_review" and note not in (114, 118)):
         raise AssertionError(state)
@@ -394,11 +406,12 @@ for _ in range(90):
     time.sleep(1)
 else:
     raise RuntimeError("Worker reply did not settle")
-req=request.Request(os.environ["GITLAB_URL"] + f"/api/v4/projects/496/merge_requests/{iid}/discussions/" + thread,
+resource = "issues" if issue else "merge_requests"
+req=request.Request(os.environ["GITLAB_URL"] + f"/api/v4/projects/496/{resource}/{iid}/discussions/" + thread,
                     headers={"PRIVATE-TOKEN":"fixture-gitlab"})
 notes=json.load(request.urlopen(req,timeout=5))["notes"]
 assert [(n["id"], expected in n["body"]) for n in notes if n["id"] == reply] == [(reply, True)], notes
-if sys.argv[6] == "mcp":
+if sys.argv[6] == "mcp" and not issue:
     marker = f"<!-- real-agent:note-{note} -->"
     current = [n for n in notes if n["body"].endswith(marker)]
     assert len(current) == 1 and current[0]["id"] == reply and current[0]["transport"] == "mcp", notes
@@ -640,6 +653,65 @@ real-agent-deploy dispatch 496
 wait "$waiting"
 echo RA_REHEARSAL_CANARY=ok
 test ! -e "$CONTROL_STATE/tasks/repos"
+if grep -q allow_issue_tasks "$active/real_agent/config.py"; then
+    before_mr=$(sha256sum "$legacy/local.txt")
+    note 1531 1 issue-first 531
+    note 1532 1 issue-continue 531
+    grep -Eq '^RA_WORKER .*"stage":"AGENT_STARTED".*"resumed":true' "$CONTROL_STATE/tasks/jobs/note-1532/agent.stderr.log"
+    test -d "$WORKER_WORKSPACES/496/issue-1/home"
+    test ! -e "$WORKER_WORKSPACES/496/issue-1/repo/.git"
+    note 1533 1 issue-write 531
+    test ! -e "$CONTROL_STATE/tasks/jobs/note-1533/agent.stderr.log"
+    # Leave the closed Issue midway through retirement. Removing the Worker
+    # owner's slot first leaves the Runtime placeholder and Control channel.
+    systemctl stop real-agent-control
+    printf '%s\n' closed > /var/lib/ra-fixture/issue-1.state
+    python3 -B - <<'ISSUE_FENCE'
+import os, sqlite3
+with sqlite3.connect(f"{os.environ['CONTROL_STATE']}/database/agent.sqlite3") as db:
+    db.execute("INSERT INTO workspace_cleanup (workspace_key,retiring) VALUES ('496:Issue:1',1)")
+ISSUE_FENCE
+    setpriv --reuid="$WORKER_UID" --regid="$WORKER_GID" --clear-groups --no-new-privs \
+        env PYTHONPATH="$active" RA_SITE_PROFILE="$active/deployment.toml" \
+        python3 -B -s -P -m real_agent.worker_slots worker retire 496-issue-1
+    test ! -e "$WORKER_WORKSPACES/496/issue-1"
+    test -d "$RUNTIME_ENVIRONMENTS/496/issue-1"
+    test -d "$CONTROL_STATE/channels/496/issue-1"
+    printf '%s\n' opened > /var/lib/ra-fixture/issue-1.state
+    restart_control
+    note 1534 1 issue-continue 531
+    test -d "$WORKER_WORKSPACES/496/issue-1/home"
+    grep -Eq '^RA_WORKER .*"stage":"AGENT_STARTED".*"resumed":false' "$CONTROL_STATE/tasks/jobs/note-1534/agent.stderr.log"
+    test -f "$CONTROL_STATE/tasks/jobs/note-1532/agent.stderr.log"
+    echo RA_REHEARSAL_ISSUE_PARTIAL_REOPEN_AND_WRITE_REFUSAL=ok
+    printf '%s\n' closed > /var/lib/ra-fixture/issue-1.state
+    python3 -B - "$WEBHOOK_URL" <<'ISSUE_CLOSE'
+import json, sys
+from urllib.request import Request, urlopen
+event = {"object_kind": "issue", "project": {"id": 496, "path_with_namespace": "lab/fixture"},
+         "object_attributes": {"action": "close", "project_id": 496, "iid": 1}}
+headers = {"Content-Type": "application/json", "X-Gitlab-Token": "fixture-webhook", "X-Gitlab-Event": "Issue Hook"}
+assert json.load(urlopen(Request(sys.argv[1], json.dumps(event).encode(), headers), timeout=10))["status"] == "queued"
+ISSUE_CLOSE
+    issue_channel="$CONTROL_STATE/channels/496/issue-1"
+    for _ in {1..60}; do
+        if [[ ! -e "$issue_channel" ]] && grep -q issue_cleaned_at "$CONTROL_STATE/tasks/jobs/note-1532/state.json"; then
+            break
+        fi
+        sleep .25
+    done
+    test ! -e "$issue_channel"
+    test ! -e "$WORKER_WORKSPACES/496/issue-1"
+    test ! -e "$RUNTIME_ENVIRONMENTS/496/issue-1"
+    test "$before_mr" = "$(sha256sum "$legacy/local.txt")"
+    python3 -B - <<'ISSUE_RECEIPTS'
+import os, sqlite3
+with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3?mode=ro", uri=True) as db:
+    rows = db.execute("SELECT state,reply_note_id,workspace_retired FROM tasks WHERE note_id IN (1531,1532,1534)").fetchall()
+    assert len(rows) == 3 and all(state == "replied" and reply_id and retired for state, reply_id, retired in rows), rows
+ISSUE_RECEIPTS
+    echo RA_REHEARSAL_ISSUE_DISCUSSION_AND_RETENTION=ok
+fi
 printf '%s\n' fixture-rotated-key > "$CONFIG_DIR/credentials/test-model"
 touch /var/lib/ra-fixture/key-rotated
 measure_pair() {
@@ -892,6 +964,9 @@ with sqlite3.connect(f"file:{os.environ['CONTROL_STATE']}/database/agent.sqlite3
         add_parallel(115, 116)
         notes.extend([119, 120, 121, 122, 125, 123, 126])
     notes.append(102)
+    if Path("/var/lib/ra-fixture/issue-1.state").is_file():
+        notes.extend([1531, 1532, 1533, 1534])
+        assert db.execute("SELECT state FROM tasks WHERE note_id=1533").fetchone() == ("failed",)
     add_parallel(104, 105)
     if Path("/var/lib/ra-fixture/review-pair").exists():
         add_parallel(128, 129)

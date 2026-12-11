@@ -1,0 +1,2 @@
+- if current_user && ::RealAgent::ProgressBridge.configured?
+  %div{ hidden: true, data: { real_agent_issues_path: project_issues_path(@project), project_path: @project.full_path } }

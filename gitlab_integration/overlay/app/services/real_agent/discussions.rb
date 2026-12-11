@@ -1,16 +1,16 @@
 # frozen_string_literal: true
 
 module RealAgent
-  # Project GitLab's own MR discussions and rendered notes for the sidebar.
+  # Project GitLab's native discussions and rendered notes for the sidebar.
   class Discussions
-    def initialize(merge_request:, user:)
-      @merge_request = merge_request
-      @project = merge_request.target_project
+    def initialize(noteable:, project:, user:)
+      @noteable = noteable
+      @project = project
       @user = user
     end
 
     def list(cursor)
-      finder = Issuable::DiscussionsListService.new(@user, @merge_request, {
+      finder = Issuable::DiscussionsListService.new(@user, @noteable, {
         notes_filter: UserPreference::NOTES_FILTERS.fetch(:only_comments),
         include_synthetic_notes: false,
         sort: :created_desc,
@@ -28,7 +28,7 @@ module RealAgent
 
     def thread(discussion_id)
       notes = visible_notes.with_discussion_ids(discussion_id)
-        .with_web_entity_associations.inc_relations_for_view(@merge_request)
+        .with_web_entity_associations.inc_relations_for_view(@noteable)
         .order_created_at_id_asc
         .select { |note| visible?(note) }
       return if notes.empty?
@@ -49,27 +49,24 @@ module RealAgent
     end
 
     def origin(discussion_id)
-      root = mr_notes.with_discussion_ids(discussion_id).order_created_at_id_asc.first
+      root = @noteable.notes.where(project_id: @project.id).with_discussion_ids(discussion_id).order_created_at_id_asc.first
       root if visible?(root)
     end
 
-    private
-
-    def mr_notes
-      @merge_request.notes.where(project_id: @project.id)
-    end
-
     def visible_notes
-      NotesFinder.new(@user, target: @merge_request, project: @project, # rubocop:disable CodeReuse/Finder
+      NotesFinder.new(@user, target: @noteable, project: @project, # rubocop:disable CodeReuse/Finder
         notes_filter: UserPreference::NOTES_FILTERS.fetch(:only_comments)).execute
-        .where(project_id: @project.id, noteable_type: 'MergeRequest', noteable_id: @merge_request.id)
+        .where(project_id: @project.id, noteable_type: @noteable.class.polymorphic_name, noteable_id: @noteable.id)
     end
 
     def visible?(note)
-      note && !note.system? && note.for_merge_request? &&
-        note.noteable_id == @merge_request.id && note.project_id == @project.id &&
-        (!note.hidden? || @user.can_admin_all_resources?) && note.readable_by?(@user)
+      note && !note.system? && note.noteable_type == @noteable.class.polymorphic_name &&
+        note.noteable_id == @noteable.id && note.project_id == @project.id &&
+        (!note.hidden? || @user.can_admin_all_resources?) && note.readable_by?(@user) &&
+        (!note.internal? || Ability.allowed?(@user, :read_internal_note, @project))
     end
+
+    private
 
     def summary(notes)
       first = notes.first
@@ -117,7 +114,7 @@ module RealAgent
       discussion = note.to_discussion
       if discussion.diff_discussion? && (versions = discussion.merge_request_version_params)
         return Gitlab::Routing.url_helpers.diffs_project_merge_request_path(
-          @project, @merge_request, versions.merge(anchor: discussion.line_code)
+          @project, @noteable, versions.merge(anchor: discussion.line_code)
         )
       end
 

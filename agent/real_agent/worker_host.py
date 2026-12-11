@@ -33,20 +33,20 @@ class WorkerHost:
     def fence(self, note_id):
         return self.tasks.fence(note_id)
 
-    def request_stop(self, project_id, iid, note_id, actor_id):
-        return self.tasks.request_stop(project_id, iid, note_id, actor_id)
+    def request_stop(self, project_id, iid, note_id, actor_id, *, noteable_type="MergeRequest"):
+        return self.tasks.request_stop(project_id, iid, note_id, actor_id, noteable_type=noteable_type)
 
-    def request_pause(self, project_id, iid, note_id, actor_id):
-        return self.tasks.request_pause(project_id, iid, note_id, actor_id)
+    def request_pause(self, project_id, iid, note_id, actor_id, *, noteable_type="MergeRequest"):
+        return self.tasks.request_pause(project_id, iid, note_id, actor_id, noteable_type=noteable_type)
 
-    def request_resume(self, project_id, iid, note_id, actor_id):
-        return self.tasks.request_resume(project_id, iid, note_id, actor_id)
+    def request_resume(self, project_id, iid, note_id, actor_id, *, noteable_type="MergeRequest"):
+        return self.tasks.request_resume(project_id, iid, note_id, actor_id, noteable_type=noteable_type)
 
-    def request_retry(self, project_id, iid, note_id, actor_id, expected_attempt):
-        return self.tasks.request_retry(project_id, iid, note_id, actor_id, expected_attempt)
+    def request_retry(self, project_id, iid, note_id, actor_id, expected_attempt, *, noteable_type="MergeRequest"):
+        return self.tasks.request_retry(project_id, iid, note_id, actor_id, expected_attempt, noteable_type=noteable_type)
 
-    def notify(self, project, iid):
-        self.retention.notify(project, iid)
+    def notify(self, project, iid, kind="MergeRequest"):
+        self.retention.notify(project, iid, kind)
 
     def start_retention(self):
         self.stop_retention = serve(self.retention)
@@ -82,12 +82,12 @@ class ControlClient(ControlWorkerExecutor):
     def retention(self, store):
         return self
 
-    def notify(self, project, iid):
-        self.manager.notify(project, iid)
+    def notify(self, project, iid, kind="MergeRequest"):
+        self.manager.notify(project, iid, kind)
 
     def settled(self, task):
-        if task.noteable_type == "MergeRequest" and self.store.mr_cleanup_pending(task.workspace_key):
-            self.notify(task.project_id, task.noteable_iid)
+        if task.noteable_type == "Issue" or self.store.mr_cleanup_pending(task.workspace_key):
+            self.notify(task.project_id, task.noteable_iid, task.noteable_type)
 
     def serve(self):
         self.manager.start_retention()

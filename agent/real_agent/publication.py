@@ -64,7 +64,7 @@ def confirms_publication(body, bot_username):
 
 def _api(client, path, data=None):
     headers = {"PRIVATE-TOKEN": client.token, "Content-Type": "application/json"}
-    status, raw = client.transport("GET" if data is None else "POST",
+    status, raw = client.metadata_request("GET" if data is None else "POST",
                                    client.base_url.rstrip("/") + "/api/v4" + path,
                                    headers, json.dumps(data).encode() if data is not None else b"",
                                    client.timeout)
@@ -73,7 +73,7 @@ def _api(client, path, data=None):
     return json.loads(raw)
 
 
-def _git_commit(source, directory, proposal, branch, note, patch_directory=None):
+def _git_commit(source, directory, proposal, branch, note, patch_directory=None, *, destination=None):
     """Stage only selected, frozen bytes outside the Worker and shared index."""
     with tempfile.TemporaryDirectory(prefix="publish-", dir=directory) as temporary:
         area = Path(temporary)
@@ -100,7 +100,15 @@ def _git_commit(source, directory, proposal, branch, note, patch_directory=None)
                 raise PublicationRefused("Git refused the selected changes or branch update")
             return process.stdout if check else process
 
+        remote = "origin"
+        if destination:
+            remote = destination["remote"]
+            env["RA_CONFIRMED_SOURCE_REMOTE"] = remote
         base = source.mr.head_sha
+        if destination:
+            # Reconstruct the exact same commit when a crash occurred before push.
+            stamp = git("show", "-s", "--format=%cI", base).decode().strip()
+            env.update(GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp)
         git("read-tree", base)
         includes = ["--include=" + re.sub(r"([\\*?\[\]])", r"\\\1", name) for name in proposal.files]
         with ((patch_directory or directory) / "changes.patch").open("rb") as patch:
@@ -114,18 +122,21 @@ def _git_commit(source, directory, proposal, branch, note, patch_directory=None)
         ref = "refs/heads/" + branch
         git("check-ref-format", ref)
         source_ref = "refs/heads/" + source.mr.source_branch
+        if source.mr.use_target_mr_ref:
+            source_ref = f"refs/merge-requests/{source.mr.iid}/head"
         if git("ls-remote", "--refs", "origin", source_ref).decode().split() != [base, source_ref]:
             raise PublicationRefused("the source branch moved before publication")
-        expected = base if ref == source_ref else ""
-        if not expected and git("ls-remote", "--refs", "origin", ref).strip():
-            raise PublicationRefused("the Draft MR branch already exists")
+        expected = destination["expected"] if destination else (base if ref == source_ref else "")
+        if git("ls-remote", "--refs", remote, ref).decode().split() != ([expected, ref] if expected else []):
+            raise PublicationRefused("the Draft MR branch already exists or has changed")
         # The generated commit has the verified head as its sole parent. The
         # lease also guards against a concurrent rewind or branch creation.
         _write_json(directory / "PUBLICATION-REVIEW.json", {"note": note, "project": source.mr.project_id, "mr": source.mr.iid,
-                                                         "branch": branch, "expected": expected, "commit": commit})
+                                                         "branch": branch, "expected": expected, "commit": commit,
+                                                         **({"issue": destination["issue"], "fork": destination["fork"]} if destination else {})})
         try:
             pushed = git("push", "--porcelain", "--no-follow-tags", "--no-recurse-submodules",
-                         f"--force-with-lease={ref}:{expected}", "origin", f"{commit}:{ref}", check=False)
+                         f"--force-with-lease={ref}:{expected}", remote, f"{commit}:{ref}", check=False)
         except (OSError, subprocess.SubprocessError):
             pass
         else:
@@ -133,8 +144,10 @@ def _git_commit(source, directory, proposal, branch, note, patch_directory=None)
                 (directory / "PUBLICATION-REVIEW.json").unlink()
                 raise PublicationRefused("the source or publication branch moved during push")
         try:
-            observed = git("ls-remote", "--refs", "origin", ref).decode().split()
+            observed = git("ls-remote", "--refs", remote, ref).decode().split()
         except (PublicationRefused, OSError, subprocess.SubprocessError):
+            if destination:
+                raise GitLabError("fork push receipt pending") from None
             raise PublicationRefused("push result is unconfirmed; inspect the branch before retrying") from None
         if observed == [commit, ref]:
             return commit

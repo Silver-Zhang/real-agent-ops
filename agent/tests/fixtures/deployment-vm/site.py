@@ -69,6 +69,15 @@ class Site(BaseHTTPRequestHandler):
             return self.reply({"id": 111, "username": "real-agent"})
         if route.endswith("/members/all/99"):
             return self.reply({"id": 99, "state": "active", "access_level": 30})
+        if route == "/api/v4/projects/496":
+            return self.reply({"id": 496, "visibility": "internal", "issues_access_level": "enabled",
+                               "merge_requests_access_level": "enabled", "repository_access_level": "enabled"})
+        if route == "/api/v4/projects/496/issues/1":
+            statefile = Path("/var/lib/ra-fixture/issue-1.state")
+            state = statefile.read_text().strip() if statefile.is_file() else "opened"
+            return self.reply({"project_id": 496, "iid": 1, "title": "Fixture Issue", "state": state})
+        if route == "/api/v4/projects/496/issues/1/related_merge_requests":
+            return self.reply([{"target_project_id": 496, "iid": 2, "title": "Related MR", "state": "opened"}])
         if "/merge_requests/" in route and route.rsplit("/", 1)[1].isdigit():
             iid = int(route.rsplit("/", 1)[1])
             statefile = Path(f"/var/lib/ra-fixture/mr-{iid}.state")
@@ -83,10 +92,11 @@ class Site(BaseHTTPRequestHandler):
         if route.endswith("/jobs/90729/trace"):
             return self.reply(error, content="text/plain")
         if "/discussions/" in route:
-            mr_path, thread = route.rsplit("/discussions/", 1)
-            iid = int(mr_path.rsplit("/", 1)[1])
+            object_path, thread = route.rsplit("/discussions/", 1)
+            iid = int(object_path.rsplit("/", 1)[1])
+            key = ("issue", iid, thread) if "/issues/" in object_path else (iid, thread)
             with lock:
-                return self.reply({"id": thread, "notes": replies.get((iid, thread), [])})
+                return self.reply({"id": thread, "notes": replies.get(key, [])})
         if route.endswith("/roles"):
             return self.reply({})
         self.reply({}, 404)
@@ -104,8 +114,16 @@ class Site(BaseHTTPRequestHandler):
             decision["effort"] = "high"
         elif comment == "@real-agent 继续":
             assert state["previous"]["effort"] == "high"
+        elif "ACCEPT_ISSUE_DISCUSSION_FIRST" in comment:
+            assert not state["merge_request"] and state["previous"] is None
+            decision["effort"] = "high"
+        elif "ACCEPT_ISSUE_DISCUSSION_CONTINUE" in comment:
+            assert not state["merge_request"] and state["previous"]["effort"] == "high"
         if "REVIEW_PAIR_" in comment:
             action = "review"
+        elif "ACCEPT_ISSUE_WRITE" in comment:
+            assert not state["merge_request"]
+            action = "gitlab_write"
         elif comment == "@real-agent 我同意发布。":
             action = "confirm_publication"
         elif "只查 GitLab" in comment or any(marker in comment for marker in (
@@ -263,11 +281,12 @@ class Site(BaseHTTPRequestHandler):
                 return self.reply({}, 405)
             return self.reply({"jsonrpc": "2.0", "id": payload["id"], "result": result})
         if "/discussions/" in self.path and self.path.endswith("/notes"):
-            mr_path, discussion_path = self.path.split("/discussions/", 1)
+            object_path, discussion_path = self.path.split("/discussions/", 1)
             thread = discussion_path.removesuffix("/notes")
-            iid = int(mr_path.rsplit("/", 1)[1])
+            iid = int(object_path.rsplit("/", 1)[1])
+            key = ("issue", iid, thread) if "/issues/" in object_path else (iid, thread)
             with lock:
-                notes = replies.setdefault((iid, thread), [])
+                notes = replies.setdefault(key, [])
                 note = {"id": 1000 + sum(map(len, replies.values())), "body": payload["body"],
                         "author": {"id": 111, "username": "real-agent"}}
                 notes.append(note)
@@ -291,12 +310,14 @@ class Site(BaseHTTPRequestHandler):
         context = {}
         history = []
         role = None
+        issue = None
         if isinstance(goal, str) and goal.startswith("{"):
             prompt = json.loads(goal)
             role = prompt.get("role")
             goal = prompt["user_request"] if role else prompt["current_goal"]
             context = prompt.get("gitlab_context", {})
             history = prompt.get("previous_notes", [])
+            issue = prompt.get("issue_context")
         goal = str(goal)
         build = "ACCEPT_COMPILE" in goal
         expected = "29" if "ACCEPT_COMPILE_29" in goal else "17"
@@ -334,6 +355,12 @@ class Site(BaseHTTPRequestHandler):
                 assert role in ("correctness", "tests", "adjudicator"), role
                 field = "decisions" if role == "adjudicator" else "findings"
                 delta["content"] = json.dumps({field: [], "limitations": []})
+        elif "ACCEPT_ISSUE_DISCUSSION" in goal:
+            assert not has_tool, payload.get("tools")
+            assert issue["issue"]["title"] == "Fixture Issue"
+            related, = issue["related_merge_requests"]
+            assert related == {"reference": "!2"}, related
+            delta["content"] = "Original Issue discussion verified with !2"
         elif "ACCEPT_COMMAND_REPLY" in goal:
             delta["content"] = "Run the fixture command:\n\n```sh\n/workspace/bin/check --version\n```"
         elif "ACCEPT_CLAUDE_RETURN" in goal and has_tool:

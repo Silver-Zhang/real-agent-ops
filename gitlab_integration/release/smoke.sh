@@ -24,26 +24,29 @@ timeout 10m "$@" exec "$container" bash -ec '
     done
 '
 assets=$("$@" exec "$container" gitlab-rails runner '
-  has_route = Rails.application.routes.routes.any? do |route|
-    route.defaults[:controller] == "projects/merge_requests/real_agent" &&
-      route.defaults[:action] == "thread"
+  %w[issues merge_requests].each do |kind|
+    has_route = Rails.application.routes.routes.any? do |route|
+      route.defaults[:controller] == "projects/#{kind}/real_agent" && route.defaults[:action] == "thread"
+    end
+    abort "Missing REAL Agent #{kind} route" unless has_route
   end
-  abort "Missing REAL Agent routes" unless has_route
   abort "Rspack disabled" unless ENV["ENABLE_RSPACK"] == "true"
   manifest = Gitlab::Webpack::Manifest
   asset = manifest.entrypoint_paths("pages.projects.merge_requests.show",
     manifest_filename: manifest::RSPACK_MANIFEST_FILENAME).find { |path| path.end_with?(".js") }
+  issue = manifest.entrypoint_paths("pages.projects.work_items",
+    manifest_filename: manifest::RSPACK_MANIFEST_FILENAME).reverse.find { |path| path.end_with?(".js") }
   runtime = manifest.entrypoint_paths("pages.sessions.new",
     manifest_filename: manifest::RSPACK_MANIFEST_FILENAME).find { |path| File.basename(path).start_with?("runtime.") }
-  abort "Missing MR asset or login runtime" unless asset && runtime
-  puts "#{asset} #{runtime}"
+  abort "Missing MR asset or login runtime" unless asset && issue && runtime
+  puts "#{asset} #{issue} #{runtime}"
 ')
-read -r asset runtime <<< "$assets"
-[[ $asset == /assets/webpack/*.js && $runtime == /assets/webpack/runtime.*.js ]]
+read -r asset issue runtime <<< "$assets"
+[[ $asset == /assets/webpack/*.js && $issue == /assets/webpack/*.js && $runtime == /assets/webpack/runtime.*.js ]]
 page=$("$@" exec "$container" curl --fail --silent --show-error --max-time 10 http://127.0.0.1:8181/users/sign_in)
 if [[ $page != *"$runtime"* ]]; then
     printf 'GitLab HTML did not select the Rspack runtime %s\n' "$runtime" >&2
     exit 1
 fi
-"$@" exec "$container" curl --fail --silent --show-error --max-time 10 "http://127.0.0.1:8181$asset" >/dev/null
+"$@" exec "$container" curl --fail --silent --show-error --max-time 10 "http://127.0.0.1:8181$asset" "http://127.0.0.1:8181$issue" >/dev/null
 printf 'Verified GitLab Rails route, served MR asset and Rspack HTML from %s\n' "$image"

@@ -125,6 +125,32 @@ class DirectModelTests(unittest.TestCase):
             self.assertFalse(OpenCodeBackend.session_exists(argv[0], session, other_env, timeout=10))
 
     @unittest.skipUnless(os.getenv("RA_TEST_OPENCODE_BIN"), "verified OpenCode binary required")
+    def test_native_issue_session_is_found_without_a_git_checkout(self):
+        upstream = LocalProvider(lambda _: event_stream(text="issue fixture reply"))
+        self.addCleanup(upstream.close)
+        backend = OpenCodeBackend({**self.settings, "endpoint": upstream.endpoint, "profile": "issue-fixture"})
+        workspace = self.root / "issue"
+        workspace.mkdir()
+        output = self.root / "issue-response.jsonl"
+        with chdir(workspace):
+            argv, env = backend.launch(None, context_only=True)
+            response = subprocess.run(argv, env=env, input="First Issue question", text=True,
+                                      capture_output=True, timeout=20, check=True)
+            output.write_text(response.stdout)
+            first, session = backend.response(output)
+            self.assertEqual(first, "issue fixture reply")
+            self.assertFalse((workspace / ".git").exists())
+            self.assertTrue(backend.session_exists(argv[0], session, env, 10, context_only=True))
+            self.assertFalse(backend.session_exists(argv[0], "ses_MissingFixture", env, 10, context_only=True))
+            argv, env = backend.launch(session, context_only=True)
+            followup = subprocess.run(argv, env=env, input="Follow-up", text=True,
+                                      capture_output=True, timeout=20, check=True)
+            output.write_text(followup.stdout)
+            self.assertEqual(backend.response(output, session), (first, session))
+            self.assertTrue(any("First Issue question" in json.dumps(body) and "Follow-up" in json.dumps(body)
+                                for body, _ in upstream.requests))
+
+    @unittest.skipUnless(os.getenv("RA_TEST_OPENCODE_BIN"), "verified OpenCode binary required")
     def test_native_provider_uses_its_protocol_and_reasoning_options(self):
         requests = []
 

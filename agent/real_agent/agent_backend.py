@@ -109,7 +109,7 @@ class OpenCodeBackend:
         self.model = model
         self.gitlab_write = gitlab_write
 
-    def launch(self, session, *, review_dir=None, session_home=None):
+    def launch(self, session, *, review_dir=None, session_home=None, context_only=False, source_read_only=False):
         settings = self.model
         model = {"id": settings["model"], "name": settings["model"],
                  "limit": {"context": settings["context_tokens"], "output": settings["output_tokens"]}}
@@ -134,7 +134,7 @@ class OpenCodeBackend:
                                     "options": options, "models": {"model": model}}},
         }
         credentials = os.environ.get("CREDENTIALS_DIRECTORY")
-        if review_dir is None and credentials and (Path(credentials) / "gitlab-mcp-token").is_file():
+        if review_dir is None and not context_only and credentials and (Path(credentials) / "gitlab-mcp-token").is_file():
             tools = GITLAB_READ_TOOLS + GITLAB_WRITE_TOOLS if self.gitlab_write else GITLAB_READ_TOOLS
             config["mcp"] = {"gitlab": {
                 "type": "remote", "url": os.environ["RA_GITLAB_BASE_URL"] + "/api/v4/mcp", "oauth": False,
@@ -151,7 +151,9 @@ class OpenCodeBackend:
         instructions = [str(path) for path in (SHARED / "AGENTS.md", workspace / "AGENTS.md") if path.is_file()]
         skills = [str(path) for path in (SHARED / "skills", workspace / ".opencode/skills") if path.is_dir()]
         config.update(instructions=instructions, skills={"paths": skills})
-        if review_dir is not None:
+        if context_only:
+            config.update(instructions=[], skills={"paths": []}, permission={"*": "deny"})
+        elif review_dir is not None or source_read_only:
             config.update(instructions=[], skills={"paths": []},
                           permission={"*": "deny", "read": "allow", "glob": "allow", "grep": "allow",
                                       "external_directory": "deny"})
@@ -183,8 +185,17 @@ class OpenCodeBackend:
     def valid_session(value):
         return isinstance(value, str) and re.fullmatch(r"ses_[A-Za-z0-9]{1,96}", value) is not None
 
-    @staticmethod
-    def session_exists(binary, session, env, timeout):
+    @classmethod
+    def session_exists(cls, binary, session, env, timeout, *, context_only=False):
+        if not cls.valid_session(session):
+            raise ValueError("invalid native session identity")
+        if context_only:
+            # OpenCode's project-scoped listing omits sessions created without
+            # a Git checkout. Query the same profile's database by validated ID.
+            query = f"SELECT 1 AS present FROM session WHERE id='{session}'"
+            output = subprocess.check_output([binary, "db", query, "--format=json", "--pure"],
+                                             env=env, stderr=subprocess.DEVNULL, timeout=timeout)
+            return json.loads(output or b"[]") == [{"present": 1}]
         listing = subprocess.check_output([binary, "session", "list", "--format=json", "--pure"],
                                           env=env, stderr=subprocess.DEVNULL, timeout=timeout)
         return any(item["id"] == session for item in json.loads(listing or b"[]"))

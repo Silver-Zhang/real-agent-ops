@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import unittest
 from unittest.mock import Mock
 
@@ -247,9 +248,59 @@ class IngressTests(unittest.TestCase):
         self.assertIsNone(self.store.get_task(121).note_type)
 
     def test_issue_note_is_queued(self):
+        self.ingress.config = make_config(executor_name="worker", allowed_projects=("98",), worker_settings={"projects": {
+            "98": {"path": "lab/sample", "allow_issue_tasks": True},
+        }})
         status, body = self.post(note_payload(note_id=122, noteable_type="Issue", iid=7))
         self.assertEqual(body["status"], "queued")
         self.assertEqual(self.store.get_task(122).noteable_type, "Issue")
+
+    def test_issue_opt_in_preserves_project_mr_scope_and_ignores_internal_notes(self):
+        project = {"path": "lab/sample", "allow_issue_tasks": True}
+        self.ingress.config = make_config(executor_name="worker", worker_settings={"projects": {"98": project}},
+                                          allowed_projects=("98",))
+        event = note_payload(note_id=124, noteable_type="Issue", iid=7)
+        event["object_attributes"]["internal"] = True
+        self.assertEqual(self.post(event)[1]["reason"], "internal_issue_note")
+        event["object_attributes"].update(id=125, internal=False, confidential=True)
+        self.assertEqual(self.post(event, hdrs=headers(event="Confidential Note Hook", delivery="internal-legacy"))
+                         [1]["reason"], "internal_issue_note")
+        event["object_attributes"].update(id=126, confidential=False)
+        project["merge_requests"] = [7]
+        self.assertEqual(self.post(event, hdrs=headers(delivery="scoped"))[1]["reason"], "assignment_not_allowed")
+        del project["merge_requests"]
+        event["object_attributes"]["id"] = 127
+        event["event_type"] = "confidential_note"
+        self.assertEqual(self.post(event, hdrs=headers(event="Confidential Note Hook", delivery="allowed"))
+                         [1]["status"], "queued")
+        self.ingress.config = replace(self.ingress.config, executor_name="mock")
+        event["object_attributes"]["id"] = 128
+        self.assertEqual(self.post(event, hdrs=headers(delivery="legacy"))[1]["reason"], "assignment_not_allowed")
+        self.assertFalse(self.ingress.config.assignment_allowed(98, "Commit", 1))
+
+    def test_issue_close_and_reopen_schedule_only_the_authenticated_target(self):
+        self.ingress.issue_recheck = Mock()
+        project = {"path": "lab/sample"}
+        self.ingress.config = make_config(executor_name="worker", allowed_projects=("98",),
+                                          worker_settings={"projects": {"98": project}})
+        event = {"object_kind": "issue", "project": {"id": 98, "path_with_namespace": "lab/sample"},
+                 "object_attributes": {"project_id": 98, "iid": 7, "action": "close"}}
+        hook = headers(event="Issue Hook")
+        self.assertEqual(self.post(event, hdrs=headers(token="wrong", event="Issue Hook"))[0], 401)
+        self.assertEqual(self.post({**event, "project": {"id": 91}}, hdrs=hook)[0], 400)
+        for settings in ({"allow_issue_tasks": False}, {"allow_issue_tasks": True, "merge_requests": [7]}):
+            project.update(settings)
+            for action in ("close", "reopen"):
+                event["object_attributes"]["action"] = action
+                self.assertEqual(self.post(event, hdrs=hook)[1]["status"], "ignored")
+        self.ingress.issue_recheck.assert_not_called()
+        del project["merge_requests"]
+        event["object_attributes"]["action"] = "close"
+        self.assertEqual(self.post(event, hdrs=hook)[1], {"status": "queued", "project_id": 98, "issue_iid": 7})
+        event["object_attributes"]["action"] = "reopen"
+        self.assertEqual(self.post(event, hdrs=headers(event="Confidential Issue Hook"))[1]["status"], "queued")
+        self.assertEqual(self.ingress.issue_recheck.call_count, 2)
+        self.ingress.issue_recheck.assert_called_with(98, 7)
 
     def test_confidential_note_is_queued(self):
         status, body = self.post(note_payload(note_id=123, event_type="confidential_note"))

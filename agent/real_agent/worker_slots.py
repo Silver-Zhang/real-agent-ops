@@ -1,14 +1,15 @@
-"""Prepare a new MR below enrolled project roots as the three data owners."""
+"""Prepare a Worker slot below enrolled project roots as the three data owners."""
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
 
 from .deployment import (
-    CONTROL_STATE, CONTROL_UID, RUNTIME_ENVIRONMENTS, RUNTIME_GID, RUNTIME_UID,
-    SETTINGS, WORKER_GID, WORKER_UID, WORKER_WORKSPACES, mr_path,
+    CONTROL_STATE, CONTROL_UID, ENV_KEY, ISSUE_SLOT, RUNTIME_ENVIRONMENTS, RUNTIME_GID, RUNTIME_UID, SLOT_ID,
+    SETTINGS, WORKER_GID, WORKER_UID, WORKER_WORKSPACES, worker_path,
 )
 from .retention_files import slot_files
 
@@ -57,8 +58,15 @@ def owned_slot(role, operation, key):
                 if line.startswith(("CapPrm:", "CapEff:", "CapAmb:")))
     if any(int(caps[field], 16) for field in ("CapPrm", "CapEff", "CapAmb")):
         raise ValueError("provisioning child retained capabilities")
-    relative = mr_path(key)
-    if role == "worker" and operation in ("measure", "retire"):
+    if operation == "inventory":
+        if not re.fullmatch(SLOT_ID, key):
+            raise ValueError("invalid project")
+        relative = Path(key)
+    else:
+        relative = worker_path(key)
+    if operation in ("measure", "retire") and (
+        role == "worker" or role == "runtime" and not ENV_KEY.fullmatch(key)
+    ):
         return slot_files(base / relative, apply=operation == "retire")
     # Resolve every writable component under the actual owner. Root never
     # opens a path supplied by the Worker. No operation follows a symlink.
@@ -76,7 +84,12 @@ def owned_slot(role, operation, key):
                     os.close(child)
                     raise ValueError("invalid protected Worker home")
             else:
-                child = directory(parent, name, 0 if system_path else uid)
+                try:
+                    child = directory(parent, name, 0 if system_path else uid)
+                except FileNotFoundError:
+                    if operation == "inventory" and index == len(base.parts):
+                        return []  # The owner has not provisioned this project.
+                    raise
             os.close(parent)
             parent = child
             if not system_path and not protected_home:
@@ -90,6 +103,11 @@ def owned_slot(role, operation, key):
                 if set(entries.split()) != {"user::rwx", f"user:{RUNTIME_UID}:--x", f"user:{CONTROL_UID}:--x", "group::---",
                                             "mask::--x", "other::---"}:
                     raise ValueError("invalid Worker project traversal ACL")
+        if operation == "inventory":
+            # Enumerate only the enrolled owner's immediate project directory.
+            # Include suspicious names matching the schema for operator review;
+            # measure/retire independently reject symlinks and foreign owners.
+            return [name for name in os.listdir(parent) if ISSUE_SLOT.fullmatch(name)]
         slot = relative.parts[1]
         if operation == "check-absent":
             try:
@@ -137,7 +155,7 @@ def check_absent(key):
 
 
 def run_slot_operation(key, operation, roles=OWNERS):
-    mr_path(key)
+    worker_path(key)
     for role in roles:
         uid, gid, _ = OWNERS[role]
         subprocess.run(["/usr/bin/python3", "-B", "-s", "-P", "-m", __name__, role, operation, key],
@@ -156,17 +174,29 @@ def create_slot(key):
     run_slot_operation(key, "create")
 
 
-def worker_slot_bytes(key, operation):
-    uid, gid, _ = OWNERS["worker"]
-    result = subprocess.run(["/usr/bin/python3", "-B", "-s", "-P", "-m", __name__, "worker", operation, key],
-                            user=uid, group=gid, extra_groups=[], cwd="/", umask=0o077,
-                            env={"PATH": "/usr/bin:/bin", "RA_SITE_PROFILE": SETTINGS["PROFILE"],
-                                 "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
-                            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=26)
-    return json.loads(result.stdout)
+def inspect_slots(key, operation):
+    # Source-backed builds belong to Runtime's lease-aware retirement.
+    roles = OWNERS
+    if operation != "inventory":
+        roles = ("worker",) if ENV_KEY.fullmatch(key) else ("worker", "runtime")
+    size = 0
+    slots = set()
+    for role in roles:
+        uid, gid, _ = OWNERS[role]
+        result = subprocess.run(["/usr/bin/python3", "-B", "-s", "-P", "-m", __name__, role, operation, key],
+                                user=uid, group=gid, extra_groups=[], cwd="/", umask=0o077,
+                                env={"PATH": "/usr/bin:/bin", "RA_SITE_PROFILE": SETTINGS["PROFILE"],
+                                     "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+                                stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=26)
+        value = json.loads(result.stdout)
+        if operation == "inventory":
+            slots.update(value)
+        else:
+            size += value
+    return {"slots": sorted(slots)} if operation == "inventory" else {"bytes": size}
 
 
 if __name__ == "__main__":
     value = owned_slot(*sys.argv[1:])
     if value is not None:
-        print(json.dumps({"bytes": value}))
+        print(json.dumps(value))

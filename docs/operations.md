@@ -108,11 +108,27 @@ GitLab 确认 MR 合并或关闭后，Agent 取消在途任务，确认执行进
 ```bash
 python3 -m real_agent.retention --dry-run --project 98 --mr 889
 python3 -m real_agent.retention --retry-keep --project 98 --mr 889
+python3 -m real_agent.retention --retry-keep --project 98 --issue 42 --note 1201
 ```
 
 结果保存完成后即可回收原文件。保存中断时 Runtime 保留选中的文件并在启动时重试。也可排除磁盘空间或权限问题后执行 `--retry-keep`，成功时返回路径并更新原任务回执。
 
 独立检出和旧任务的源码证据随兼容版保留。共享对象仍有 MR 使用时保持原 pack。最后一个工作区释放后解除这份 pack 的保护，Git 可按正常维护周期重打包。为兼容回退保留的基线引用继续有效。
+
+### Issue 留存
+
+巡检会列出已接入项目中只有磁盘槽位的 Issue。先以 Control 账号执行 `python3 -m real_agent.retention --dry-run --project <项目ID> --issue <IID> --recover-orphan`，核对范围、Worker 状态及 Runtime 租约。确认后将 `--dry-run` 换为 `--apply`。清理所有权、GitLab 状态或待回帖不确定时，工具会保留材料并报告原因。
+
+
+确认 Issue 已关闭、工作区空闲且回帖已有结果后，留存任务会回收该 Issue 的 Worker 会话、Control 通道、Runtime 挂载占位及任务日志。评论 ID、回复 ID 和已执行的选型仍在任务库。尚未确认的回帖继续使用现有回执核对流程。同号 MR 使用独立的清理记录与目录。
+
+清理中断后先重新核实 Issue 状态。GitLab 状态暂不可用时等待重试。已重开的 Issue 如果尚未进入槽位清理，保留现有会话。如果已进入槽位清理，先移除残留槽位并保留剩余任务日志与回执，再放行新任务按需重建槽位。
+
+以 Control 账号在现役发布目录预览指定 Issue 的回收范围。
+
+```bash
+python3 -m real_agent.retention --dry-run --project 98 --issue 42
+```
 
 ### 历史发布清理
 
