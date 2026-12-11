@@ -195,7 +195,7 @@ class DeploymentTests(unittest.TestCase):
         def fail_first(release, timer_active, receipts):
             calls.append(release)
             if len(calls) == 1:
-                self.assertTrue((self.host.config / "hub-admission-paused").is_file())
+                self.assertTrue((self.host.config / "hub-admission.lock").is_file())
                 with sqlite3.connect(self.host.database) as db:
                     db.execute("INSERT INTO tasks VALUES (500000000000001,NULL,'queued',NULL,'Hub')")
                 raise deploy.DeploymentError("first activation failed after an existing admission completed")
@@ -208,7 +208,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertTrue(self.host.active(deploy.CONTROL))
         self.assertEqual(self.host.rows("SELECT state FROM tasks WHERE noteable_type='Hub'"), [("queued",)])
         self.assertTrue((self.host.state / "pending").exists())
-        self.assertFalse((self.host.config / "hub-admission-paused").exists())
+        self.assertFalse((self.host.config / "hub-admission.lock").exists())
 
     def test_rollback_rejects_older_hub_layout_after_journals_were_moved(self):
         database = self.root / "state/database/agent.sqlite3"
@@ -235,15 +235,28 @@ class DeploymentTests(unittest.TestCase):
             db.executescript("""CREATE TABLE hub_conversations (id INTEGER);
                 ALTER TABLE tasks ADD COLUMN noteable_type TEXT;
                 INSERT INTO tasks VALUES (500000000000001,NULL,'queued',NULL,'Hub');""")
-        self.host.dispatch("pause")
         (self.host.state / "previous").rename(self.host.state / "pending")
-        self.host.stop()
+        self.host.ctl("stop", deploy.CONTROL, deploy.RUNTIME, deploy.LAUNCH)
         with self.assertRaisesRegex(deploy.DeploymentError, "settle active Real Hub tasks"):
             self.host.switch()
         self.assertEqual(self.host.current(), self.new)
         self.assertTrue(self.host.active(deploy.CONTROL))
         self.assertTrue(self.host.active(deploy.RUNTIME))
         self.assertTrue((self.host.state / "pending").exists())
+
+    def test_legacy_hub_can_read_issue_receipts_preserved_on_new_versions(self):
+        (self.old / "real_agent").mkdir()
+        (self.old / "real_agent/hub.py").touch()
+        with sqlite3.connect(self.host.database) as db:
+            db.executescript("""CREATE TABLE hub_requests (id INTEGER, issue_receipt TEXT);
+                ALTER TABLE tasks ADD COLUMN noteable_type TEXT;
+                ALTER TABLE tasks ADD COLUMN result_json TEXT;
+                INSERT INTO hub_requests VALUES (1,'{"kind":"issue","iid":7,"status":"confirmed"}');
+                INSERT INTO tasks VALUES (500000000000001,500000000000001,'failed','failed','Hub','{"status":"failed"}');""")
+        self.host.restore_legacy_hub_receipts(self.old)
+        [row] = self.host.rows("SELECT result_json FROM tasks WHERE noteable_type='Hub'")
+        self.assertEqual(json.loads(row[0]), {"status": "failed",
+                                              "hub_issue": {"kind": "issue", "iid": 7, "status": "confirmed"}})
 
     def test_managed_model_profile_is_verified_and_restored_by_release(self):
         host_profile = self.old / "deployment.toml"

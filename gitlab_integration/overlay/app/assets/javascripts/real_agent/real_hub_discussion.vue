@@ -5,6 +5,8 @@ import { __ } from '~/locale';
 import { discussionAdmission, pendingRequest } from './real_hub_requests';
 import ThreadNoteBody from './thread_note_body.vue';
 
+const TERMINAL = new Set(['replied', 'failed', 'needs_review', 'canceled', 'simulated']);
+
 export default {
   name: 'RealHubDiscussion',
   components: { GlAlert, GlButton, GlFormTextarea, GlLoadingIcon, ThreadNoteBody },
@@ -15,7 +17,7 @@ export default {
   },
   data() {
     return { thread: null, tasks: {}, canReply: false, error: '', body: '', sending: false, pendingNotes: [],
-      unconfirmed: false, admission: null, timer: null, closed: false };
+      waitingForAdmission: false, unconfirmed: false, admission: null, timer: null, closed: false };
   },
   async mounted() {
     this.admission = await discussionAdmission(this.origin);
@@ -33,12 +35,15 @@ export default {
         const tracked = this.pendingNotes.slice(0, 20).map(({ id }) => id);
         const { data } = await axios.post(this.apiUrl, { operation: 'thread', origin: this.origin, tracked });
         this.thread = data.thread;
-        this.tasks = Object.fromEntries(data.tasks.map((task) => [task.note_id, task.state]));
+        const completed = Object.entries(this.tasks).filter(([, state]) => TERMINAL.has(state));
+        this.tasks = Object.fromEntries([...completed, ...data.tasks.map((task) => [task.note_id, task.state])]);
         this.canReply = data.can_reply;
-        const admitted = this.pendingNotes.filter(({ id }) => this.tasks[id]);
-        admitted.forEach(({ id }) => this.admission.clear(id));
-        this.pendingNotes = this.pendingNotes.filter(({ id }) => !this.tasks[id]);
-        this.unconfirmed = this.pendingNotes.some(({ sent }) => Date.now() - sent > 45000);
+        const settled = this.pendingNotes.filter(({ id }) => TERMINAL.has(this.tasks[id]));
+        settled.forEach(({ id }) => this.admission.clear(id));
+        this.pendingNotes = this.pendingNotes.filter(({ id }) => !TERMINAL.has(this.tasks[id]));
+        const waiting = this.pendingNotes.filter(({ id }) => !this.tasks[id]);
+        this.waitingForAdmission = waiting.length > 0;
+        this.unconfirmed = waiting.some(({ sent }) => Date.now() - sent > 45000);
       } catch (error) {
         this.thread = null;
         this.tasks = {};
@@ -61,6 +66,7 @@ export default {
         const note = { id: data.note_id, sent: Date.now() };
         if (!this.pendingNotes.some(({ id }) => id === note.id)) this.pendingNotes.push(note);
         this.admission.save(note);
+        this.waitingForAdmission = true;
         this.unconfirmed = false;
         this.body = '';
         await this.refresh();
@@ -82,7 +88,7 @@ export default {
     <gl-loading-icon v-else-if="!thread" />
     <template v-if="thread">
       <a :href="thread.discussion_url">{{ __('Open original discussion') }}</a>
-      <p v-if="pendingNotes.length" role="status">
+      <p v-if="waitingForAdmission" role="status">
         {{ unconfirmed ? __('Comment posted. Real Agent acceptance is unconfirmed.') : __('Comment posted. Waiting for Real Agent to accept the task.') }}
       </p>
       <section role="log" :aria-label="__('Discussion messages')">

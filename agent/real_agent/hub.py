@@ -11,7 +11,7 @@ from uuid import UUID
 
 from .deployment import SETTINGS
 from .gitlab import GitLabError
-from .issue_development import CLAUSES, HYPOTHETICAL, QUALIFIED, active_request, explicit_draft
+from .issue_development import CLAUSES, DRAFT_REQUEST, HYPOTHETICAL, QUALIFIED, active_request, explicit_draft
 from .progress import ProgressError
 from .store import HUB_NOTE_ID_BASE, utc_now
 
@@ -20,9 +20,15 @@ HUB = "Hub"
 CONTACTS = ("hub", "sub", "agent")
 GRANTS = ("draft", "issue_create", "issue_update")
 ISSUE_ACTIONS = {
-    "issue_create": re.compile(r"^\s*(?:请\s*|please\s+)?(?:(?:创建|新建|开)(?:一个|个)?\s*Issue\b|(?:create|open) (?:a |an )?(?:new )?issue\b)", re.I),
+    "issue_create": re.compile(
+        r"^\s*(?:请\s*|please\s+)?(?:(?:创建|新建)(?:一个|个)?\s*Issue\b|开(?:一个|个)\s*Issue\b)"
+        r"(?=\s*(?:[.:：]|$|用于|记录|标题(?:为|是)|并))|"
+        r"^\s*(?:please\s+)?(?:(?:create (?:a |an )?)|(?:open (?:a |an )))"
+        r"(?:new )?issue\b(?=\s*(?:[.:]|$|(?:for|about|titled|named|with)\b))", re.I),
     "issue_update": re.compile(r"^\s*(?:请\s*|please\s+)?(?:(?:更新|修改)\s*(?:Issue\s*)?#\d+\b|(?:update|edit) (?:issue )?#\d+\b)", re.I),
 }
+DRAFT_DESTINATION = re.compile(r"^\s*(?:[.:：]|$|并|到|至|向|进行|合入|合并到|"
+                               r"(?:against|for|from|in|into|named|targeting|titled|to|with)\b)", re.I)
 
 
 def valid_id(value):
@@ -45,7 +51,7 @@ def project_for(config, project_id):
 
 @contextmanager
 def admission_open():
-    gate = Path(SETTINGS["CONFIG_DIR"]) / "hub-admission-paused"
+    gate = Path(SETTINGS["CONFIG_DIR"]) / "hub-admission.lock"
     try:
         stream = gate.open("rb")
     except FileNotFoundError:
@@ -126,11 +132,13 @@ class Hub:
                 or not isinstance(item["text"], str) for item in attachments)
                 or sum(len(item["text"].encode()) for item in attachments) > 12_000):
             raise ProgressError(400, "invalid_attachments")
-        if explicit_draft(body) and "draft" not in grants:
-            grants = [*grants, "draft"]
         active = active_request(body)
+        clauses = [sentence for part in CLAUSES.split(active) for sentence in re.split(r"(?<=\.)\s+", part)]
+        if "draft" not in grants and explicit_draft(body) and any(
+            (match := DRAFT_REQUEST.search(clause)) and DRAFT_DESTINATION.match(clause[match.end():]) for clause in clauses
+        ):
+            grants = [*grants, "draft"]
         if not HYPOTHETICAL.search(active) and not re.search(r"如果|\bif\b", active, re.I):
-            clauses = [sentence for part in CLAUSES.split(active) for sentence in re.split(r"(?<=\.)\s+", part)]
             grants = [*grants, *(grant for grant, pattern in ISSUE_ACTIONS.items() if grant not in grants and
                                 any(pattern.search(sentence) and not QUALIFIED.search(sentence) for sentence in clauses))]
         try:
@@ -224,8 +232,12 @@ class Hub:
         pid = conversation["project_id"]
         self.project(actor_id, pid)
         attempt = {"expected_attempt": fields["expected_attempt"]} if action == "retry" else {}
-        return self.progress.act(action, project_id=pid, iid=conversation["id"], note_id=fields["note_id"],
-                                 actor_id=actor_id, noteable_type=HUB, **attempt)
+        target = {"project_id": pid, "iid": conversation["id"], "note_id": fields["note_id"],
+                  "actor_id": actor_id, "noteable_type": HUB, **attempt}
+        if action in ("resume", "retry"):
+            with admission_open():
+                return self.progress.act(action, **target)
+        return self.progress.act(action, **target)
 
     def related(self, actor_id, fields):
         if (fields.keys() != {"project_id", "iid", "kind"} or not valid_id(fields["project_id"])

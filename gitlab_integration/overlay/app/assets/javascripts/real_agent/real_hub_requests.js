@@ -18,12 +18,16 @@ function savedId(key) {
 
 export async function pendingRequest(scope, fields) {
   const key = await storageKey(scope, fields);
+  const tabKey = `${key}:tab`;
   const id = await withRequestLock(key, () => {
     const proposed = window.crypto.randomUUID();
     try {
+      const existingTab = window.sessionStorage.getItem(tabKey);
+      if (existingTab) return existingTab;
       const existing = savedId(key);
-      if (existing) return existing;
-      window.localStorage.setItem(key, proposed);
+      if (!existing) window.localStorage.setItem(key, proposed);
+      window.sessionStorage.setItem(tabKey, existing || proposed);
+      return existing || proposed;
     } catch {
       // The active request can still use its UUID if browser storage is blocked.
     }
@@ -35,6 +39,7 @@ export async function pendingRequest(scope, fields) {
       return withRequestLock(key, () => {
         try {
           if (savedId(key) === id) window.localStorage.removeItem(key);
+          if (window.sessionStorage.getItem(tabKey) === id) window.sessionStorage.removeItem(tabKey);
         } catch {
           // Storage may be unavailable in a restricted browsing context.
         }

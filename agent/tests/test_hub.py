@@ -74,8 +74,13 @@ class HubTests(unittest.TestCase):
         self.assertEqual(set(self.store.hub_request(next_turn["note_id"], 1)["grants"]), {"draft", "issue_create"})
 
     def test_read_and_explanatory_language_grant_no_project_writes(self):
-        result = self.hub.send(1, "owner", self.fields(body="Please explain how to create an Issue."))
-        self.assertEqual(self.store.hub_request(result["note_id"], 1)["grants"], [])
+        for body in ("Please explain how to create an Issue.", "Open issue #42 and summarize the current discussion.",
+                     "Open an issue #42 and summarize the current discussion.",
+                     "Create an issue title and description for this defect.",
+                     "Create a Draft MR description for this change.", "Open a merge request comment and summarize it."):
+            with self.subTest(body=body):
+                result = self.hub.send(1, "owner", self.fields(body=body))
+                self.assertEqual(self.store.hub_request(result["note_id"], 1)["grants"], [])
 
     def test_native_delivery_link_is_visible_only_to_the_conversation_owner(self):
         first = self.hub.send(1, "owner", self.fields())
@@ -205,12 +210,17 @@ class HubTests(unittest.TestCase):
 
     def test_admission_gate_ends_when_the_deployment_process_releases_its_lock(self):
         directory = self.store_path.parent
-        gate = directory / "hub-admission-paused"
+        task = self.hub.send(1, "owner", self.fields())
+        gate = directory / "hub-admission.lock"
         gate.touch()
         with patch.dict("real_agent.hub.SETTINGS", {"CONFIG_DIR": str(directory)}):
             with gate.open("rb") as stream:
                 fcntl.flock(stream, fcntl.LOCK_EX)
                 with self.assertRaisesRegex(ProgressError, "hub_temporarily_paused"):
                     self.hub.send(1, "owner", self.fields())
+                with self.assertRaisesRegex(ProgressError, "hub_temporarily_paused"):
+                    self.hub.act(1, {**task, "action": "resume"})
+                with self.assertRaisesRegex(ProgressError, "hub_temporarily_paused"):
+                    self.hub.act(1, {**task, "action": "retry", "expected_attempt": 1})
             self.assertTrue(gate.exists())
             self.assertIn("note_id", self.hub.send(1, "owner", self.fields()))

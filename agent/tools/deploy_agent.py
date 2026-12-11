@@ -285,7 +285,7 @@ class Deployment:
                 marker = release / "real_agent/hub-journal-layout"
                 broker = release / "real_agent/broker.py"
                 # Development candidates already used this layout before the marker was added.
-                compatible = (marker.is_file() and marker.read_text().strip() == "1") or (
+                compatible = (marker.is_file() and marker.read_text().strip() in ("1", "2")) or (
                     not marker.exists() and broker.is_file()
                     and 'self.hub_jobs if note_id >= HUB_NOTE_ID_BASE else self.jobs' in broker.read_text())
                 require(compatible,
@@ -301,18 +301,21 @@ class Deployment:
 
     @contextmanager
     def suspend_hub_admission(self):
-        gate = self.config / "hub-admission-paused"
+        gate = self.config / "hub-admission.lock"
         atomic_write(gate, b"maintenance\n", 0o644)
         try:
             with gate.open("rb") as stream:
                 fcntl.flock(stream, fcntl.LOCK_EX)
+                (self.config / "hub-admission-paused").unlink(missing_ok=True)
                 yield
         finally:
             gate.unlink(missing_ok=True)
 
-    def check_stopped_switch(self, wanted, timer_active, receipts):
+    def check_stopped_switch(self, wanted, timer_active, receipts, *, check_quiescence=False):
         try:
             self.require_compatible_queue(wanted)
+            if check_quiescence:
+                self.quiescent()
         except DeploymentError:
             installed = self.current()
             self.require_compatible_queue(installed)
@@ -575,6 +578,7 @@ class Deployment:
 
     def start(self, release, timer_active, receipts):
         self.locate_worker_cache(release, apply=True)
+        self.restore_legacy_hub_receipts(release)
         runtime_home = Path(self.site["paths"]["runtime_home"])
         account = self.site["accounts"]["runtime"]
         if (release / "real_agent/compute_results.py").is_file():
@@ -609,6 +613,20 @@ class Deployment:
         require(receipts <= self.receipts(), "a confirmed reply receipt changed")
         if timer_active:
             self.ctl("start", TIMER)
+
+    def restore_legacy_hub_receipts(self, release):
+        if not (release / "real_agent/hub.py").is_file() or not self.database.exists():
+            return
+        marker = release / "real_agent/hub-journal-layout"
+        if marker.is_file() and marker.read_text().strip() == "2":
+            return
+        if not any(row[1] == "issue_receipt" for row in self.rows("PRAGMA table_info(hub_requests)")):
+            return
+        with sqlite3.connect(self.database, timeout=5) as db:
+            db.execute("""UPDATE tasks
+                SET result_json=json_set(coalesce(result_json,'{}'), '$.hub_issue', json(r.issue_receipt))
+                FROM hub_requests r
+                WHERE tasks.noteable_type='Hub' AND tasks.note_id=r.id+500000000000000 AND r.issue_receipt IS NOT NULL""")
 
     @contextmanager
     def lock(self):
@@ -782,11 +800,11 @@ class Deployment:
                     return
                 verify_release(wanted)
                 self.check_rollback_backends(wanted, meta)
-                self.quiescent()
                 receipts = self.receipts()
                 if not (self.active(CONTROL) and self.active(RUNTIME)):
-                    self.check_stopped_switch(wanted, meta["timer_active"], receipts)
+                    self.check_stopped_switch(wanted, meta["timer_active"], receipts, check_quiescence=True)
                 else:
+                    self.quiescent()
                     self.require_compatible_queue(wanted)
                 running_timer = self.active(TIMER)
                 self.stop()
