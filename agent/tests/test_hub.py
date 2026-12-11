@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -86,6 +87,23 @@ class HubTests(unittest.TestCase):
             with self.subTest(body=body):
                 result = self.hub.send(1, "owner", self.fields(body=body))
                 self.assertEqual(self.store.hub_request(result["note_id"], 1)["grants"], [])
+
+    def test_restart_drops_unverified_preview_grants_but_keeps_request_and_receipt(self):
+        original = self.fields(grants=["draft", "issue_create"])
+        first = self.hub.send(1, "owner", original)
+        second = self.hub.send(1, "owner", self.fields(conversation_id=first["conversation_id"], grants=["draft"]))
+        receipt = {"kind": "issue", "status": "confirmed", "iid": 7}
+        self.store.record_hub_issue(first["note_id"], receipt)
+        with sqlite3.connect(self.store_path) as db:
+            db.execute("UPDATE hub_requests SET grants_explicit=0 WHERE request_id=?", (original["request_id"],))
+
+        restarted = Store(self.store_path)
+        self.hub.store = restarted
+        self.assertEqual(restarted.hub_request(first["note_id"], 1)["grants"], [])
+        self.assertEqual(restarted.hub_request(first["note_id"], 1)["issue_receipt"], receipt)
+        self.assertEqual(restarted.hub_request(second["note_id"], 1)["grants"], ["draft"])
+        self.assertEqual(self.hub.send(1, "owner", original), first)
+        self.assertEqual(restarted.get_task(first["note_id"]).state, "queued")
 
     def test_native_delivery_link_is_visible_only_to_the_conversation_owner(self):
         first = self.hub.send(1, "owner", self.fields())

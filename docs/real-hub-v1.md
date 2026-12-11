@@ -17,6 +17,7 @@
 - 登录隔离 GitLab 后打开 `/-/real-hub`，使用第二个项目成员和独立的无权限账户核对隔离。验证停止、符合安全条件的重试、Control 重启后的状态和原会话续问。
 - 从仓库根目录运行 `cd agent && python3 -B -m unittest discover -v`。GitLab 固定源码中运行 `node ./node_modules/jest/bin/jest.js --runInBand --ci spec/frontend/real_agent`，并构建 Rspack 前端。
 - Control 的旧版回退沿用线上数据库。回退到未提供 Hub 的版本前先结清已接收的 Hub 任务，以免旧 Worker 读取这些任务。Hub 私有执行日志位于任务根目录的 `hub-jobs`，与 Issue/MR 执行日志独立。重新启用 Hub 后继续使用保留的数据。
+- 从未记录显式授权的预览版升级时，保留会话和已确认的交付回执，旧任务以无写入授权恢复。继续交付时可在原会话发一条带授权的追加消息。
 - 如果 Runtime 已恢复计算结果而 Hub 回执缺失，可由 Control 服务账号在当前版本目录运行 `python3 -B -m real_agent.retention --project <项目ID> --hub <会话ID> --retry-keep`，将已保存的结果登记回对应任务。
 
 ## 验收记录

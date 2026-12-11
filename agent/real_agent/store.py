@@ -231,6 +231,7 @@ CREATE TABLE IF NOT EXISTS hub_requests (
     conversation_id INTEGER NOT NULL REFERENCES hub_conversations(id),
     request_sha256 TEXT NOT NULL,
     grants TEXT NOT NULL DEFAULT '[]',
+    grants_explicit INTEGER NOT NULL DEFAULT 0,
     attachments TEXT NOT NULL DEFAULT '[]',
     issue_receipt TEXT,
     UNIQUE (owner_id, request_id)
@@ -358,6 +359,10 @@ class Store:
                 conn.execute(f"ALTER TABLE hub_requests ADD COLUMN {name} TEXT NOT NULL DEFAULT '[]'")
         if "issue_receipt" not in hub_columns:
             conn.execute("ALTER TABLE hub_requests ADD COLUMN issue_receipt TEXT")
+        if "grants_explicit" not in hub_columns:
+            conn.execute("ALTER TABLE hub_requests ADD COLUMN grants_explicit INTEGER NOT NULL DEFAULT 0")
+        # Preview releases did not distinguish inferred grants from explicit consent.
+        conn.execute("UPDATE hub_requests SET grants='[]' WHERE grants_explicit=0 AND grants<>'[]'")
         progress_columns = {row["name"] for row in conn.execute("PRAGMA table_info(task_progress)")}
         for name in ("execution_route", "context_usage"):
             if name not in progress_columns:

@@ -147,7 +147,8 @@ class Hub:
                     (owner_id, project_id, contact, title, created_at, updated_at) VALUES (?,?,?,?,?,?)""",
                     (actor_id, pid, contact, title, now, now)).lastrowid
             request = conn.execute("""INSERT INTO hub_requests
-                (owner_id, request_id, conversation_id, request_sha256, grants, attachments) VALUES (?,?,?,?,?,?)""",
+                (owner_id, request_id, conversation_id, request_sha256, grants, attachments, grants_explicit)
+                VALUES (?,?,?,?,?,?,1)""",
                 (actor_id, request_id, conversation_id, digest, json.dumps(grants), json.dumps(attachments)))
             note = HUB_NOTE_ID_BASE + request.lastrowid
             discussion = discussion_id(conversation_id)
