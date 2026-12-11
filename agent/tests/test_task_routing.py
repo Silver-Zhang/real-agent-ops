@@ -283,6 +283,15 @@ class TaskRoutingTests(unittest.TestCase):
         router.decide = lambda *_: decision_for(auto_effort="high")
         self.assertEqual(router.select({"reasoning_effort": "auto"}, "project automatic effort").first["public"]["effort"], "high")
 
+    def test_followup_keeps_provider_default_when_saved_route_omits_effort(self):
+        router = TaskRouter(settings(), decide=lambda *_: decision_for())
+        previous = router.select({}, "First request").first["public"]
+        self.assertIsNone(previous.pop("effort"))
+
+        followup = router.select({}, "Continue in the same discussion", previous).first["public"]
+
+        self.assertEqual(followup, {**previous, "effort": None})
+
     def test_legacy_named_auto_and_project_automatic_effort_are_distinct(self):
         cfg = settings()
         cfg["backends"]["opencode"]["model_profiles"]["auto"] = cfg["backends"]["opencode"]["model"]

@@ -248,7 +248,7 @@ class TaskRouter:
                 choose = max if requested == "high" else min
                 effort = choose(allowed, key=order.index)
         elif selection == "keep" and previous:
-            effort = previous["effort"]
+            effort = previous.get("effort")
         elif selection in ("keep", "project"):
             effort = defaults["effort"] if use_project else (model or {}).get("effort")
         else:
