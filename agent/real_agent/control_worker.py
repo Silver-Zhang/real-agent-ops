@@ -8,11 +8,11 @@ import stat
 import threading
 
 from .broker import TaskManager, decode_result, trusted_path
-from .config import ConfigError
+from .config import ConfigError, issue_tasks_enabled
 from .dependencies import DependencyCache, check_package_sources, check_remotes
 from .executor import (ExecutionResult, ExecutionStatus, ExecutorCanceled, ExecutorNeedsReview,
                        ExecutorPreflightError, MockExecutor)
-from .gitlab import GitLabAssignmentDenied, GitLabClient, GitLabPreflightTransient, GitLabSourceAccessError
+from .gitlab import GitLabAssignmentDenied, GitLabClient, GitLabIssueAssignmentDenied, GitLabPreflightTransient, GitLabSourceAccessError
 from .local_docker import ComputeLimits, STANDARD_IMAGE
 from .site_settings import COMPUTE_MINIMUMS, automatic_profile, model_profiles, opencode_profiles
 from .task_routing import TaskRouter, model_efforts
@@ -87,11 +87,14 @@ class ControlWorkerExecutor:
         developer_members = project.get("allow_developer_members", False)
         gitlab = self.gitlab
         deadline = context.deadline_monotonic
-        if developer_members and (
-            identity.noteable_type != "MergeRequest"
-            or not gitlab.project_member_has_role(identity.project_id, context.task.author_id, deadline=deadline)
+        if identity.noteable_type == "Issue" and not issue_tasks_enabled(project):
+            raise GitLabIssueAssignmentDenied("issue tasks are outside the project scope")
+        if developer_members and not gitlab.project_member_has_role(
+            identity.project_id, context.task.author_id, deadline=deadline
         ):
             raise GitLabAssignmentDenied("target project Developer access required")
+        if identity.noteable_type == "Issue":
+            return None
         if self.baseline_resolver is not None:
             return self.baseline_resolver(identity)
         allow_forks = project.get("allow_forks", False)
@@ -121,6 +124,9 @@ class ControlWorkerExecutor:
         except TimeoutError:
             return ExecutionResult(status=ExecutionStatus.TIMED_OUT, error="task expired while waiting for GitLab baseline",
                                    metadata={"preflight_failure": "preflight_timeout"})
+        except GitLabIssueAssignmentDenied:
+            return ExecutionResult(status=ExecutionStatus.FAILED, error="Issue task outside project scope",
+                                   metadata={"admission_reason": "issue_assignment_not_allowed"})
         except GitLabAssignmentDenied:
             return ExecutionResult(status=ExecutionStatus.FAILED, error="GitLab assignment access denied",
                                    metadata={"admission_reason": "developer_access_required"})
@@ -138,7 +144,8 @@ class ControlWorkerExecutor:
         budget = self.manager.task_budget(task.project_id)
         if remaining is not None:
             budget = min(remaining, budget) if budget else remaining
-        request = {"version": 1, "task": {k: getattr(task, k) for k in fields}, "baseline": baseline.request_fields(),
+        request = {"version": 1, "task": {k: getattr(task, k) for k in fields},
+                   "baseline": baseline.request_fields() if baseline is not None else None,
                    "timeout": budget,
                    "prior": {"discussion_notes": list(context.discussion_notes),
                              "workspace_note": context.workspace_predecessor}}
@@ -233,7 +240,16 @@ def parse_settings(data, site):
                     candidates = models.values() if automatic_profile(selected, models) else [models[selected]]
                     if not any(item["reasoning_effort"] in model_efforts(backend, m) for m in candidates):
                         raise ConfigError(f"projects.{pid}.reasoning_effort is unsupported")
-            if any(type(item.get(key, False)) is not bool for key in ("allow_forks", "allow_developer_members")):
+            if any(type(item.get(key, False)) is not bool
+                   for key in ("allow_forks", "allow_developer_members", "allow_issue_tasks", "allow_issue_development")):
+                raise ValueError
+            if item.get("allow_issue_development") and not issue_tasks_enabled(item):
+                raise ValueError
+            fork = item.get("issue_fork_project_id")
+            if fork is not None and (type(fork) is not int or fork <= 0 or fork == int(pid)):
+                raise ValueError
+            branches = item.get("issue_target_branches", [])
+            if not isinstance(branches, list) or not all(isinstance(b, str) and b for b in branches):
                 raise ValueError
             if "timeout_seconds" in item and (type(item["timeout_seconds"]) is not int or item["timeout_seconds"] < 0):
                 raise ValueError
@@ -301,7 +317,7 @@ def build_worker_executor(config, *, check_only=False, task_store=None):
         default_compute = compute_overrides(resources["compute"])
 
         def factory(baseline, jobs, route):
-            project = settings["projects"][str(baseline.mr.project_id)]
+            project = {} if baseline is None else settings["projects"][str(baseline.mr.project_id)]
             backend = route.first["public"]["backend"]
             model = route.first["model"]
             compute = {**default_compute, **project.get("compute", {})}

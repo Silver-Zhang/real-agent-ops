@@ -34,6 +34,19 @@ FIRST_REPLY = "读取成功。\n\n```text\nfixture verified\n```"
 
 
 class ClaudeResponseTests(unittest.TestCase):
+    def test_issue_context_launch_has_no_tools_even_with_gitlab_credentials(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "claude-api-key").touch()
+            (root / "gitlab-mcp-token").touch()
+            with mock.patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": directory}):
+                backend = ClaudeCodeBackend({"model": MODEL, "endpoint": "https://fixture.invalid",
+                                             "output_tokens": 1024, "timeout": 5}, gitlab_write=True)
+                argv, _ = backend.launch(None, context_only=True)
+        self.assertEqual(argv[argv.index("--tools") + 1], "")
+        self.assertNotIn("--mcp-config", argv)
+        self.assertNotIn("--add-dir", argv)
+
     def test_provider_failure_refuses_an_unverifiable_attempt(self):
         terminal = {"type": "result", "session_id": "12345678-abcd-4def-8000-0123456789ab",
                     "is_error": True, "errors": ["API Error: upstream stream idle for 5m0s"]}
@@ -186,8 +199,8 @@ class NativeClaudeTests(unittest.TestCase):
         settings = {"model": MODEL, "endpoint": provider.endpoint, "output_tokens": 2048, "timeout": 5}
         return self.backend(settings, gitlab_write=gitlab_write), provider
 
-    def invoke(self, backend, provider, goal, *, session=None, recovery_read_only=False):
-        argv, env = backend.launch(session, recovery_read_only=recovery_read_only)
+    def invoke(self, backend, provider, goal, *, session=None, recovery_read_only=False, context_only=False):
+        argv, env = backend.launch(session, recovery_read_only=recovery_read_only, context_only=context_only)
         self.assertNotIn(API_KEY, json.dumps(argv))
         self.assertNotIn(MCP_KEY, json.dumps(argv))
         self.assertNotIn("ANTHROPIC_API_KEY", env)
@@ -225,6 +238,19 @@ class NativeClaudeTests(unittest.TestCase):
         self.assertNotIn(API_KEY, result.stdout + result.stderr)
         self.assertNotIn(MCP_KEY, result.stdout + result.stderr)
         return result
+
+    def test_native_issue_context_answers_and_resumes_without_tools(self):
+        backend, provider = self.start(lambda _body: [text_block("Related MR !8 confirmed.")],
+                                       gitlab_write=True, mcp=True)
+        first = self.invoke(backend, provider, "Issue #1 is linked to !8.", context_only=True)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        answer, session = backend.response(self.output)
+        self.assertEqual(answer, "Related MR !8 confirmed.")
+        self.assertTrue(session)
+        second = self.invoke(backend, provider, "Continue the Issue reply.", session=session, context_only=True)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(backend.response(self.output, session), (answer, session))
+        self.assertFalse(any(body.get("tools") for _, body, _, _ in provider.requests))
 
     def test_native_stream_idle_after_mcp_write_recovers_read_only(self):
         posts = []

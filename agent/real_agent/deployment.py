@@ -19,14 +19,23 @@ WORKER_WORKSPACES = SETTINGS["WORKER_WORKSPACES"]
 CONTROL_STATE = SETTINGS["CONTROL_STATE"]
 RUNTIME_ENVIRONMENTS = SETTINGS["RUNTIME_ENVIRONMENTS"]
 RUNTIME_SOCKET = SETTINGS["RUNTIME_SOCKET"]
-ENV_KEY = re.compile(r"[1-9][0-9]{0,14}-mr-[1-9][0-9]{0,14}")
+SLOT_ID = r"[1-9][0-9]{0,14}"
+ISSUE_SLOT = re.compile(rf"issue-({SLOT_ID})(?:-note-({SLOT_ID}))?")
+ENV_KEY = re.compile(rf"{SLOT_ID}-(?:mr-{SLOT_ID}|issue-{SLOT_ID}-note-{SLOT_ID})")
+WORKER_KEY = re.compile(rf"{SLOT_ID}-(?:mr-{SLOT_ID}|{ISSUE_SLOT.pattern})")
+
+
+def worker_path(key):
+    if not isinstance(key, str) or not WORKER_KEY.fullmatch(key):
+        raise ValueError("invalid Worker identity")
+    project, slot = key.split("-", 1)
+    return Path(project, slot)
 
 
 def mr_path(key):
     if not isinstance(key, str) or not ENV_KEY.fullmatch(key):
         raise ValueError("invalid MR identity")
-    project, iid = key.split("-mr-")
-    return Path(project, "mr-" + iid)
+    return worker_path(key)
 
 
 def checked_worker_directory(root, key, name, uid):
@@ -36,7 +45,7 @@ def checked_worker_directory(root, key, name, uid):
         info = parent.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise ValueError("unsafe system ancestor for Worker")
-    relative = mr_path(key)
+    relative = worker_path(key)
     target = root / relative / name
     for directory in (root.parent, root, root / relative.parent, root / relative, target):
         info = directory.lstat()

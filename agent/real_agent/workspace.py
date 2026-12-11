@@ -141,6 +141,11 @@ class WorkspaceIdentity:
         return f"{self.project_id}:{self.noteable_type}:{self.iid}"
 
     @property
+    def worker_key(self) -> str:
+        kind = "mr" if self.noteable_type == "MergeRequest" else "issue"
+        return f"{self.project_id}-{kind}-{self.iid}"
+
+    @property
     def directory(self) -> str:
         """Directory name under ``<workspace_root>/<project_id>/``.
 

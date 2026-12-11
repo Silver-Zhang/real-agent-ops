@@ -229,6 +229,8 @@ export default {
 
 <template>
   <div class="gl-mt-2">
+    <gl-link v-if="task.delivery_mr" :href="task.delivery_mr.url">MR !{{ task.delivery_mr.iid }}</gl-link>
+    <p v-if="task.issue_report" class="gl-whitespace-pre-wrap" data-testid="real-agent-source-report">{{ task.issue_report }}</p>
     <div class="gl-flex gl-flex-wrap gl-items-center gl-gap-x-3 gl-gap-y-1">
       <gl-button
         category="tertiary"

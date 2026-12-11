@@ -69,7 +69,7 @@ describe('REAL Agent discussion entry', () => {
   it.each([19, 'gid://gitlab/DiffNote/19'])(
     'opens the same thread from note ID %s',
     async (noteId) => {
-      setHTMLFixture('<div id="real-agent-rail"></div>');
+      setHTMLFixture('<div class="real-agent-rail"></div>');
       const wrapper = mountExtended(ThreadEntryButton, { propsData: { noteId } });
       const listener = jest.fn();
       document.addEventListener('real-agent-open-thread', listener, { once: true });
@@ -110,7 +110,7 @@ describe('REAL Agent MR discussions', () => {
   };
   beforeEach(() => {
     setHTMLFixture(
-      '<div id="mount"></div><div id="real-agent-rail"></div><div id="contextual-panel-portal"></div>',
+      '<div class="js-page-layout"><div id="mount"></div></div><div id="contextual-panel-portal"></div>',
     );
     jest.spyOn(document, 'hidden', 'get').mockReturnValue(false);
     progress = { tasks: [task], bot_username: 'real-agent' };
@@ -195,7 +195,7 @@ describe('REAL Agent MR discussions', () => {
 
   it('opens a native thread list before displaying one complete discussion', async () => {
     await makePanel();
-    expect(find('real-agent-toggle').closest('#real-agent-rail')).not.toBeNull();
+    expect(find('real-agent-toggle').closest('.real-agent-rail')).not.toBeNull();
     await openPanel();
     expect(find('real-agent-thread-list').textContent).toContain('Build flag');
     expect(history()).toBeNull();

@@ -16,20 +16,21 @@ from unittest import mock
 
 from real_agent import evidence, worker_launch
 from real_agent.agent_backend import IncompleteReply, OpenCodeBackend
-from real_agent.broker import TaskManager
-from real_agent.control_worker import ControlWorkerExecutor
+from real_agent.broker import MaterialsExpired, TaskManager
+from real_agent.control_worker import ControlWorkerExecutor, build_worker_executor
+from real_agent.deployment import mr_path, worker_path
 from real_agent.worker_baseline import WorkerBaseline
 from real_agent.environments import Environments
 from real_agent.local_docker import ComputeLimits
 from real_agent.task_routing import runner_start_events
-from real_agent.retention import CLEANED, Retention
+from real_agent.retention import CLEANED, RETIRING, Retention
 from real_agent.retention_files import slot_files
 from real_agent.ingress import Ingress
 from real_agent.gitlab import GitLabClient, GitLabError, RecordingTransport
 from real_agent.worker import Worker
 from real_agent.worker_execution import SystemWorker, WorkerChannel, WorkerExecutor
 from real_agent.worker_source import stable_capture
-from real_agent.workspace import WorkspaceBaselineError, WorkspaceGitError
+from real_agent.workspace import WorkspaceBaselineError, WorkspaceGitError, WorkspaceIdentity
 from tests.test_service_layout import RELEASE, SETTINGS, render_unit
 from tests.gitsupport import Origin, git
 from tests.support import encoded, headers, make_config, note_payload
@@ -412,6 +413,13 @@ class WorkerLifecycleTests(PipelineFixture):
                                "    from pathlib import Path\n"
                                "    spec = json.loads((Path(os.environ['RA_CONTROL']) / 'request.json').read_text())\n"
                                "    print(json.dumps([{'id': spec['continuation']['session']}]))\n"
+                               "    sys.exit(0)\n"
+                               "if sys.argv[1:2] == ['db']:\n"
+                               "    import json, os\n"
+                               "    from pathlib import Path\n"
+                               "    spec = json.loads((Path(os.environ['RA_CONTROL']) / 'request.json').read_text())\n"
+                               "    assert spec['continuation']['session'] in sys.argv[2]\n"
+                               "    print('[{\"present\":1}]')\n"
                                "    sys.exit(0)\n" + self.child)
             program.chmod(0o700)
             if self.short_deadline:
@@ -454,6 +462,287 @@ worker_runner.os.write = fixture_write
         self.assertTrue(Worker(store=self.store, executor=executor, gitlab=None, dry_run=True,
                                timeout_seconds=self.backend.max_timeout).process_one())
         return self.store.get_task(1), self.backend.status(1)
+
+    def test_issue_webhook_reads_related_mr_resumes_and_replies_in_original_discussion(self):
+        self.key = "98-issue-1"
+        self.control = self.tmp / "channels" / worker_path(self.key)
+        self.source = self.tmp / "workspaces" / worker_path(self.key) / "repo"
+        self.control.mkdir(mode=0o700, parents=True)
+        self.source.mkdir(parents=True)
+        mr_source = self.tmp / "workspaces" / worker_path("98-mr-1") / "repo"
+        mr_source.mkdir(parents=True)
+        (mr_source / "main.c").write_text("unpublished MR edit")
+        self.unit.paths.side_effect = {self.key: (self.control, self.source)}.__getitem__
+        self.unit.activation.call.side_effect = lambda *_args, **_kwargs: self.observed.update(
+            ActiveState="inactive", SubState="dead")
+        project = self.backend.projects["98"]
+        project.update(allow_issue_tasks=True, allow_developer_members=True)
+        prefix = "/api/v4/projects/98"
+        thread = prefix + "/issues/1/discussions/thread"
+        responses = {
+            prefix: {"id": 98, "visibility": "internal", "issues_access_level": "enabled",
+                     "merge_requests_access_level": "enabled", "repository_access_level": "enabled"},
+            prefix + "/members/all/7": {"id": 7, "access_level": 30, "state": "active"},
+            prefix + "/issues/1": {"project_id": 98, "iid": 1, "title": "Issue title", "state": "opened"},
+            prefix + "/issues/1/related_merge_requests?per_page=8": [
+                {"target_project_id": 98, "iid": 8, "title": "Related MR"},
+                {"target_project_id": 77, "iid": 8, "title": "Outside the target project"},
+            ],
+        }
+        replies = []
+
+        def transport(method, url, _headers, body, _timeout):
+            path = url.removeprefix("https://gitlab.invalid")
+            if method == "POST":
+                self.assertEqual(path, thread + "/notes")
+                replies.append(json.loads(body)["body"])
+                return 201, json.dumps({"id": len(replies) + 100}).encode()
+            return 200, json.dumps(responses[path]).encode()
+
+        gitlab = GitLabClient("https://gitlab.invalid", "fixture-token", transport=transport)
+        (self.tmp / "gitlab-mcp-token").write_text("unused fixture token")
+        model = {"endpoint": "https://model.invalid", "model": "fixture", "context_tokens": 8192,
+                 "output_tokens": 1024, "timeout": 0}
+        config = make_config(executor_name="worker", allowed_projects=("98",), task_root=str(self.tmp / "issue-broker"), worker_settings={
+            "projects": {"98": project},
+            "backend": "opencode",
+            "backends": {"opencode": {"type": "opencode", "model": model,
+                                      "model_profiles": {"default": model, "alternate": {
+                                          **model, "model": "alternate", "profile": "alternate"}}}},
+        })
+        release = self.tmp / ("a" * 40)
+        release.mkdir()
+        (release / "RELEASE_COMMIT").write_text(release.name)
+        with mock.patch.multiple("real_agent.control_worker", WORKER_ROOT=release / "worker-root",
+                                 trusted_path=mock.Mock(), verify_backend=mock.Mock(),
+                                 worker_uid=mock.Mock(return_value=int(SETTINGS["WORKER_UID"])),
+                                 SystemWorker=mock.Mock(return_value=self.unit),
+                                 RuntimeClient=mock.Mock(return_value=self.client),
+                                 GitLabClient=mock.Mock(return_value=gitlab),
+                                 SETTINGS={**SETTINGS, "WORKER_REPOS": self.tmp / "issue-repos"}):
+            executor = build_worker_executor(config, task_store=self.store)
+        broker = executor.manager
+        self.addCleanup(executor.close)
+
+        def select(_selector, state, _questions, _timeout):
+            self.assertFalse(state["merge_request"])
+            return dict(base="discussion", cli="keep", model="alternate" if not state["has_discussion_history"] else "keep",
+                        effort="keep", auto_effort="low",
+                        action="gitlab", review_mode="inline")
+
+        broker.task_router.decide = select
+        ingress = Ingress(config, self.store, gitlab=gitlab)
+        consumer = Worker(store=self.store, executor=executor, gitlab=gitlab, reconcile=False)
+        self.child = (
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "prompt = json.load(sys.stdin)\n"
+            "assert prompt['issue_context']['issue']['title'] == 'Issue title'\n"
+            "mrs = prompt['issue_context']['related_merge_requests']\n"
+            "assert mrs == [{'reference': '!8'}]\n"
+            "assert not any(Path.cwd().iterdir())\n"
+            "config = json.loads(os.environ['OPENCODE_CONFIG_CONTENT'])\n"
+            "assert 'mcp' not in config and config['permission'] == {'*': 'deny'}\n"
+            "assert config['provider']['ra-alternate']['models']['model']['id'] == 'alternate'\n"
+            "if prompt['current_goal'].endswith('follow up with new policy'):\n"
+            "    assert '--session' not in sys.argv\n"
+            "    assert [note['note_id'] for note in prompt['previous_notes']] == [1]\n"
+            "elif prompt['current_goal'].endswith('follow up'):\n"
+            "    assert sys.argv[sys.argv.index('--session') + 1] == 'ses_issue'\n"
+            "    assert prompt['previous_notes'][0]['note_id'] == 1\n"
+            "else:\n"
+            "    assert '--session' not in sys.argv and not prompt['previous_notes']\n"
+            "print(json.dumps(dict(type='text', sessionID='ses_issue', part=dict(text='Answer about !8\\n/close'))))\n"
+            "print(json.dumps(dict(type='step_finish', part=dict(reason='stop'))))\n"
+        )
+        for note, body in ((1, "@real-agent use alternate and read the related MR"), (2, "@real-agent follow up"),
+                           (3, "@real-agent follow up with new policy")):
+            if note == 3:
+                path = broker.directory(2) / "state.json"
+                previous = broker.status(2)
+                del previous["issue_references_only"]
+                path.write_text(json.dumps(previous))
+            event = note_payload(note_id=note, noteable_type="Issue", iid=1, project_path="lab/synthetic",
+                                 discussion_id="thread", body=body)
+            self.assertEqual(ingress.handle(headers(delivery=f"first-{note}"), encoded(event),
+                                            "192.0.2.42")[1]["status"], "queued")
+            self.assertEqual(ingress.handle(headers(delivery=f"retry-{note}"), encoded(event),
+                                            "192.0.2.42")[1]["status"], "duplicate")
+            self.assertTrue(consumer.process_one())
+            task = self.store.get_task(note)
+            self.assertEqual((task.state, task.reply_note_id), ("replied", note + 100), broker.status(note))
+            self.assertEqual(broker.status(note)["result"]["executor_session_id"], "ses_issue")
+            self.assertEqual(task.workspace_key, "98:Issue:1")
+            self.assertIn("> /close", replies[-1])
+        self.assertFalse(consumer.process_one())
+        self.assertEqual(self.unit.start.call_args_list, [mock.call(self.key)] * 3)
+        self.assertEqual(str(worker_path(self.key)), "98/issue-1")
+        self.assertEqual(str(worker_path("98-mr-1")), "98/mr-1")
+        self.assertNotEqual(worker_launch.unit_name(self.key), worker_launch.unit_name("98-mr-1"))
+        with self.assertRaises(ValueError):
+            mr_path(self.key)
+        self.assertFalse((self.control / "workspace.json").exists())
+        self.assertFalse((self.source / ".git").exists())
+        self.assertEqual((mr_source / "main.c").read_text(), "unpublished MR edit")
+        request = broker.status(2)["request"]
+        replies_before_cleanup = replies[:]
+        responses[prefix + "/issues/1"]["state"] = "closed"
+        self.unit.activation.call.side_effect = [{"slots": ["issue-1"]}, {"bytes": 0}, {}]
+        retention = Retention(self.store, broker, self.unit, gitlab, control_state=self.tmp)
+        self.assertTrue(retention.run(project=98, issue=1, apply=True)["items"][0]["applied"])
+        for call in (broker.artifact, broker.logs):
+            with self.assertRaisesRegex(MaterialsExpired, "Issue ended"):
+                call(2)
+        self.assertEqual(broker.execute(request), broker.status(2)["result"])
+        self.assertEqual(broker.status(2)["result"]["status"], "succeeded")
+        self.assertEqual(replies, replies_before_cleanup)
+
+    def test_issue_retention_protects_outbox_and_resumes_partial_cleanup_in_its_own_slot(self):
+        identity = WorkspaceIdentity(98, "Issue", 1)
+        worker_slot = self.tmp / "workspaces" / worker_path(identity.worker_key)
+        runtime_slot = self.tmp / "environments" / worker_path(identity.worker_key)
+        control_state = self.tmp / "control-state"
+        channel = control_state / "channels" / worker_path(identity.worker_key)
+        mr_slot = worker_slot.with_name("mr-1")
+        for path in (worker_slot, runtime_slot, channel, mr_slot):
+            path.mkdir(parents=True, mode=0o700)
+            (path / "fixture").write_text("material")
+        api = mock.Mock()
+        api.issue_state.return_value = "opened"
+        retention = Retention(self.store, self.backend, self.unit, api, control_state=control_state)
+        project = self.backend.projects["98"]
+        project["allow_issue_tasks"] = True
+        config = make_config(executor_name="worker", allowed_projects=("98",),
+                             worker_settings={"projects": self.backend.projects})
+        event = note_payload(note_id=1, noteable_type="Issue", iid=1, project_path="lab/synthetic")
+        self.assertEqual(Ingress(config, self.store).handle_payload(event)[1]["status"], "queued")
+        task = self.store.get_task(1)
+        retention.settled(task)
+        self.assertEqual(retention.pending, {identity})
+
+        self.unit.activation.call.side_effect = lambda operation, **_: {"slots": ["issue-1"]}
+
+        def clean(apply=False):
+            return retention.run(project=98, issue=1, apply=apply)["items"][0]
+
+        self.assertIn("Issue is open", clean(True)["skip"])
+        api.issue_state.return_value = "closed"
+        self.assertIn("queued", clean(True)["skip"])
+        self.assertEqual(self.store.claim_next(3).note_id, 1)
+        self.assertIn("running", clean(True)["skip"])
+        self.assertEqual(self.store.get_task(1).state, "running")
+        self.assertTrue(self.store.begin_send(1, "prepared original reply", target="replied"))
+        self.assertIn("sending", clean(True)["skip"])
+        self.assertEqual(self.store.get_task(1).state, "sending")
+        self.store.park_delivery(1, rejected=False)
+        self.assertIn("unconfirmed reply", clean(True)["skip"])
+        self.assertEqual(self.store.get_task(1).reply_body, "prepared original reply")
+        self.store.complete_replied(1, 101, "ses_issue", reconciled=True)
+        self.assertEqual(self.store.get_task(1).reply_note_id, 101)
+        journal = self.backend.directory(1)
+        journal.mkdir()
+        (journal / "agent.stdout.log").write_text("fixture log")
+        interrupt = True
+
+        def activation(operation, *, key):
+            nonlocal interrupt
+            if operation == "inventory":
+                self.assertEqual(key, "98")
+                return {"slots": ["issue-1"]}
+            self.assertEqual(key, identity.worker_key)
+            if operation == "measure":
+                return {"bytes": slot_files(worker_slot) + slot_files(runtime_slot)}
+            self.assertEqual(operation, "retire")
+            slot_files(worker_slot, apply=True)
+            if interrupt:
+                interrupt = False
+                raise OSError("interrupted between slot owners")
+            slot_files(runtime_slot, apply=True)
+
+        self.unit.activation.call.side_effect = activation
+        self.assertEqual(clean()["kind"], "Issue data")
+        self.assertTrue(worker_slot.exists())
+        self.assertIn("retry", clean(True)["skip"])
+        self.assertFalse(worker_slot.exists())
+        self.assertTrue(runtime_slot.exists())
+        self.assertIsNotNone(self.store.get_session(task.session_key))
+        self.assertEqual(retention.phase(identity.key), RETIRING)
+        api.issue_state.side_effect = OSError("state unavailable")
+        self.assertIn("could not be confirmed", clean(True)["skip"])
+        self.assertEqual(retention.phase(identity.key), RETIRING)
+        for settings in ({"allow_issue_tasks": False}, {"allow_issue_tasks": True, "merge_requests": [1]}):
+            project.update(settings)
+            api.reset_mock()
+            with mock.patch.object(retention, "runtime", return_value={"keys": []}):
+                self.assertEqual(retention.run(project=98, apply=True)["items"], [])
+            with self.assertRaisesRegex(ValueError, "outside the enrolled scope"):
+                clean(True)
+            api.issue_state.assert_not_called()
+            self.assertTrue(runtime_slot.exists())
+        del project["merge_requests"]
+        recheck = mock.Mock()
+        self.assertEqual(Ingress(config, self.store, issue_recheck=recheck).handle_payload(
+            note_payload(note_id=2, noteable_type="Issue", iid=1, project_path="lab/synthetic"))[1]["status"], "queued")
+        recheck.assert_called_once_with(98, 1)
+        self.assertIsNone(self.store.claim_next(3))
+        api.issue_state.side_effect = ["closed", "opened"]
+        self.assertIn("repaired slot", clean(True)["reason"])
+        self.assertEqual(retention.phase(identity.key), CLEANED)
+        self.assertFalse(runtime_slot.exists())
+        self.assertFalse(channel.exists())
+        self.assertTrue((journal / "agent.stdout.log").exists())
+        self.assertIsNone(self.store.get_session(task.session_key))
+        next_task = self.store.claim_next(3)
+        self.assertEqual(next_task.note_id, 2)
+        self.store.fail(2, "settled fixture")
+        api.issue_state.side_effect = None
+        api.issue_state.return_value = "closed"
+        self.assertTrue(clean(True)["applied"])
+        self.assertFalse(runtime_slot.exists())
+        self.assertFalse(channel.exists())
+        self.assertEqual((mr_slot / "fixture").read_text(), "material")
+        self.assertEqual(self.store.get_task(1).reply_note_id, 101)
+        self.assertIsNone(self.store.get_session(task.session_key))
+        self.assertEqual({path.name for path in journal.iterdir()}, {"state.json"})
+        self.assertEqual(retention.phase(identity.key), CLEANED)
+        api.merge_request_state.assert_not_called()
+
+    def test_orphan_issue_discovery_requires_targeted_recovery_and_idle_runtime(self):
+        project = self.backend.projects["98"]
+        project["allow_issue_tasks"] = True
+        prefix = self.tmp / "control-state" / "channels" / "98"
+        for name in ("issue-1-note-55", "mr-1", "issue-2"):
+            (prefix / name).mkdir(parents=True, mode=0o700)
+            (prefix / name / "fixture").touch()
+        api = mock.Mock()
+        api.issue_state.return_value = "closed"
+        retention = Retention(self.store, self.backend, self.unit, api, control_state=prefix.parents[1])
+        def activation(op, *, key):
+            if op == "inventory":
+                return {"slots": [p.name for p in prefix.iterdir() if p.name.startswith("issue-")]}
+            return {"bytes": 0}
+        self.unit.activation.call.side_effect = activation
+        def clean(**flags):
+            return retention.run(project=98, issue=1, apply=True, **flags)["items"][0]
+        retention.runtime = mock.Mock(return_value={"keys": []})
+        self.assertEqual([r["issue"] for r in retention.run(project=98, apply=True)["items"]], [1, 2])
+        self.assertIn("orphan", clean()["skip"])
+        api.issue_state.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "one project and Issue"):
+            retention.run(project=98, apply=True, recover_orphan=True)
+        retention.runtime.return_value = {"skip": "active Runtime lease"}
+        self.assertIn("lease", clean(recover_orphan=True)["skip"])
+        self.assertTrue((prefix / "issue-1-note-55").is_dir())
+        self.unit.activation.call.assert_any_call("inventory", key="98")
+        retention.runtime.return_value = {"bytes": 5}
+        api.issue_state.side_effect = ["closed", "opened"]
+        result = clean(recover_orphan=True)
+        self.assertTrue(result["applied"], result)
+        self.assertEqual(result["tasks"], 0)
+        self.assertIn("repaired", result["reason"])
+        self.assertFalse((prefix / "issue-1-note-55").exists())
+        for name in ("issue-2", "mr-1"):
+            self.assertTrue((prefix / name / "fixture").exists())
 
     def test_cross_fork_uses_source_objects_with_same_named_target_branch(self):
         self.retention_fixture()

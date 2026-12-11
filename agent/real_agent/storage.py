@@ -18,7 +18,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .deployment import RUNTIME_ENVIRONMENTS, SITE, mr_path
+from .deployment import ENV_KEY, RUNTIME_ENVIRONMENTS, SITE, mr_path
 
 
 class StorageExceeded(RuntimeError):
@@ -136,8 +136,9 @@ class StorageBudget:
         roots = [self.root]
         if self.shared_environments is not None:
             roots.extend((self.shared_environments, self.results_root))
-            cache_paths.extend(path for path in self.shared_environments.glob("*/mr-*/build")
-                               if not any(parent.is_symlink() for parent in (path, path.parent, path.parent.parent)))
+            cache_paths.extend(path for path in self.shared_environments.glob("*/*/build")
+                               if ENV_KEY.fullmatch(f"{path.parent.parent.name}-{path.parent.name}")
+                               and not any(parent.is_symlink() for parent in (path, path.parent, path.parent.parent)))
         total, remaining = 0, policy.max_entries
         for root in roots:
             size, count = tree_usage(root, remaining)
@@ -198,7 +199,7 @@ class StorageBudget:
                 raise StorageExceeded("unfinished environments protect all caches")
             path = self.environment_build(record.parent.name)
             if path.exists():
-                if (not re.fullmatch(r"[1-9][0-9]{0,14}-mr-[1-9][0-9]{0,14}", record.parent.name)
+                if (not ENV_KEY.fullmatch(record.parent.name)
                         or record.parent.is_symlink() or any(part.is_symlink() for part in (path, *path.parents)) or not path.is_dir()):
                     raise StorageExceeded("unsafe environment cache")
                 material = inventory(path, self.policy.max_entries)

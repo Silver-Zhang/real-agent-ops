@@ -140,6 +140,7 @@ test -n "$control" && test "$control" = "$runtime" &&
 
 - 核对基础服务和健康接口。运行任务时，确认该 Worker 的 `RootDirectory` 指向同一发布下的 `worker-root`。 [服务检查](operations.md#检查服务状态)
 - 在获准的 MR 发一条新评论，确认入队、执行、回复 ID 与原讨论一致。按变更范围验证 Job 日志读取、同一讨论追问和构建。需要检查去重时，重送同一事件，核对回执未增加。
+- 启用 Issue 派单时，在专用测试项目核对 quick action、原讨论回帖和权限隔离。 [Issue 第一阶段验收清单](issue-phase1-acceptance.md#真实-gitlab-测试项目验收)
 - 验收 MCP 时，让 Agent 查询已知流水线，从任务的 `agent.stdout.log` 核对 `gitlab_get_pipeline` 和返回状态。在 `real-agent-worker-reply@*.service` 的日志核对 `save_note` 返回的回复 ID，确认它与任务回执和原讨论一致。发布站点需允许不同 MR 并行时，核对 `resources.worker_policy.max_workers` 至少为 2。
 - 验收 MCP 写入时，在获准的测试项目用自然语言 [指定操作和目标](agent-configuration.md#mcp)。核对 Worker 的工具结果、GitLab 目标对象和讨论中的任务回执。重送同一个 Webhook 事件后，检查对象和回帖均只有一份。
 - 记录切换前后版本、验证用的 MR 和回复 ID。确认历史回执可查后恢复日常接单。

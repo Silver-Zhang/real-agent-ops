@@ -27,6 +27,7 @@ MR_PAUSE_PATH = "/progress/mr/pause"
 MR_RESUME_PATH = "/progress/mr/resume"
 MR_RETRY_PATH = "/progress/mr/retry"
 MR_ACTIONS = {MR_STOP_PATH: "stop", MR_PAUSE_PATH: "pause", MR_RESUME_PATH: "resume", MR_RETRY_PATH: "retry"}
+PROGRESS_TARGETS = {MR_PROGRESS_PATH: "MergeRequest", "/progress/issue": "Issue"}
 
 
 def _valid_id(value):
@@ -55,8 +56,9 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - http.server naming
         path = self.path.split("?", 1)[0]
-        if path in MR_ACTIONS:
-            self._mr_progress(action=MR_ACTIONS[path])
+        base, _, action = path.rpartition("/")
+        if base in PROGRESS_TARGETS and action in MR_ACTIONS.values():
+            self._progress(PROGRESS_TARGETS[base], action=action)
             return
         if path != WEBHOOK_PATH:
             self._send_json(404, {"status": "not_found"})
@@ -88,20 +90,22 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             stats = self.server.store.stats()  # type: ignore[attr-defined]
             self._send_json(200, {"status": "ok", "queue": stats})
             return
-        if path == MR_PROGRESS_PATH:
-            self._mr_progress()
+        if path in PROGRESS_TARGETS:
+            self._progress(PROGRESS_TARGETS[path])
             return
         self._send_json(404, {"status": "not_found"})
 
     # -- helpers ----------------------------------------------------------
 
-    def _mr_progress(self, *, action=None):
+    def _progress(self, noteable_type, *, action=None):
         bridge = self.server.progress
         try:
             bridge.authorize(self.headers.get_all("Authorization", []),
                              self.server.config.source_allowed(self.client_address[0]))
             if action:
                 fields = self._read_action_request(action)
+                if noteable_type == "Issue":
+                    fields["noteable_type"] = noteable_type
                 result = bridge.act(action, **fields)
             else:
                 params = parse_qs(urlsplit(self.path).query, strict_parsing=True, keep_blank_values=True, max_num_fields=4)
@@ -122,7 +126,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 if not all(map(_valid_id, ids)):
                     raise ValueError("invalid MR locator")
                 project_id, iid = ids[:2]
-                result = bridge.read(project_id, iid, discussion_id, ids[2] if before is not None else None)
+                result = bridge.read(project_id, iid, discussion_id, ids[2] if before is not None else None,
+                                     noteable_type=noteable_type)
         except ProgressError as exc:
             if action:
                 self.close_connection = True
@@ -138,7 +143,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self._send_json(202 if action else 200, result, private=True)
 
     def _read_action_request(self, action):
-        if MR_ACTIONS.get(self.path) != action or self.headers.get_content_type() != "application/json":
+        if "?" in self.path or self.headers.get_content_type() != "application/json":
             raise ValueError("invalid task action")
         length = int(self.headers.get("Content-Length", "0"))
         if not 0 < length <= 512:

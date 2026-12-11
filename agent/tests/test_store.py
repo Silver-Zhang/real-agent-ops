@@ -56,6 +56,25 @@ class StoreTests(unittest.TestCase):
     def setUp(self):
         self.store = make_store()
 
+    def test_issue_publication_waits_for_receipt_without_consuming_another_worker_attempt(self):
+        for note in (1, 2):
+            enqueue(self.store, note_id=note, noteable_type="Issue", iid=7)
+        first = self.store.claim_next(1)
+        self.store.issue_publication_checkpoint(first.note_id, defer=True)
+        self.assertIsNone(self.store.claim_next(1))
+        args = (first.project_id, 7, 1, first.author_id)
+        for method, expected in ((self.store.request_stop, "cannot_stop"), (self.store.request_pause, "cannot_pause")):
+            self.assertEqual(method(*args, running_allowed=True, noteable_type="Issue"), expected)
+        self.store.issue_publication_checkpoint(1)
+        self.assertIsNone(self.store.claim_next(1, allow_prepared_delivery=False))
+        resumed = self.store.claim_next(1)
+        self.assertEqual((resumed.note_id, resumed.attempts, resumed.attempt_limit_reached), (1, 1, False))
+        self.store.begin_send(1, "confirmed MR", target="replied", result_json="{}")
+        self.store.complete_replied(1, 111, None)
+        self.store.issue_publication_checkpoint(1, defer=True)
+        self.assertEqual(self.store.get_task(1).state, "replied")
+        self.assertEqual(self.store.claim_next(1).note_id, 2)
+
     def test_deployment_canary_preserves_other_projects_in_queue(self):
         enqueue(self.store, note_id=1, project_id=98)
         enqueue(self.store, note_id=2, project_id=496)

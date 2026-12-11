@@ -14,7 +14,8 @@ module RealAgent
       ENV[URL_ENV].present? && ENV[KEY_FILE_ENV].present?
     end
 
-    def initialize
+    def initialize(noteable_type: 'MergeRequest')
+      @path = { 'MergeRequest' => PATH, 'Issue' => '/progress/issue' }.fetch(noteable_type)
       @origin = URI.parse(ENV.fetch(URL_ENV))
       validate_origin!
       @key = File.read(ENV.fetch(KEY_FILE_ENV), 130).strip
@@ -25,7 +26,7 @@ module RealAgent
 
     def progress(project_id, iid, discussion_id: nil, before_note_id: nil)
       query = { project_id: project_id, iid: iid, discussion_id: discussion_id, before_note_id: before_note_id }.compact
-      response = Gitlab::HTTP.get(endpoint(PATH), **options, query: query)
+      response = Gitlab::HTTP.get(endpoint(@path), **options, query: query)
       raise Unavailable unless response.code == 200
 
       data = Gitlab::Json.parse(response.body)
@@ -61,7 +62,7 @@ module RealAgent
 
     def change_task_state(action, outcomes, project_id, iid, note_id, actor_id, **extra)
       body = Gitlab::Json.dump(project_id: project_id, iid: iid, note_id: note_id, actor_id: actor_id, **extra)
-      response = Gitlab::HTTP.post(endpoint("#{PATH}/#{action}"), **options, body: body)
+      response = Gitlab::HTTP.post(endpoint("#{@path}/#{action}"), **options, body: body)
 
       case response.code
       when 202

@@ -4,6 +4,7 @@ import TimeAgoTooltip from '~/vue_shared/components/time_ago_tooltip.vue';
 
 const STAGES = {
   checking_mr: s__('RealAgent|Checking merge request'),
+  checking_issue: s__('RealAgent|Checking issue'),
   selecting_route: s__('RealAgent|Selecting execution settings'),
   preparing_worker: s__('RealAgent|Preparing workspace'),
   running_agent: s__('RealAgent|Running agent'),

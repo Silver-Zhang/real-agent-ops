@@ -29,6 +29,8 @@ Control 接收 GitLab 事件，检查项目和发起人，按评论 ID 登记任
 
 已合并或关闭的 MR 可以继续提问。Agent 使用 GitLab 工具查询，且不会检出旧源分支。仍打开的 MR 保留核验后的工作区，供后续改动和计算使用。
 
+Issue 评论任务共用任务库和 `tasks/jobs/note-<id>/`，使用 `channels/<项目>/issue-<iid>/` 交接请求、`workspaces/<项目>/issue-<iid>/home/` 保存原生会话。同号 MR 使用自己的 `mr-<iid>` 目录。Issue 只读任务沿用 Worker 单元的挂载占位目录，执行时无需 Git 检出或计算租约。
+
 需要发布改动时，用普通评论说明目标。Agent 在原讨论列出需要确认的文件、基线和目标。在同一讨论里确认后，平台校验发起人的权限、确认时的源分支和已冻结的补丁，再推送并回读远端 SHA。
 
 [部署与回退](deployment.md) · [日常运维](operations.md) · [项目接入](projects.md)

@@ -156,8 +156,8 @@ class ProgressTests(unittest.TestCase):
     def request_pause(self, **fields):
         return self.store.request_pause(**fields, running_allowed=True)
 
-    def request_resume(self, project_id, iid, note_id, actor_id):
-        return self.store.resume_paused(project_id, iid, note_id)
+    def request_resume(self, project_id, iid, note_id, actor_id, *, noteable_type="MergeRequest"):
+        return self.store.resume_paused(project_id, iid, note_id, noteable_type=noteable_type)
 
     def request(self, *, authorization=f"Bearer {BRIDGE_KEY}", url="/progress/mr?project_id=98&iid=893",
                 stop=None, action=None, identity=None):
@@ -195,6 +195,26 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual((task["note_id"], task["reply_note_id"]), (1, 501))
         self.assertEqual(task["events"][0]["stage"], "checking_mr")
         self.assertNotIn("private fixture", json.dumps(body))
+
+    def test_issue_panel_controls_only_its_own_notes_and_projects_safe_events(self):
+        enqueue(self.store, note_id=1, noteable_type="Issue")
+        enqueue(self.store, note_id=2)
+        root = "/progress/issue"
+        identity = {"project_id": 98, "iid": 893, "note_id": 1, "actor_id": 7}
+        self.assertEqual(self.request(url=f"{root}?project_id=98&iid=893", authorization="")[0], 401)
+        for action in ("pause", "resume", "stop", "retry"):
+            request = {**identity, "expected_attempt": 1} if action == "retry" else identity
+            self.assertEqual(self.request(action=f"/progress/mr/{action}", identity=request)[0], 404)
+            self.assertEqual(self.request(action=f"{root}/{action}", identity={**request, "note_id": 2})[0], 404)
+        self.assertEqual(self.request(action=f"{root}/pause", identity=identity)[2], {"status": "paused"})
+        self.assertEqual(self.request(action=f"{root}/resume", identity=identity)[2], {"status": "queued"})
+        self.assertEqual(self.store.claim_next(2).note_id, 1)
+        self.store.record_progress(1, "running_compute")
+        self.store.record_progress(1, "agent_message", message="Private source detail")
+        row, = self.request(url=f"{root}?project_id=98&iid=893")[2]["tasks"]
+        self.assertEqual(row["note_id"], 1)
+        self.assertEqual([event["stage"] for event in row["events"]], ["running_compute"])
+        self.assertEqual(self.request(action=f"{root}/stop", identity=identity)[2], {"status": "stopping"})
 
     def test_disabled_wrong_key_and_untrusted_source_provide_no_progress(self):
         self.assertEqual(self.request(authorization="")[0], 401)

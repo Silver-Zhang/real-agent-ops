@@ -22,7 +22,7 @@ from pathlib import Path
 from . import evidence, worker_objects
 from .agent_backend import IncompleteReply, backend_for, native_backend
 from .claude_backend import ClaudeCodeBackend
-from .deployment import SITE, SETTINGS, CONTROL_STATE, checked_worker_directory, mr_path
+from .deployment import SITE, SETTINGS, CONTROL_STATE, checked_worker_directory, worker_path
 from .executor import ExecutionArtifacts, ExecutionResult, ExecutionStatus
 from .local_docker import STANDARD_IMAGE
 from .local_runtime import _write_json
@@ -64,7 +64,7 @@ class SystemWorker:
         return self.control_path(key), source
 
     def control_path(self, key):
-        control = Path(CONTROL_STATE) / "channels" / mr_path(key)
+        control = Path(CONTROL_STATE) / "channels" / worker_path(key)
         for path in (control, *control.parents):
             info = path.lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
@@ -239,6 +239,7 @@ class WorkerExecutor:
         self.lease_lock = threading.Lock()
         self.lease_attempted = self.lease_acquired = False
         self.publication = None
+        self.issue_publication_modes = ()
         self.share_pending = False
         self.fallback_seed = False
         self.query_only = False
@@ -343,9 +344,11 @@ class WorkerExecutor:
         if kind == "publish":
             if not task or task.mode != "live":
                 return {"error": "GitLab publication is disabled for this task"}
-            if self.baseline.mr.source_project_id != task.project_id:
+            if self.baseline.mr.source_project_id != task.project_id and task.noteable_type != "Issue":
                 return {"error": "Publication currently supports same-project MRs"}
             mode = message.pop("mode", None)
+            if task.noteable_type == "Issue" and mode not in self.issue_publication_modes:
+                return {"error": "Publication mode is outside this Issue delegation"}
             try:
                 plan = Publication.parse(mode=mode, **message)
             except (PublicationRefused, TypeError) as exc:
@@ -465,9 +468,15 @@ class WorkerExecutor:
         context_data = json.loads(context.task.body)
         goal = context_data["current_goal"]
         if self.query_only:
-            return {"base": self.baseline.mr.head_sha, "goal": goal,
+            spec = {"base": self.baseline.mr.head_sha if self.baseline else None, "goal": goal,
                     "adapter": self.default_adapter, "initialize": False, "query_only": True,
-                    "previous_notes": context_data.get("previous_notes", [])}, "temporary"
+                    "previous_notes": context_data.get("previous_notes", [])}
+            if self.identity.noteable_type == "Issue":
+                spec.update(issue_context=context_data["issue_context"],
+                            continuation=context_data.get("discussion_session"))
+                if context_data.get("discussion_history_incomplete"):
+                    spec["discussion_history_incomplete"] = True
+            return spec, "temporary"
         predecessor = context_data.get("workspace_predecessor")
         state = control / "workspace.json" if control is not None else None
         rebuild_repo = context_data.get("workspace_reinitialized") == "repo"
@@ -594,6 +603,7 @@ class WorkerExecutor:
         if pending:
             path, pointer = pending
             _write_json(path, pointer)
+            self.pending_pointer = None
 
     def publish_seed(self, control, directory):
         with tempfile.TemporaryDirectory(dir=directory) as temporary:
@@ -612,12 +622,21 @@ class WorkerExecutor:
         task = context.task
         envelope = json.loads(task.body)
         workflow_name = envelope.get("workflow")
-        self.query_only = bool(workflow_name or envelope.get("query_only") or self.baseline.mr.closed)
         self.identity = WorkspaceIdentity(task.project_id, task.noteable_type, task.noteable_iid)
-        if self.identity.noteable_type != "MergeRequest":
-            return ExecutionResult(status=ExecutionStatus.FAILED, error="Worker currently supports MR workspaces")
-        self.key = f"{self.identity.project_id}-mr-{self.identity.iid}"
+        issue_task = self.identity.noteable_type == "Issue"
+        development = envelope.get("issue_development") if issue_task else None
+        if issue_task and (bool(self.baseline) != bool(development) or workflow_name or
+                           not isinstance(envelope.get("issue_context"), dict)):
+            return ExecutionResult(status=ExecutionStatus.FAILED, error="Issue Worker requires verified query context")
+        self.query_only = not development if issue_task else bool(workflow_name or envelope.get("query_only") or self.baseline.mr.closed)
+        self.key = self.identity.worker_key
         self.lease = f"note-{task.note_id}"
+        if development:
+            if development.get("binding"):
+                self.issue_publication_modes = ("source", "draft")
+            elif development["action"] == "issue_draft":
+                self.issue_publication_modes = ("draft",)
+            self.key += "-" + self.lease
         directory = self.jobs / self.lease
         try:
             if not self.query_only and self.source_profile != "default":
@@ -640,6 +659,8 @@ class WorkerExecutor:
             info = source.stat()
             self.source_identity = (info.st_dev, info.st_ino)
             spec, mode = self.policy(context, control)
+            if development:
+                spec.update(issue_context=envelope["issue_context"], issue_development=development)
             if workflow_name:
                 workflow = REGISTERED[workflow_name]
                 spec["workflow"] = workflow_name
@@ -654,13 +675,13 @@ class WorkerExecutor:
             spec["task_mode"] = task.mode
             if native:
                 spec["model"] = self.model
-                spec["gitlab_write"] = task.mode == "live"
+                spec["gitlab_write"] = task.mode == "live" and not issue_task
             if native and task.noteable_type == "MergeRequest":
                 spec["gitlab_context"] = {
                     "project_id": str(task.project_id), "merge_request_iid": task.noteable_iid,
                     "discussion_id": task.discussion_id, "note_id": task.note_id,
                 }
-            if self.repair_build:
+            if self.repair_build and not issue_task:
                 self.environment("ensure-build")
             self.initializing = spec["initialize"]
             self.advance = self.lease if "advance" in spec else None
@@ -698,7 +719,7 @@ class WorkerExecutor:
             elif not self.query_only and (self.initializing or "advance" in spec):
                 release_root = Path(__file__).resolve().parents[1] / "worker-root"
                 shared = source / ".git/objects/shared"
-                if ((self.initializing or shared.is_dir()) and isinstance(self.launcher, SystemWorker)
+                if ((self.initializing or shared.is_dir()) and isinstance(self.launcher, SystemWorker) and not development
                         and (release_root / "usr/bin/setfacl").is_file()
                         and source.stat().st_dev == self.baseline.repo.stat().st_dev):
                     spec["object_owner"] = os.getuid()
@@ -729,8 +750,9 @@ class WorkerExecutor:
             # visible inside only this slot and also checks SO_PEERCRED.
             if self.cancelled.is_set() or context.expired():
                 raise ValueError("Worker canceled before launch")
-            pointer = {"base": spec["base"], "note": task.note_id, "adapter": spec["adapter"],
-                       "baseline": self.baseline.mr.request_fields(), "source_profile": self.source_profile}
+            if not self.query_only:
+                pointer = {"base": spec["base"], "note": task.note_id, "adapter": spec["adapter"],
+                           "baseline": self.baseline.mr.request_fields(), "source_profile": self.source_profile}
             current = self.src.lstat()
             if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != self.source_identity:
                 raise ValueError("Worker repository was replaced before launch")
@@ -889,7 +911,7 @@ class WorkerExecutor:
             return ExecutionResult(status=ExecutionStatus.FAILED, error="Worker cleanup requires review",
                                    metadata={"cleanup_blocked": True, "cleanup_failures": cleanup, **route_metadata, **unit_diagnostic})
         return ExecutionResult(body=body, status=status, error=error, executor_session_id=session,
-                               artifacts=ExecutionArtifacts(commit_sha=spec["base"]),
+                               artifacts=ExecutionArtifacts(commit_sha=spec["base"] or ""),
                                metadata={"executor": "worker-cli", **route_metadata,
                                          "adapter": spec["adapter"], "workspace": self.key, "mode": mode,
                                          **({"provider_retries": self.provider_retry["count"]} if self.provider_retry else {}),

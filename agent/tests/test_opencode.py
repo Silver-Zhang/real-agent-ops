@@ -122,6 +122,18 @@ class PipelineFixture(WorkspaceTestCase):
 
 
 class BrokerTests(PipelineFixture):
+    def test_legacy_broker_rejects_issue_before_interpreting_a_baseline(self):
+        backend = self.broker(lambda *_: self.fail("legacy Issue must never start a Worker"))
+        backend.projects["98"]["allow_issue_tasks"] = True
+        request = self.request()
+        request["task"]["noteable_type"] = "Issue"
+        request["baseline"] = None
+        request["prior"] = {"discussion_notes": [], "workspace_note": None}
+        result = backend.execute(request)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["metadata"]["admission_reason"], "issue_executor_unavailable")
+        self.assertFalse(backend.directory(1).exists())
+
     def test_journal_exactly_once_and_scope(self):
         count = []
         class Engine:

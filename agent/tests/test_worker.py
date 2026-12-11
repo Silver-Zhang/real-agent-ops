@@ -197,9 +197,12 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.store.get_task(2002).state, STATE_SIMULATED)
 
     def test_issue_reply_uses_issue_endpoint(self):
+        self.ingress.config = make_config(executor_name="worker", allowed_projects=("98",), worker_settings={"projects": {
+            "98": {"path": "lab/sample", "allow_issue_tasks": True},
+        }})
         self.enqueue(2002, noteable_type="Issue", iid=512)
         worker = self.make_worker()
-        worker.process_one()
+        self.assertTrue(worker.process_one())
         self.assertIn("/projects/98/issues/512/discussions/", self.transport.requests[0]["url"])
 
     def test_dry_run_does_not_call_gitlab(self):

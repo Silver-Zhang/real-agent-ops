@@ -18,6 +18,10 @@ class ConfigError(RuntimeError):
     """Raised when the environment does not describe a usable configuration."""
 
 
+def issue_tasks_enabled(project: Mapping) -> bool:
+    return project.get("allow_issue_tasks") is True and project.get("merge_requests") is None
+
+
 def _get(env: Mapping[str, str], name: str, default: str = "") -> str:
     value = env.get(name)
     return default if value is None else value.strip()
@@ -273,13 +277,15 @@ class Config:
         return False
 
     def assignment_allowed(self, project_id: int, noteable_type: str, iid: int) -> bool:
-        if self.worker_settings is None:
-            return True
-        project = self.worker_settings["projects"].get(str(project_id), {})
-        if project.get("allow_developer_members") and noteable_type != "MergeRequest":
+        if noteable_type not in ("MergeRequest", "Issue"):
             return False
+        if self.worker_settings is None:
+            return noteable_type == "MergeRequest"
+        project = self.worker_settings["projects"].get(str(project_id), {})
         scope = project.get("merge_requests")
-        return scope is None or noteable_type == "MergeRequest" and iid in scope
+        if noteable_type == "Issue":
+            return self.executor_name == "worker" and issue_tasks_enabled(project)
+        return scope is None or iid in scope
 
     def developer_members(self, project_id: int) -> bool:
         projects = self.worker_settings["projects"] if self.worker_settings else {}

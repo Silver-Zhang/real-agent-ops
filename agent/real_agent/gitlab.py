@@ -23,6 +23,7 @@ Transport = Callable[[str, str, Mapping[str, str], bytes, float], tuple[int, byt
 DEVELOPER_ACCESS = 30  # GitLab API access_level for a Developer.
 MCP_PROTOCOL_VERSION = "2025-06-18"
 MCP_NOTE_MAX_LENGTH = 1024 * 1024
+ISSUE_RESPONSE_LIMIT = 2 * 1024 * 1024
 # GitLab 19.5.8 rejects quick actions in save_note before invoking the mutation.
 QUICK_ACTION = re.compile(r"^[^\S\n]*/\w", re.MULTILINE | re.ASCII)
 QUICK_ACTION_ERROR = "Validation error: Quick actions (commands starting with /) are not allowed in note body"
@@ -31,6 +32,18 @@ MCP_REPLY_REFUSALS = {
     "Validation error: body is invalid": "GitLab MCP rejected the reply body",
     "insufficient_granular_scope": "GitLab MCP credential lacks reply permission",
 }
+
+
+def public_issue_repository(project):
+    return project.get("visibility") == "public" and all(project.get(key) == "enabled" for key in
+        ("issues_access_level", "repository_access_level", "merge_requests_access_level"))
+
+
+def literal_quick_actions(body):
+    """Quote the entire Markdown block so nested fences cannot reactivate a GitLab command."""
+    if QUICK_ACTION.search(body):
+        return "\n".join(f"> {line}" if line else ">" for line in body.split("\n"))
+    return body
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -91,15 +104,28 @@ class GitLabAssignmentDenied(GitLabError):
     """The triggering user does not have the required access."""
 
 
+class GitLabIssueAssignmentDenied(GitLabAssignmentDenied):
+    """The project's current configuration excludes Issue tasks."""
+
+
 def urllib_transport(method: str, url: str, headers: Mapping[str, str],
-                     body: bytes, timeout: float) -> tuple[int, bytes]:
+                     body: bytes, timeout: float, *, max_response_bytes=None) -> tuple[int, bytes]:
+    def read(response):
+        if max_response_bytes is None:
+            return response.read()
+        raw = response.read(max_response_bytes + 1)
+        if len(raw) > max_response_bytes:
+            raise GitLabError("GitLab response exceeds the Issue context limit", status=413)
+        return raw
+
     request = urllib.request.Request(url, data=body if body else None,
                                      headers=dict(headers), method=method)
     try:
         with _OPENER.open(request, timeout=timeout) as response:
-            return response.status, response.read()
+            return response.status, read(response)
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read()
+        with exc:
+            return exc.code, read(exc)
     except (urllib.error.URLError, TimeoutError, ConnectionError):
         raise GitLabPreflightTransient("GitLab connection unavailable") from None
 
@@ -131,7 +157,7 @@ class GitLabClient:
         if timeout <= 0:
             raise TimeoutError("GitLab membership check deadline reached")
         url = f"{self.base_url.rstrip('/')}/api/v4/projects/{project_id}/members/all/{user_id}"
-        status, raw = self.transport("GET", url, {"PRIVATE-TOKEN": self.token}, b"", timeout)
+        status, raw = self.metadata_request("GET", url, {"PRIVATE-TOKEN": self.token}, b"", timeout)
         if status in (403, 404):
             return False
         if status in (429, 500, 502, 503, 504):
@@ -165,7 +191,7 @@ class GitLabClient:
             timeout = self.timeout if deadline is None else min(self.timeout, deadline - time.monotonic())
             if timeout <= 0:
                 raise TimeoutError("GitLab preflight deadline reached")
-            status, raw = self.transport("GET", self.base_url.rstrip("/") + "/api/v4" + path,
+            status, raw = self.metadata_request("GET", self.base_url.rstrip("/") + "/api/v4" + path,
                                          {"PRIVATE-TOKEN": self.token, "User-Agent": "real-agent/1.0"}, b"", timeout)
             if status in (429, 500, 502, 503, 504):
                 raise GitLabPreflightTransient("GitLab metadata temporarily unavailable", status=status)
@@ -280,12 +306,97 @@ class GitLabClient:
             raise GitLabError("discussion identity unconfirmed")
         return discussion["notes"]
 
+    def metadata_request(self, *args):
+        if self.transport is urllib_transport:
+            return urllib_transport(*args, max_response_bytes=ISSUE_RESPONSE_LIMIT)
+        status, raw = self.transport(*args)
+        if len(raw) > ISSUE_RESPONSE_LIMIT:
+            raise GitLabError("GitLab response exceeds the Issue context limit", status=413)
+        return status, raw
+
+    def _issue_get(self, project_id, path, expected, deadline):
+        if not self.token:
+            raise GitLabError("no GitLab token configured")
+        timeout = self.timeout if deadline is None else min(self.timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise TimeoutError("Issue context lookup deadline reached")
+        url = f"{self.base_url.rstrip('/')}/api/v4/projects/{project_id}{path}"
+        args = ("GET", url, {"PRIVATE-TOKEN": self.token}, b"", timeout)
+        status, raw = self.metadata_request(*args)
+        if status != 200:
+            raise GitLabError("Issue context unavailable", status=status)
+        result = json.loads(raw)
+        if not isinstance(result, expected):
+            raise GitLabError("invalid Issue context response")
+        return result
+
+    def _read_issue(self, project_id, iid, deadline):
+        issue = self._issue_get(project_id, f"/issues/{iid}", dict, deadline)
+        if issue.get("project_id") != project_id or issue.get("iid") != iid:
+            raise GitLabError("Issue identity mismatch")
+        return issue
+
+    def issue_state(self, project_id, iid):
+        return self._read_issue(project_id, iid, None).get("state")
+
+    def public_issue_source(self, pid, iid, source_project=None):
+        """Only material already readable without membership can be posted to an ordinary Issue."""
+        deadline = time.monotonic() + self.timeout
+        issue = self._read_issue(pid, iid, deadline)
+        project = self._issue_get(pid, "", dict, deadline)
+        if source_project and source_project != pid:
+            source = self._issue_get(source_project, "", dict, deadline)
+            if (source.get("id") != source_project or source.get("visibility") != "public"
+                    or source.get("repository_access_level") != "enabled"):
+                return False
+        return (issue.get("confidential") is False and project.get("id") == pid
+                and public_issue_repository(project))
+
+    def issue_context(self, project_id, iid, *, deadline):
+        """Return bounded, same-project context for an Issue reply."""
+        issue = self._read_issue(project_id, iid, deadline)
+        context = {
+            "issue": {"iid": iid, "title": str(issue.get("title") or "")[:512],
+                      "description": str(issue.get("description") or "")[:6000],
+                      "state": issue.get("state")},
+            "related_merge_requests": [],
+        }
+        project = self._issue_get(project_id, "", dict, deadline)
+        if project.get("id") != project_id:
+            raise GitLabError("Issue project identity mismatch")
+        if project.get("merge_requests_access_level") == "disabled":
+            context["related_merge_request_details"] = "Merge requests are disabled for this project."
+            return context
+        try:
+            links = self._issue_get(project_id, f"/issues/{iid}/related_merge_requests?per_page=8", list, deadline)
+        except GitLabError as exc:
+            if exc.status not in (403, 404, 413):
+                raise
+            context["related_merge_request_details"] = "GitLab did not provide the related merge requests."
+            return context
+        # Project feature settings do not establish repository access for every
+        # reader of an Issue reply. Pass only references to same-project MRs.
+        seen = set()
+        for mr in links[:8]:
+            if not isinstance(mr, dict) or mr.get("target_project_id") != project_id:
+                continue
+            number = mr.get("iid")
+            if type(number) is not int or number <= 0 or number in seen:
+                continue
+            seen.add(number)
+            context["related_merge_requests"].append({"reference": f"!{number}"})
+        if seen:
+            context["related_merge_request_details"] = "Only MR references are included due to visibility restrictions."
+        if len(links) >= 8:
+            context["related_merge_requests_may_be_truncated"] = True
+        return context
+
     def token_user_id(self) -> int:
         if not self.token:
             raise GitLabError("no GitLab token configured")
         headers = {"PRIVATE-TOKEN": self.token, "User-Agent": "real-agent/1.0"}
         url = self.base_url.rstrip("/") + "/api/v4/user"
-        status, raw = self.transport("GET", url, headers, b"", self.timeout)
+        status, raw = self.metadata_request("GET", url, headers, b"", self.timeout)
         if status != 200:
             raise GitLabError("delivery confirmation unavailable", status=status)
         try:

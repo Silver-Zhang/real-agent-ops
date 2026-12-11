@@ -105,6 +105,9 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn(DISCUSSION_B, self.transport.requests[0]["url"])
 
     def test_issue_comment_is_answered_on_the_issue(self):
+        self.server.ingress.config = make_config(executor_name="worker", allowed_projects=("98",), worker_settings={"projects": {
+            "98": {"path": "lab/sample", "allow_issue_tasks": True},
+        }})
         status, _ = self.post(note_payload(note_id=3003, noteable_type="Issue", iid=512,
                                            discussion_id=DISCUSSION_A))
         self.assertEqual(status, 200)

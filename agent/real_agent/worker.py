@@ -27,7 +27,7 @@ from .executor import (
     ExecutionStatus,
     SupportsCancel,
 )
-from .gitlab import GitLabClient, GitLabError, GitLabReplyRefused, QUICK_ACTION, reply_rejected
+from .gitlab import GitLabClient, GitLabError, GitLabReplyRefused, literal_quick_actions, reply_rejected
 from .publication import confirms_publication
 from .review_delivery import ReviewDelivery, review_summary
 from .store import STATE_SENDING, Store, Task
@@ -202,7 +202,7 @@ class Worker(threading.Thread):
         started = time.monotonic()
         try:
             if context.task.mode == "live":
-                self.store.record_progress(task.note_id, "checking_mr")
+                self.store.record_progress(task.note_id, "checking_issue" if task.noteable_type == "Issue" else "checking_mr")
             result = self.executor.execute(context)
         except ExecutorNeedsReview as exc:
             self._finish_failure(task, str(exc), target="needs_review")
@@ -231,6 +231,9 @@ class Worker(threading.Thread):
                                  retryable=True, uncertain=True)
             return
 
+        if result.metadata.get("issue_publication_pending"):
+            self.store.issue_publication_checkpoint(task.note_id, defer=True)
+            return
         elapsed_ms = int((time.monotonic() - started) * 1000)
         if result.metadata.get("pause_before_execution") is True:
             return True
@@ -279,11 +282,30 @@ class Worker(threading.Thread):
             else:
                 target = "needs_review"
                 body += "\n\n行内投递未完成。审查记录与已核实的 MR 提交不一致。"
+        if task.noteable_type == "Issue" and metadata.get("issue_development"):
+            if target == "replied":
+                receipt = metadata.get("publication") or {}
+                link = receipt.get("draft_mr")
+                if len(body) > 12000 and link:
+                    ending = f"\n\n交付 MR !{receipt['mr_iid']}，提交 {receipt['commit']}。 {link}"
+                    body = body[:max(0, 11998 - len(ending))] + "…" + ending
+                payload["issue_report"] = {"text": body[:12000],
+                                           "source_mr": metadata["issue_development"].get("source_mr"),
+                                           "source_project": metadata["issue_development"].get("source_project")}
+                notice = metadata.get("issue_delivery_notice") or (
+                    "已向上游交付 MR。" if metadata.get("publication") else "源码委托已完成。")
+                if metadata.get("issue_publication_refused"):
+                    target = "failed"
+                body = notice + "可读取仓库的成员可以在本讨论的 REAL Agent 侧栏查看定位与验证结果。"
+            else:
+                body = f"REAL Agent 源码委托 {task.note_id} 未完成。"
         footer = route_footer(metadata.get("task_route"))
         body = strip_route_footer(body, footer)
-        if self.reply_worker is not None and task.api_noteable == "merge_requests" and QUICK_ACTION.search(body):
-            # Block prefixes pass GitLab's raw-text check without changing fenced code.
-            body = "\n".join(f"> {line}" if line else ">" for line in body.split("\n"))
+        guard_quick_actions = task.noteable_type == "Issue" or (
+            self.reply_worker is not None and task.api_noteable == "merge_requests"
+        )
+        if guard_quick_actions:
+            body = literal_quick_actions(body)
         if footer:
             body += "\n\n" + footer
         if task.noteable_type == "MergeRequest" and verified and result.artifacts.commit_sha:
@@ -292,6 +314,8 @@ class Worker(threading.Thread):
         # identical answers in the same GitLab discussion after a lost receipt.
         run = f"-retry-{task.manual_retry_of}" if task.manual_retry_of is not None else ""
         outgoing = f"{body}\n\n<!-- real-agent:note-{task.note_id}{run} -->"
+        if payload and payload.get("issue_report"):
+            payload["issue_fallback"] = outgoing
         if isinstance(report, dict) and "review_delivery" not in payload:
             # Summary-only reviews also need their original-thread receipt after MR cleanup.
             payload["review_delivery"] = {"stage": "summary", "receipts": []}
@@ -302,6 +326,23 @@ class Worker(threading.Thread):
             self._send_prepared(self.store.get_task(task.note_id))
 
     def _send_prepared(self, task):
+        if task.noteable_type == "Issue":
+            result = json.loads(task.result_json or "{}")
+            if fallback := result.get("issue_fallback"):
+                outgoing = fallback
+                try:
+                    visible = self.gitlab.public_issue_source(task.project_id, task.noteable_iid,
+                                                              result["issue_report"].get("source_project"))
+                except (GitLabError, OSError, TimeoutError, ValueError):
+                    visible = False
+                if visible:
+                    text = result["issue_report"]["text"]
+                    text = literal_quick_actions(text)
+                    outgoing = text + "\n\n" + fallback
+                if outgoing != task.reply_body:
+                    if not self.store.project_issue_reply(task, outgoing):
+                        return
+                    task = replace(task, reply_body=outgoing)
         if _inline_pending(task):
             delivery = ReviewDelivery(self.store, self.gitlab, self.reply_worker, self.stop_event)
             task = delivery.prepare_summary(task)
@@ -403,9 +444,13 @@ class Worker(threading.Thread):
             save(task.note_id, error, result_json=result_json)
             return
         # Only publish reply text explicitly recovered and verified by the Worker.
+        preflight = "Issue 派单条件" if task.noteable_type == "Issue" else "MR 基线"
         reasons = {
-            "baseline_unavailable": "暂时无法核实 GitLab 上的 MR 基线。",
-            "preflight_timeout": "读取 GitLab MR 基线超时，尚未启动 Worker。",
+            "baseline_unavailable": f"暂时无法核实 GitLab 上的 {preflight}。",
+            "preflight_timeout": f"读取 GitLab {preflight}超时，尚未启动 Worker。",
+            "issue_context_unavailable": "暂时无法从 GitLab 核实 Issue 和关联 MR 的上下文。",
+            "issue_assignment_not_allowed": "项目当前的派单配置未开放 Issue。",
+            "issue_executor_unavailable": "当前执行后端未启用 Issue 任务。",
             "keep_pending": "计算结果尚未保存完成，原构建文件已保留，等待重试。",
             "backend_not_authorized": "所选执行后端未在本项目启用。",
             "baseline_changed": "MR 基线已变化，已保留原工作区。",

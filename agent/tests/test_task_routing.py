@@ -93,6 +93,17 @@ def chat_reply(decision):
 
 
 class TaskRoutingTests(unittest.TestCase):
+    def test_only_issue_development_selector_receives_the_owners_delivery_status(self):
+        choose = Mock(return_value=decision_for(action="issue_edit"))
+        router = TaskRouter(settings(), decide=choose)
+        route = router.select({"allow_issue_development": True}, "补一个测试", merge_request=False,
+                              has_issue_delivery=True)
+        self.assertEqual(route.action, "issue_edit")
+        self.assertIs(choose.call_args.args[1]["has_own_issue_delivery"], True)
+        choose.return_value = decision_for()
+        router.select({}, "Review the MR")
+        self.assertNotIn("has_own_issue_delivery", choose.call_args.args[1])
+
     def test_deepseek_gets_every_comment_and_can_change_one_field_without_phrase_matching(self):
         comments = ("@real-agent 这轮拿 Claude Code 搭 Flash，强度上到 high。",
                     "@real-agent 接着。刚才那套继续，只把脑力降一档。", "@real-agent 继续",
@@ -341,6 +352,30 @@ class TaskRoutingTests(unittest.TestCase):
 
 
 class BrokerRoutingTests(PipelineFixture):
+    def test_issue_write_and_text_command_are_rejected_before_worker_start(self):
+        factory = Mock()
+        broker = self.broker(factory, worker_workspace=True)
+        broker.projects["98"]["allow_issue_tasks"] = True
+        broker.gitlab = Mock()
+        for note, comment, decision, expected in (
+            (1, "Rename this Issue", decision_for(action="gitlab_write"), "无法修改 GitLab 内容"),
+            (2, "Use text-cli to summarize this Issue", decision_for(cli="text-cli"), "执行后端不支持 Issue 查询"),
+        ):
+            with self.subTest(comment=comment):
+                broker.task_router = TaskRouter(settings(), decide=Mock(return_value=decision))
+                request = self.request(note)
+                request["task"].update(noteable_type="Issue", body=comment)
+                request["baseline"] = None
+
+                result = broker.execute(request)
+
+                self.assertEqual(result["status"], "failed")
+                self.assertIn(expected, result["metadata"]["route_error"])
+                self.assertEqual(broker.execute(request), result)
+        self.assertFalse(broker.active_tasks)
+        broker.gitlab.issue_context.assert_not_called()
+        factory.assert_not_called()
+
     def test_explicit_claude_on_opencode_only_site_reports_unavailable_without_starting_worker(self):
         comment = "@real-agent 使用claude code，默认模型。xhigh强度。重新回答一遍"
         cfg = settings()

@@ -13,9 +13,10 @@ integration=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 git -C "$source_dir" apply --reverse --check "$integration/mr.patch"
 
 cd "$source_dir"
-install -D -m 0644 config/routes/merge_requests.rb "$context/rails/config/routes/merge_requests.rb"
-page=app/views/projects/merge_requests/_page.html.haml
-install -D -m 0644 "$page" "$context/rails/$page"
+for file in config/routes/{issues,merge_requests}.rb app/views/projects/merge_requests/_page.html.haml \
+        app/views/projects/work_items/{index,show}.html.haml; do
+    install -D -m 0644 "$file" "$context/rails/$file"
+done
 for directory in controllers services views; do
     cp -a "$integration/overlay/app/$directory/." "$context/rails/app/$directory/"
 done
