@@ -30,6 +30,9 @@ class WorkerHost:
     def task_budget(self, project):
         return self.tasks.task_budget(project)
 
+    def hub_publication_baseline(self, note_id):
+        return self.tasks.hub_publication_baseline(note_id)
+
     def fence(self, note_id):
         return self.tasks.fence(note_id)
 
@@ -63,7 +66,7 @@ class Supervisor(BaseManager):
 
 Supervisor.register("worker", WorkerHost, exposed=("execute", "fence", "request_stop", "request_pause",
                                                    "request_resume", "request_retry", "task_budget", "notify",
-                                                   "start_retention", "close"))
+                                                   "start_retention", "close", "hub_publication_baseline"))
 
 
 class ControlClient(ControlWorkerExecutor):

@@ -239,6 +239,18 @@ class TaskManager:
         with self.lock:
             return json.loads((self.directory(note_id) / "state.json").read_text())
 
+    def hub_publication_baseline(self, note_id):
+        if type(note_id) is not int or note_id < HUB_NOTE_ID_BASE:
+            raise ValueError("invalid Real Hub note id")
+        try:
+            journal = self.status(note_id)
+        except FileNotFoundError:
+            return None
+        request = journal.get("request") or {}
+        if journal.get("issue_publication_plan") and request.get("task", {}).get("noteable_type") == "Hub":
+            return request.get("baseline")
+        return None
+
     def logs(self, note_id, stream="stdout", offset=0):
         if stream not in ("stdout", "stderr") or type(offset) is not int or offset < 0:
             raise ValueError("invalid log cursor")

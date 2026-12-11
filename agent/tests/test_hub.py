@@ -8,17 +8,21 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 from real_agent.deployment import ENV_KEY, worker_path
+from real_agent.broker import TaskManager
+from real_agent.control_worker import ControlWorkerExecutor
 from real_agent.hub import Hub
 from real_agent.progress import MRProgress, ProgressError
 from real_agent.retention import Retention
 from real_agent.store import Store
 from real_agent.workspace import WorkspaceIdentity
+from real_agent.worker_host import Supervisor, WorkerHost
 
 
 class HubTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
-        self.store = Store(Path(directory) / "control.sqlite3")
+        self.store_path = Path(directory) / "control.sqlite3"
+        self.store = Store(self.store_path)
         self.projects = {"98": {"path": "lab/example", "allow_hub_tasks": True}}
         self.config = SimpleNamespace(executor_name="worker", worker_settings={"projects": self.projects},
                                       project_allowed=lambda path, pid: (path, pid) == ("lab/example", 98))
@@ -100,6 +104,28 @@ class HubTests(unittest.TestCase):
         [old] = next_page["conversations"]
         self.assertEqual(old["id"], turns[0]["conversation_id"])
         self.assertEqual(self.hub.read(1, old["id"])["conversation"]["id"], old["id"])
+
+    def test_supervisor_exposes_only_the_pinned_baseline_for_hub_publication_recovery(self):
+        note = self.hub.send(1, "owner", self.fields())["note_id"]
+        task = self.store.get_task(note)
+        identity = WorkspaceIdentity.from_key(task.workspace_key)
+        manager = TaskManager(self.store_path.parent / "broker", self.projects, Mock(), Mock(), task_store=self.store)
+        self.addCleanup(manager.close)
+        host = WorkerHost.__new__(WorkerHost)
+        host.tasks = manager
+        self.assertIn("hub_publication_baseline", Supervisor._registry["worker"][1])
+        consumer = ControlWorkerExecutor(host, projects=self.projects, gitlab=self.gitlab)
+        context = SimpleNamespace(task=task, deadline_monotonic=None)
+        self.assertIs(consumer.resolve_baseline(identity, context), self.gitlab.project_baseline.return_value)
+        pinned = {"project_id": 98, "iid": identity.iid, "source_project_id": 98,
+                  "source_branch": "main", "head_sha": "a" * 40, "target_branch": "main"}
+        directory = manager.directory(note)
+        directory.mkdir()
+        (directory / "state.json").write_text(json.dumps({"issue_publication_plan": {"mode": "draft"},
+            "request": {"baseline": pinned, "task": {"noteable_type": "Hub"}}}))
+        self.assertFalse((manager.jobs / directory.name).exists())
+        self.assertEqual(consumer.resolve_baseline(identity, context).head_sha, pinned["head_sha"])
+        self.gitlab.project_baseline.assert_called_once()
 
     def test_followup_waits_behind_the_active_turn_and_is_preserved_after_restart(self):
         first = self.hub.send(1, "owner", self.fields())

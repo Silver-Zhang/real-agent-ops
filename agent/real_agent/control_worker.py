@@ -98,14 +98,8 @@ class ControlWorkerExecutor:
         if identity.noteable_type == "Issue":
             return None
         if identity.noteable_type == "Hub":
-            try:
-                journal = self.manager.status(context.task.note_id)
-            except FileNotFoundError:
-                pass
-            else:
-                pinned = (journal.get("request") or {}).get("baseline")
-                if pinned and journal.get("issue_publication_plan"):
-                    return MergeRequestBaseline(**pinned)
+            if pinned := self.manager.hub_publication_baseline(context.task.note_id):
+                return MergeRequestBaseline(**pinned)
             return gitlab.project_baseline(identity, project["path"], deadline=deadline)
         if self.baseline_resolver is not None:
             return self.baseline_resolver(identity)
