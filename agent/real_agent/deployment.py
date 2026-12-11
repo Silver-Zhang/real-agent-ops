@@ -21,8 +21,8 @@ RUNTIME_ENVIRONMENTS = SETTINGS["RUNTIME_ENVIRONMENTS"]
 RUNTIME_SOCKET = SETTINGS["RUNTIME_SOCKET"]
 SLOT_ID = r"[1-9][0-9]{0,14}"
 ISSUE_SLOT = re.compile(rf"issue-({SLOT_ID})(?:-note-({SLOT_ID}))?")
-ENV_KEY = re.compile(rf"{SLOT_ID}-(?:mr-{SLOT_ID}|issue-{SLOT_ID}-note-{SLOT_ID})")
-WORKER_KEY = re.compile(rf"{SLOT_ID}-(?:mr-{SLOT_ID}|{ISSUE_SLOT.pattern})")
+ENV_KEY = re.compile(rf"{SLOT_ID}-(?:(?:mr|hub)-{SLOT_ID}|issue-{SLOT_ID}-note-{SLOT_ID})")
+WORKER_KEY = re.compile(rf"{SLOT_ID}-(?:(?:mr|hub)-{SLOT_ID}|{ISSUE_SLOT.pattern})")
 
 
 def worker_path(key):

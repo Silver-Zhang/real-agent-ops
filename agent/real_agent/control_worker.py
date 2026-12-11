@@ -89,12 +89,16 @@ class ControlWorkerExecutor:
         deadline = context.deadline_monotonic
         if identity.noteable_type == "Issue" and not issue_tasks_enabled(project):
             raise GitLabIssueAssignmentDenied("issue tasks are outside the project scope")
-        if developer_members and not gitlab.project_member_has_role(
+        if identity.noteable_type == "Hub" and project.get("allow_hub_tasks") is not True:
+            raise GitLabAssignmentDenied("Real Hub is outside the project scope")
+        if (developer_members or identity.noteable_type == "Hub") and not gitlab.project_member_has_role(
             identity.project_id, context.task.author_id, deadline=deadline
         ):
             raise GitLabAssignmentDenied("target project Developer access required")
         if identity.noteable_type == "Issue":
             return None
+        if identity.noteable_type == "Hub":
+            return gitlab.project_baseline(identity, project["path"], deadline=deadline)
         if self.baseline_resolver is not None:
             return self.baseline_resolver(identity)
         allow_forks = project.get("allow_forks", False)
@@ -241,7 +245,7 @@ def parse_settings(data, site):
                     if not any(item["reasoning_effort"] in model_efforts(backend, m) for m in candidates):
                         raise ConfigError(f"projects.{pid}.reasoning_effort is unsupported")
             if any(type(item.get(key, False)) is not bool
-                   for key in ("allow_forks", "allow_developer_members", "allow_issue_tasks", "allow_issue_development")):
+                   for key in ("allow_forks", "allow_developer_members", "allow_issue_tasks", "allow_issue_development", "allow_hub_tasks")):
                 raise ValueError
             if item.get("allow_issue_development") and not issue_tasks_enabled(item):
                 raise ValueError

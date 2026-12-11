@@ -568,6 +568,9 @@ class TaskManager:
                 and row.discussion_id == current.discussion_id and row.state == "replied"]
         if not sent:
             return []
+        if current.noteable_type == "Hub":
+            return [{"note_id": row.note_id, "goal": row.body[:4096], "response": row.reply_body[:4096]}
+                    for row in sent if row.reply_body]
         try:
             bodies = {item["id"]: item["body"] for item in self.gitlab.discussion(current, timeout=min(3, timeout))
                       if isinstance(item.get("body"), str)}
@@ -588,6 +591,13 @@ class TaskManager:
         identity = WorkspaceIdentity(task["project_id"], task["noteable_type"], task["noteable_iid"])
         project = self.projects[str(identity.project_id)]
         issue_task = identity.noteable_type == "Issue"
+        hub_task = identity.noteable_type == "Hub"
+        if hub_task:
+            registered = self.task_store.get_task(task["note_id"]) if self.task_store is not None else None
+            if (project.get("allow_hub_tasks") is not True or self.repo_cache is None or registered is None
+                    or registered.workspace_key != identity.key or registered.author_id != task["author_id"]
+                    or registered.discussion_id != task["discussion_id"] or registered.body != task["body"]):
+                raise ValueError("Real Hub task is outside the registered scope")
         if issue_task and self.repo_cache is None:
             return encode_result(ExecutionResult(status=ExecutionStatus.FAILED,
                 error="Issue queries require the repository-backed Worker broker",
@@ -602,7 +612,7 @@ class TaskManager:
                     metadata={"admission_reason": "issue_assignment_not_allowed"}))
             if request["baseline"] is not None or self.gitlab is None:
                 raise ValueError("invalid Issue broker request")
-        elif allowed_mrs is not None and identity.iid not in allowed_mrs:
+        elif not hub_task and allowed_mrs is not None and identity.iid not in allowed_mrs:
             raise ValueError("assignment outside registered project scope")
         profile = project.get("source_profile", "default") if self.repo_cache is not None else "default"
         if task["project_path"] != project["path"] or not isinstance(task["body"], str) or len(task["body"].encode()) > 100000:
@@ -692,7 +702,7 @@ class TaskManager:
                 )
                 if active.canceling.is_set():
                     raise RouteError("任务在分流期间已取消。")
-                authorization = (not issue_task and self.repo_cache is not None and self.task_store is not None
+                authorization = (identity.noteable_type == "MergeRequest" and self.repo_cache is not None and self.task_store is not None
                                  and self.gitlab is not None and task["mode"] == "live"
                                  and confirms_publication(task["body"], self.bot_username))
                 if route.action == "confirm_publication" and not authorization:
@@ -830,6 +840,9 @@ class TaskManager:
             if interrupted:
                 history.append(interrupted)
             envelope = {"previous_notes": history[-2:], "current_goal": task["body"], "discussion_session": session}
+            if hub_task:
+                envelope["hub_context"] = {"contact": registered.note_type, "project": task["project_path"],
+                                           "project_id": task["project_id"], "conversation_id": identity.iid}
             if query_only:
                 envelope["query_only"] = True
             if issue_task:

@@ -23,7 +23,8 @@ from typing import Any, Iterable
 
 from .progress_stream import activity_fields, public_context_usage, public_message, public_route
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
+HUB_NOTE_ID_BASE = 500_000_000_000_000
 
 STATE_QUEUED = "queued"
 STATE_RUNNING = "running"
@@ -210,6 +211,27 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks (state, note_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_workspace ON tasks (workspace_key, state);
 CREATE INDEX IF NOT EXISTS idx_tasks_history ON tasks (project_id, noteable_type, noteable_iid, finished_at DESC);
+
+CREATE TABLE IF NOT EXISTS hub_conversations (
+    id INTEGER PRIMARY KEY,
+    owner_id INTEGER NOT NULL,
+    project_id INTEGER NOT NULL,
+    contact TEXT NOT NULL,
+    title TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_hub_conversations_owner ON hub_conversations (owner_id, updated_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS hub_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL,
+    request_id TEXT NOT NULL,
+    conversation_id INTEGER NOT NULL REFERENCES hub_conversations(id),
+    request_sha256 TEXT NOT NULL,
+    UNIQUE (owner_id, request_id)
+);
 
 CREATE TABLE IF NOT EXISTS task_progress (
     note_id INTEGER PRIMARY KEY REFERENCES tasks(note_id) ON DELETE CASCADE,
@@ -442,23 +464,9 @@ class Store:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            cursor = conn.execute(
-                """
-                INSERT OR IGNORE INTO tasks (
-                    note_id, project_id, project_path, noteable_type, noteable_iid,
-                    discussion_id, author_id, author_username, note_type, body,
-                    state, attempts, mode, session_key, workspace_key, delivery_uuid,
-                    created_at, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?)
-                """,
-                (
-                    note_id, project_id, project_path, noteable_type, noteable_iid,
-                    discussion_id, author_id, author_username, note_type, body,
-                    STATE_QUEUED, mode, session_key, workspace_key, delivery_uuid,
-                    now, now,
-                ),
-            )
-            inserted = cursor.rowcount == 1
+            inserted = self.insert_queued(conn, note_id, project_id, project_path, noteable_type, noteable_iid,
+                                          discussion_id, author_id, author_username, note_type, body,
+                                          mode, session_key, workspace_key, delivery_uuid, now)
             conn.execute("COMMIT")
             return inserted
         except Exception:
@@ -466,6 +474,22 @@ class Store:
             raise
         finally:
             conn.close()
+
+    @staticmethod
+    def insert_queued(conn, note_id, project_id, project_path, noteable_type, noteable_iid,
+                      discussion_id, author_id, author_username, note_type, body,
+                      mode, session_key, workspace_key, delivery_uuid, now):
+        return conn.execute(
+            """INSERT OR IGNORE INTO tasks (
+                   note_id, project_id, project_path, noteable_type, noteable_iid,
+                   discussion_id, author_id, author_username, note_type, body,
+                   state, attempts, mode, session_key, workspace_key, delivery_uuid,
+                   created_at, updated_at
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?)""",
+            (note_id, project_id, project_path, noteable_type, noteable_iid, discussion_id,
+             author_id, author_username, note_type, body, STATE_QUEUED, mode, session_key,
+             workspace_key, delivery_uuid, now, now),
+        ).rowcount == 1
 
     def record_ignored(self, *, delivery_uuid: str | None, note_id: int | None,
                        project_path: str | None, reason: str) -> None:
@@ -1016,7 +1040,7 @@ class Store:
 
     def discussion_route(self, task):
         """Use the last actually started route in this discussion, including after cleanup."""
-        if task["noteable_type"] not in ("MergeRequest", "Issue") or not task["discussion_id"]:
+        if task["noteable_type"] not in ("MergeRequest", "Issue", "Hub") or not task["discussion_id"]:
             return None
         with closing(self._connect()) as conn:
             row = conn.execute(
@@ -1328,7 +1352,7 @@ class Store:
                         """INSERT INTO task_progress(note_id, events, messages)
                            SELECT note_id, '[]', json_array(json(:event)) FROM tasks
                            WHERE note_id=:note_id AND state='running' AND mode='live'
-                             AND noteable_type='MergeRequest'
+                             AND noteable_type IN ('MergeRequest','Hub')
                            ON CONFLICT(note_id) DO UPDATE SET
                                messages=json_insert(coalesce(messages,'[]'),'$[#]',json(:event))
                            WHERE coalesce(json_array_length(messages),0)<:limit
@@ -1344,7 +1368,7 @@ class Store:
                     """INSERT INTO task_progress(note_id, events)
                        SELECT note_id, json_array(json(:event)) FROM tasks
                        WHERE note_id=:note_id AND state='running' AND mode='live'
-                         AND noteable_type IN ('MergeRequest','Issue')
+                         AND noteable_type IN ('MergeRequest','Issue','Hub')
                        ON CONFLICT(note_id) DO UPDATE SET events=json_insert(
                            CASE WHEN json_array_length(events)>=:limit THEN json_remove(events,'$[0]')
                                 ELSE events END, '$[#]', json(:event))
@@ -1360,7 +1384,7 @@ class Store:
             conn.execute(
                 """INSERT INTO task_progress(note_id, events, execution_route)
                    SELECT note_id, '[]', ? FROM tasks
-                   WHERE note_id=? AND state='running' AND mode='live' AND noteable_type IN ('MergeRequest','Issue')
+                   WHERE note_id=? AND state='running' AND mode='live' AND noteable_type IN ('MergeRequest','Issue','Hub')
                    ON CONFLICT(note_id) DO UPDATE SET execution_route=excluded.execution_route, context_usage=NULL""",
                 (payload, note_id),
             )
@@ -1369,7 +1393,7 @@ class Store:
                 """UPDATE task_progress SET context_usage=?
                    WHERE note_id=? AND execution_route IS NOT NULL
                    AND EXISTS (SELECT 1 FROM tasks t WHERE t.note_id=task_progress.note_id
-                               AND t.state='running' AND t.mode='live' AND t.noteable_type IN ('MergeRequest','Issue'))""",
+                               AND t.state='running' AND t.mode='live' AND t.noteable_type IN ('MergeRequest','Issue','Hub'))""",
                 (payload, note_id),
             )
 
@@ -1456,7 +1480,7 @@ class Store:
                     event = json.loads(encoded)
                     if fields := validator(event):
                         supplemental_events.append({"stage": stage, "at": event["at"], **fields})
-            for event in messages if noteable_type == "MergeRequest" else ():
+            for event in messages if noteable_type in ("MergeRequest", "Hub") else ():
                 if message := public_message(event.get("message")):
                     supplemental_events.append({"stage": "agent_message", "at": event["at"], "message": message})
             if supplemental_events:

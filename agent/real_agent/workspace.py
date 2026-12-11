@@ -51,7 +51,7 @@ from .store import Store, WorkspaceRecord
 LOGGER = logging.getLogger(__name__)
 GIT_TIMEOUTS = SITE["resources"]["git"]
 
-NOTEABLE_TYPES = ("MergeRequest", "Issue")
+NOTEABLE_TYPES = ("MergeRequest", "Issue", "Hub")
 
 #: Refuse to treat anything above this many levels as a workspace root.
 _MIN_ROOT_DEPTH = 2
@@ -142,7 +142,7 @@ class WorkspaceIdentity:
 
     @property
     def worker_key(self) -> str:
-        kind = "mr" if self.noteable_type == "MergeRequest" else "issue"
+        kind = "mr" if self.noteable_type == "MergeRequest" else self.noteable_type.lower()
         return f"{self.project_id}-{kind}-{self.iid}"
 
     @property
@@ -155,12 +155,11 @@ class WorkspaceIdentity:
         """
         if self.noteable_type == "MergeRequest":
             return str(self.iid)
-        return f"issue-{self.iid}"
+        return f"{self.noteable_type.lower()}-{self.iid}"
 
     @property
     def branch(self) -> str:
-        return f"agent/mr-{self.iid}" if self.noteable_type == "MergeRequest" \
-            else f"agent/issue-{self.iid}"
+        return f"agent/{self.worker_key.split('-', 1)[1]}"
 
     @classmethod
     def from_key(cls, key: str) -> "WorkspaceIdentity":

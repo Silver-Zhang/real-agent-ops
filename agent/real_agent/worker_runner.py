@@ -107,8 +107,13 @@ def run_cli(spec, deadline, recovery=None):
     session = prior_session
     history = spec.get("previous_notes") or []
     context = {key: spec[key] for key in ("gitlab_context", "merge_request", "workspace_update", "issue_context",
-                                        "discussion_history_incomplete", "routing_catalog")
+                                        "discussion_history_incomplete", "routing_catalog", "hub_context")
                if key in spec}
+    if "hub_context" in spec:
+        context["hub_instructions"] = (
+            "This is a private Real Hub project conversation. Follow the user's goal in the verified checkout. "
+            "Use source and compute tools as needed, and read GitLab evidence only for the authorized project. "
+            "Report actual results and unfinished work. Do not copy private conversation material into project content.")
     launch_options = {}
     development = spec.get("issue_development")
     if development:

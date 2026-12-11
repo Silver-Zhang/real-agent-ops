@@ -58,6 +58,21 @@ module RealAgent
       change_task_state('retry', %w[queued], project_id, iid, note_id, actor_id, expected_attempt: expected_attempt)
     end
 
+    def hub(operation, user, fields)
+      body = Gitlab::Json.dump(operation: operation, actor_id: user.id, username: user.username, fields: fields)
+      response = Gitlab::HTTP.post(endpoint('/progress/hub'), **options, body: body)
+      unless [200, 202, 400, 404, 409].include?(response.code)
+        raise Unavailable
+      end
+
+      data = Gitlab::Json.parse(response.body)
+      raise Unavailable unless data.is_a?(Hash)
+
+      [data, response.code]
+    rescue JSON::ParserError, Gitlab::HTTP::Error, *Gitlab::HTTP::HTTP_ERRORS
+      raise Unavailable
+    end
+
     private
 
     def change_task_state(action, outcomes, project_id, iid, note_id, actor_id, **extra)

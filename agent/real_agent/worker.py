@@ -326,6 +326,9 @@ class Worker(threading.Thread):
             self._send_prepared(self.store.get_task(task.note_id))
 
     def _send_prepared(self, task):
+        if task.noteable_type == "Hub":
+            self._save_hub_reply(task)
+            return
         if task.noteable_type == "Issue":
             result = json.loads(task.result_json or "{}")
             if fallback := result.get("issue_fallback"):
@@ -369,6 +372,9 @@ class Worker(threading.Thread):
 
     def reconcile_deliveries(self):
         for task in self.store.pending_deliveries():
+            if task.noteable_type == "Hub":
+                self._save_hub_reply(task, reconciled=True)
+                continue
             if _inline_pending(task):
                 if self.store.claim_review_delivery(task.note_id):
                     self._send_prepared(self.store.get_task(task.note_id))
@@ -383,6 +389,10 @@ class Worker(threading.Thread):
                 self.store.complete_replied(task.note_id, receipt, session, reconciled=True)
             elif task.send_rejected and self.store.claim_refused_delivery(task.note_id):
                 self._send_prepared(self.store.get_task(task.note_id))
+
+    def _save_hub_reply(self, task, *, reconciled=False):
+        session = json.loads(task.result_json or "{}").get("executor_session_id")
+        self.store.complete_replied(task.note_id, task.note_id, session, reconciled=reconciled)
 
     def _prepare_workspace(self, task: Task):
         """Open (or create) the checkout this task will work in.

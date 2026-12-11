@@ -14,6 +14,8 @@ import json
 with open("/control/request.json") as request:
     spec = json.load(request)
 mode = "issue-development" if isinstance(spec.get("issue_development"), dict) else "workspace"
+if isinstance(spec.get("hub_context"), dict):
+    mode = "hub"
 if spec.get("query_only") is True:
     mode = "issue" if isinstance(spec.get("issue_context"), dict) else "query"
 print(mode, "live" if spec.get("task_mode") == "live" else "dry-run", sep=":")
@@ -34,7 +36,7 @@ exec /usr/bin/unshare --mount --pid --fork --kill-child --propagation private /b
         done
         cd /workspace
     fi
-    if { [ "$4" = dry-run ] || [ "$3" = issue-development ]; } && [ -n "${CREDENTIALS_DIRECTORY:-}" ]; then
+    if { [ "$4" = dry-run ] || [ "$3" = issue-development ] || [ "$3" = hub ]; } && [ -n "${CREDENTIALS_DIRECTORY:-}" ]; then
         # Mask live GitLab credentials in this private namespace before the
         # Runner or any agent code starts. A missing read-only token leaves
         # the MCP path as a non-regular file, which both backends ignore.
@@ -42,7 +44,7 @@ exec /usr/bin/unshare --mount --pid --fork --kill-child --propagation private /b
         if [ -e "$credentials/gitlab-api-header" ]; then
             /usr/bin/mount --bind /dev/null "$credentials/gitlab-api-header"
         fi
-        if [ "$3" = issue-development ] && [ -e "$credentials/gitlab-mcp-dry-run-token" ]; then
+        if { [ "$3" = issue-development ] || [ "$3" = hub ]; } && [ -e "$credentials/gitlab-mcp-dry-run-token" ]; then
             /usr/bin/mount --bind /dev/null "$credentials/gitlab-mcp-dry-run-token"
         fi
         if [ -e "$credentials/gitlab-mcp-token" ]; then

@@ -13,7 +13,9 @@ integration=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 git -C "$source_dir" apply --reverse --check "$integration/mr.patch"
 
 cd "$source_dir"
-for file in config/routes/{issues,merge_requests}.rb app/views/projects/merge_requests/_page.html.haml \
+for file in config/routes.rb config/routes/{issues,merge_requests}.rb \
+        lib/sidebars/{projects,your_work}/panel.rb lib/sidebars/real_hub_menu.rb \
+        app/views/projects/merge_requests/_page.html.haml \
         app/views/projects/work_items/{index,show}.html.haml; do
     install -D -m 0644 "$file" "$context/rails/$file"
 done

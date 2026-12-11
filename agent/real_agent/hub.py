@@ -1,0 +1,158 @@
+"""Personal project conversations on the Control queue."""
+
+from contextlib import closing
+import hashlib
+import json
+import time
+from uuid import UUID
+
+from .gitlab import GitLabError
+from .progress import ProgressError
+from .store import HUB_NOTE_ID_BASE, utc_now
+
+
+HUB = "Hub"
+CONTACTS = ("hub", "sub", "agent")
+
+
+def valid_id(value):
+    return type(value) is int and 0 < value < 2**53
+
+
+def discussion_id(conversation_id):
+    return f"{conversation_id:040x}"
+
+
+def project_for(config, project_id):
+    projects = (config.worker_settings or {}).get("projects", {})
+    project = projects.get(str(project_id), {})
+    path = project.get("path")
+    if (config.executor_name != "worker" or project.get("allow_hub_tasks") is not True
+            or not path or not config.project_allowed(path, project_id)):
+        raise ProgressError(404, "not_found")
+    return project
+
+
+class Hub:
+    def __init__(self, store, config, gitlab, progress):
+        self.store, self.config, self.gitlab, self.progress = store, config, gitlab, progress
+
+    def project(self, actor_id, project_id, *, deadline=None):
+        project = project_for(self.config, project_id)
+        if self.gitlab is None:
+            raise ProgressError(503, "hub_unavailable")
+        try:
+            allowed = self.gitlab.project_member_has_role(project_id, actor_id, deadline=deadline or time.monotonic() + 3)
+        except (GitLabError, OSError, TimeoutError) as exc:
+            raise ProgressError(503, "membership_unavailable") from exc
+        if not allowed:
+            raise ProgressError(404, "not_found")
+        return project
+
+    def owned(self, actor_id, conversation_id):
+        if not valid_id(conversation_id):
+            raise ProgressError(400, "invalid_conversation")
+        with closing(self.store._connect()) as conn:
+            row = conn.execute("SELECT * FROM hub_conversations WHERE owner_id=? AND id=?",
+                               (actor_id, conversation_id)).fetchone()
+        if row is None:
+            raise ProgressError(404, "not_found")
+        return dict(row)
+
+    def list(self, actor_id, project_id=None):
+        deadline = time.monotonic() + 3
+        projects = []
+        keys = (str(project_id),) if project_id is not None else (self.config.worker_settings or {}).get("projects", {})
+        for key in keys:
+            pid = int(key)
+            try:
+                project = self.project(actor_id, pid, deadline=deadline)
+            except ProgressError as exc:
+                if project_id is not None or exc.status != 404:
+                    raise
+            else:
+                projects.append({"id": pid, "path": project["path"]})
+        with closing(self.store._connect()) as conn:
+            attached = conn.execute("""SELECT id, project_id, contact, title, updated_at FROM hub_conversations
+                WHERE owner_id=? AND project_id IN (SELECT value FROM json_each(?))
+                ORDER BY updated_at DESC, id DESC LIMIT 50""",
+                (actor_id, json.dumps([project["id"] for project in projects]))).fetchall()
+        return {"projects": projects, "conversations": [dict(row) for row in attached]}
+
+    def send(self, actor_id, username, fields):
+        if not isinstance(fields, dict) or fields.keys() != {"project_id", "conversation_id", "contact", "body", "request_id"}:
+            raise ProgressError(400, "invalid_request")
+        pid, conversation_id = fields["project_id"], fields["conversation_id"]
+        contact, body, request_id = fields["contact"], fields["body"], fields["request_id"]
+        if not valid_id(pid) or contact not in CONTACTS or not isinstance(body, str) or not body.strip():
+            raise ProgressError(400, "invalid_message")
+        if len(body.encode()) > 24_000 or not isinstance(request_id, str) or len(request_id) != 36:
+            raise ProgressError(400, "invalid_message")
+        try:
+            if str(UUID(request_id)) != request_id:
+                raise ValueError
+        except ValueError as exc:
+            raise ProgressError(400, "invalid_request_id") from exc
+        project = self.project(actor_id, pid)
+        if conversation_id is not None:
+            conversation = self.owned(actor_id, conversation_id)
+            if conversation["project_id"] != pid or conversation["contact"] != contact:
+                raise ProgressError(404, "not_found")
+        digest = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+        now = utc_now()
+        with closing(self.store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            previous = conn.execute("SELECT * FROM hub_requests WHERE owner_id=? AND request_id=?",
+                                    (actor_id, request_id)).fetchone()
+            if previous is not None:
+                if previous["request_sha256"] != digest:
+                    raise ProgressError(409, "request_already_used")
+                return {"conversation_id": previous["conversation_id"], "note_id": HUB_NOTE_ID_BASE + previous["id"]}
+            if conversation_id is None:
+                title = " ".join(body.split())[:100]
+                conversation_id = conn.execute("""INSERT INTO hub_conversations
+                    (owner_id, project_id, contact, title, created_at, updated_at) VALUES (?,?,?,?,?,?)""",
+                    (actor_id, pid, contact, title, now, now)).lastrowid
+            request = conn.execute("""INSERT INTO hub_requests (owner_id, request_id, conversation_id, request_sha256)
+                VALUES (?,?,?,?)""", (actor_id, request_id, conversation_id, digest))
+            note = HUB_NOTE_ID_BASE + request.lastrowid
+            discussion = discussion_id(conversation_id)
+            scope = f"{pid}:{HUB}:{conversation_id}"
+            inserted = self.store.insert_queued(conn, note, pid, project["path"], HUB, conversation_id, discussion,
+                                                actor_id, username, contact, body, "live", f"{scope}:{discussion}",
+                                                scope, None, now)
+            if note >= 10**15 or not inserted:
+                raise ProgressError(503, "hub_unavailable")
+            conn.execute("UPDATE hub_conversations SET updated_at=? WHERE id=?", (now, conversation_id))
+        return {"conversation_id": conversation_id, "note_id": note}
+
+    def read(self, actor_id, conversation_id, *, before=None):
+        conversation = self.owned(actor_id, conversation_id)
+        pid = conversation["project_id"]
+        project = self.project(actor_id, pid)
+        result = self.progress.read(pid, conversation_id, discussion_id(conversation_id), before, noteable_type=HUB)
+        result["conversation"] = {**conversation, "project_path": project["path"]}
+        for turn in result["tasks"]:
+            task = self.store.get_task(turn["note_id"])
+            if task is None or task.author_id != actor_id:
+                raise ProgressError(404, "not_found")
+            turn.update(message=task.body, reply=task.reply_body)
+        return result
+
+    def act(self, actor_id, fields):
+        if not isinstance(fields, dict):
+            raise ProgressError(400, "invalid_action")
+        action = fields.get("action")
+        if action not in self.progress.actions:
+            raise ProgressError(400, "invalid_action")
+        expected = {"action", "conversation_id", "note_id"}
+        if action == "retry":
+            expected.add("expected_attempt")
+        if fields.keys() != expected or not all(valid_id(fields[key]) for key in expected - {"action"}):
+            raise ProgressError(400, "invalid_action")
+        conversation = self.owned(actor_id, fields["conversation_id"])
+        pid = conversation["project_id"]
+        self.project(actor_id, pid)
+        attempt = {"expected_attempt": fields["expected_attempt"]} if action == "retry" else {}
+        return self.progress.act(action, project_id=pid, iid=conversation["id"], note_id=fields["note_id"],
+                                 actor_id=actor_id, noteable_type=HUB, **attempt)

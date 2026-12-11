@@ -22,7 +22,7 @@ from .config import Config
 from .events import PayloadError, parse_note_event, quick_note_id
 from .gitlab import GitLabClient, GitLabError
 from .mentions import mentions
-from .store import Store
+from .store import HUB_NOTE_ID_BASE, Store
 
 LOGGER = logging.getLogger(__name__)
 
@@ -107,6 +107,9 @@ class Ingress:
         except PayloadError as exc:
             return self._ignore(delivery_uuid, note_id, project_path,
                                 f"unusable_payload:{exc}"[:120])
+
+        if event.note_id >= HUB_NOTE_ID_BASE:
+            return self._ignore(delivery_uuid, event.note_id, event.project_path, "invalid_note_id")
 
         if event.system:
             return self._ignore(delivery_uuid, event.note_id, event.project_path,

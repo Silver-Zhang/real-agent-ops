@@ -348,6 +348,8 @@ class WorkerExecutor:
             if self.baseline.mr.source_project_id != task.project_id and task.noteable_type != "Issue":
                 return {"error": "Publication currently supports same-project MRs"}
             mode = message.pop("mode", None)
+            if task.noteable_type == "Hub":
+                return {"error": "This Real Hub task has no remote publication grant"}
             if task.noteable_type == "Issue" and mode not in self.issue_publication_modes:
                 return {"error": "Publication mode is outside this Issue delegation"}
             try:
@@ -677,7 +679,9 @@ class WorkerExecutor:
             spec["task_mode"] = task.mode
             if native:
                 spec["model"] = self.model
-                spec["gitlab_write"] = task.mode == "live" and not issue_task
+                spec["gitlab_write"] = task.mode == "live" and task.noteable_type == "MergeRequest"
+            if task.noteable_type == "Hub":
+                spec["hub_context"] = envelope["hub_context"]
             if native and task.noteable_type == "MergeRequest":
                 spec["gitlab_context"] = {
                     "project_id": str(task.project_id), "merge_request_iid": task.noteable_iid,

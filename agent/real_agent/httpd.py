@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from .config import Config
+from .hub import Hub
 from .ingress import Ingress
 from .progress import MRProgress, ProgressError
 from .store import Store
@@ -21,6 +22,7 @@ LOGGER = logging.getLogger(__name__)
 
 WEBHOOK_PATH = "/webhook/gitlab"
 HEALTH_PATH = "/healthz"
+HUB_PATH = "/progress/hub"
 MR_PROGRESS_PATH = "/progress/mr"
 MR_STOP_PATH = "/progress/mr/stop"
 MR_PAUSE_PATH = "/progress/mr/pause"
@@ -46,6 +48,7 @@ class AgentHTTPServer(ThreadingHTTPServer):
         self.config = config
         self.progress = MRProgress(store, config.progress_key, config.bot_username, request_stop=request_stop,
                                    request_pause=request_pause, request_resume=request_resume, request_retry=request_retry)
+        self.hub = Hub(store, config, getattr(ingress, "gitlab", None), self.progress)
 
 
 class AgentRequestHandler(BaseHTTPRequestHandler):
@@ -56,6 +59,9 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - http.server naming
         path = self.path.split("?", 1)[0]
+        if path == HUB_PATH:
+            self._hub()
+            return
         base, _, action = path.rpartition("/")
         if base in PROGRESS_TARGETS and action in MR_ACTIONS.values():
             self._progress(PROGRESS_TARGETS[base], action=action)
@@ -96,6 +102,46 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"status": "not_found"})
 
     # -- helpers ----------------------------------------------------------
+
+    def _hub(self):
+        try:
+            self.server.progress.authorize(self.headers.get_all("Authorization", []),
+                                           self.server.config.source_allowed(self.client_address[0]))
+            length = int(self.headers.get("Content-Length", "0"))
+            if self.path != HUB_PATH or self.headers.get_content_type() != "application/json" or not 0 < length <= 32_768:
+                raise ValueError("invalid hub request")
+            request = json.loads(self.rfile.read(length))
+            if not isinstance(request, dict) or request.keys() != {"operation", "actor_id", "username", "fields"}:
+                raise ValueError("invalid hub request")
+            operation, actor, username, fields = (request[k] for k in ("operation", "actor_id", "username", "fields"))
+            if not _valid_id(actor) or not isinstance(username, str) or not re.fullmatch(r"[\w.-]{1,255}", username, re.ASCII):
+                raise ValueError("invalid actor")
+            if not isinstance(fields, dict):
+                raise ValueError("invalid fields")
+            hub = self.server.hub
+            if operation == "list" and (not fields or fields.keys() == {"project_id"} and _valid_id(fields["project_id"])):
+                result = hub.list(actor, fields.get("project_id"))
+            elif (operation == "read" and fields.keys() in ({"conversation_id"}, {"conversation_id", "before"})
+                  and all(map(_valid_id, fields.values()))):
+                result = hub.read(actor, fields["conversation_id"], before=fields.get("before"))
+            elif operation == "send":
+                result = hub.send(actor, username, fields)
+            elif operation == "act":
+                result = hub.act(actor, fields)
+            else:
+                raise ValueError("invalid operation")
+        except ProgressError as exc:
+            self.close_connection = True
+            self._send_json(exc.status, {"status": str(exc)}, private=True)
+        except (TypeError, ValueError):
+            self.close_connection = True
+            self._send_json(400, {"status": "invalid_request"}, private=True)
+        except Exception:
+            LOGGER.exception("Real Hub bridge request failed")
+            self.close_connection = True
+            self._send_json(503, {"status": "hub_unavailable"}, private=True)
+        else:
+            self._send_json(202 if operation in ("send", "act") else 200, result, private=True)
 
     def _progress(self, noteable_type, *, action=None):
         bridge = self.server.progress

@@ -336,6 +336,21 @@ class GitLabClient:
             raise GitLabError("Issue identity mismatch")
         return issue
 
+    def project_baseline(self, identity, project_path, *, deadline=None):
+        from .workspace import MergeRequestBaseline
+
+        project_id = identity.project_id
+        info = self._issue_get(project_id, "", dict, deadline)
+        branch = info.get("default_branch")
+        if (info.get("id") != project_id or info.get("path_with_namespace") != project_path
+                or info.get("repository_access_level") not in ("private", "enabled")
+                or not isinstance(branch, str) or not branch):
+            raise GitLabError("project default branch unavailable or not authorized")
+        head = self._issue_get(project_id, "/repository/branches/" + urllib.parse.quote(branch, safe=""), dict, deadline)
+        if head.get("name") != branch:
+            raise GitLabError("project branch identity mismatch")
+        return MergeRequestBaseline(project_id, identity.iid, project_id, branch, head["commit"]["id"], branch)
+
     def issue_state(self, project_id, iid):
         return self._read_issue(project_id, iid, None).get("state")
 

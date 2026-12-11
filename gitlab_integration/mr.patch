@@ -246,3 +246,23 @@ index 3869300b..c27790e9 100644
      get '/designs(/*vueroute)', to: 'issues#designs', as: :designs, format: false
      get '/:incident_tab',
        action: :show,
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -122,2 +122,5 @@
+       scope path: '-' do
++        get 'real-hub', to: 'real_hub#show', as: :real_hub
++        post 'real-hub/exchange', to: 'real_hub#exchange', as: :real_hub_exchange, defaults: { format: :json }
++
+         # sandbox
+--- a/lib/sidebars/your_work/panel.rb
++++ b/lib/sidebars/your_work/panel.rb
+@@ -26,2 +26,3 @@
+         add_menu(Sidebars::YourWork::Menus::HomepageMenu.new(context))
++        add_menu(Sidebars::RealHubMenu.new(context))
+         add_menu(Sidebars::YourWork::Menus::ProjectsMenu.new(context))
+--- a/lib/sidebars/projects/panel.rb
++++ b/lib/sidebars/projects/panel.rb
+@@ -21,2 +21,3 @@
+         add_menu(Sidebars::Projects::Menus::ProjectInformationMenu.new(context))
++        add_menu(Sidebars::RealHubMenu.new(context))
+         add_menu(Sidebars::Projects::Menus::RepositoryMenu.new(context))
