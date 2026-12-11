@@ -253,9 +253,8 @@ def fork_destination(client, task, project, development, deadline, *, pending_sh
         project_id = int(path.removeprefix("/projects/"))
         return client._issue_get(project_id, "", dict, deadline)
     _, remote = client._fork_source(get, fork, pid)
-    verified = client._issue_get(pid, "/repository/branches/" + quote(branch, safe=""), dict, deadline)
-    if verified.get("name") != branch or verified.get("commit", {}).get("id") != development["target_sha"]:
-        raise PublicationRefused("目标分支已前移，请基于新提交重新核对。")
+    if task.get("noteable_type") != "Hub" or not pending_sha:
+        verify_target_sha(client, pid, development, deadline)
     binding = development.get("binding")
     if binding:
         current = client._issue_get(pid, f"/merge_requests/{binding['mr_iid']}", dict, deadline)
@@ -266,7 +265,14 @@ def fork_destination(client, task, project, development, deadline, *, pending_sh
             "expected": binding["commit"] if binding else ""}, bot
 
 
-def read_or_create_mr(client, receipt, bot, project_path, plan, deadline):
+def verify_target_sha(client, project, development, deadline):
+    branch = development["target_branch"]
+    verified = client._issue_get(project, "/repository/branches/" + quote(branch, safe=""), dict, deadline)
+    if verified.get("name") != branch or verified.get("commit", {}).get("id") != development["target_sha"]:
+        raise PublicationRefused("目标分支已前移，请基于新提交重新核对。")
+
+
+def read_or_create_mr(client, receipt, bot, project_path, plan, deadline, *, before_create=None):
     pid, fork = receipt["project"], receipt["fork"]
     query = ("/merge_requests?scope=all&state=all&source_branch=" + quote(receipt["branch"], safe="")
              + "&target_branch=" + quote(receipt["target_branch"], safe="") + "&per_page=100")
@@ -281,6 +287,8 @@ def read_or_create_mr(client, receipt, bot, project_path, plan, deadline):
     else:
         if "mr_iid" in receipt:
             raise PublicationRefused("未能回读原委托交付的 MR。")
+        if before_create:
+            before_create()
         linked_issue = receipt.get("issue", receipt.get("linked_issue"))
         ref = f"{project_path}#{linked_issue}" if linked_issue else None
         title = f"Resolve {ref}" if ref else "Real Hub change"
@@ -320,6 +328,9 @@ def publish_development(client, source, directory, task, project, development, p
         raise PublicationRefused("本次评论未明确授权创建或更新 Draft MR，已保留本地成果。")
     intent = issue_intent(directory, task, development, source.mr.iid)
     dest, bot = fork_destination(client, task, project, development, deadline, pending_sha=intent.get("commit"))
+    def check_target():
+        verify_target_sha(client, task["project_id"], development, deadline)
+
     plan = Publication.parse(**proposal)
     receipt = {k: dest[k] for k in ("project", "fork", "target_branch", "branch", "expected", *delegation_ref(task))}
     if linked_issue := development.get("linked_issue"):
@@ -343,8 +354,11 @@ def publish_development(client, source, directory, task, project, development, p
     if not intent or current != commit:
         if current != dest["expected"]:
             raise PublicationRefused("fork 的同名分支已有其他提交。")
+        if intent and task.get("noteable_type") == "Hub":
+            check_target()
         commit = _git_commit(source, directory, plan, dest["branch"], task["note_id"], destination=dest)
     if branch_head() != commit:
         raise GitLabError("fork 分支提交尚未回读确认。")
     receipt["commit"] = commit
-    return read_or_create_mr(client, receipt, bot, project["path"], plan, deadline)
+    return read_or_create_mr(client, receipt, bot, project["path"], plan, deadline,
+                             before_create=check_target if intent and task.get("noteable_type") == "Hub" else None)

@@ -22,7 +22,7 @@ from .deployment import SETTINGS, SITE, RUNTIME_UID, RUNTIME_SOCKET, WORKER_UID,
 from .runtime_socket import RuntimeClient
 from .source_limits import check_source_profile
 from .worker_execution import SystemWorker, WorkerExecutor
-from .workspace import WorkspaceIdentity
+from .workspace import MergeRequestBaseline, WorkspaceIdentity
 
 
 # Both Control and the immutable Worker root are installed from one release.
@@ -98,6 +98,14 @@ class ControlWorkerExecutor:
         if identity.noteable_type == "Issue":
             return None
         if identity.noteable_type == "Hub":
+            try:
+                journal = self.manager.status(context.task.note_id)
+            except FileNotFoundError:
+                pass
+            else:
+                pinned = (journal.get("request") or {}).get("baseline")
+                if pinned and journal.get("issue_publication_plan"):
+                    return MergeRequestBaseline(**pinned)
             return gitlab.project_baseline(identity, project["path"], deadline=deadline)
         if self.baseline_resolver is not None:
             return self.baseline_resolver(identity)

@@ -119,8 +119,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(fields, dict):
                 raise ValueError("invalid fields")
             hub = self.server.hub
-            if operation == "list" and (not fields or fields.keys() == {"project_id"} and _valid_id(fields["project_id"])):
-                result = hub.list(actor, fields.get("project_id"))
+            if operation == "list" and fields.keys() <= {"project_id", "before"} and all(map(_valid_id, fields.values())):
+                result = hub.list(actor, fields.get("project_id"), before=fields.get("before"))
             elif (operation == "read" and fields.keys() in ({"conversation_id"}, {"conversation_id", "before"})
                   and all(map(_valid_id, fields.values()))):
                 result = hub.read(actor, fields["conversation_id"], before=fields.get("before"))
@@ -128,6 +128,17 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 result = hub.send(actor, username, fields)
             elif operation == "act":
                 result = hub.act(actor, fields)
+            elif operation == "related":
+                result = hub.related(actor, fields)
+            elif (operation == "comment" and fields.keys() == {"project_id", "project_path", "kind", "iid"}
+                  and _valid_id(fields["project_id"]) and _valid_id(fields["iid"])
+                  and fields["kind"] in ("Issue", "MergeRequest") and isinstance(fields["project_path"], str)):
+                ingress = self.server.ingress
+                pid, path, kind, iid = (fields[key] for key in ("project_id", "project_path", "kind", "iid"))
+                config = self.server.config
+                result = {"allowed": (username.lower() != config.bot_username.lower() and actor != config.bot_user_id
+                                      and not ingress.assignment_denial(actor, path, pid, kind, iid)
+                                      and ingress.assignment_membership(pid, actor))}
             else:
                 raise ValueError("invalid operation")
         except ProgressError as exc:

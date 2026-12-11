@@ -39,6 +39,12 @@ COMPACTION_HEADINGS = (
     "## Objective", "## Important Details", "## Work State", "### Completed", "### Active",
     "### Blocked", "## Next Move", "## Relevant Files",
 )
+HUB_DELEGATES = {
+    "real-sub": ("Coordinate a complex project task or independently check its evidence.",
+                 "Review the authorized task within this checkout. Identify dependencies, evidence, and missing checks."),
+    "real-agent": ("Inspect project code or assess a proposed project change.",
+                   "Inspect the authorized files in this checkout and report concrete findings to the caller."),
+}
 
 
 def strip_leading_progress_codes(reply):
@@ -109,7 +115,8 @@ class OpenCodeBackend:
         self.model = model
         self.gitlab_write = gitlab_write
 
-    def launch(self, session, *, review_dir=None, session_home=None, context_only=False, source_read_only=False):
+    def launch(self, session, *, review_dir=None, session_home=None, context_only=False, source_read_only=False,
+               hub_contact=None):
         settings = self.model
         model = {"id": settings["model"], "name": settings["model"],
                  "limit": {"context": settings["context_tokens"], "output": settings["output_tokens"]}}
@@ -157,6 +164,12 @@ class OpenCodeBackend:
             config.update(instructions=[], skills={"paths": []},
                           permission={"*": "deny", "read": "allow", "glob": "allow", "grep": "allow",
                                       "external_directory": "deny"})
+        elif hub_contact in ("hub", "sub"):
+            read_only = {"*": "deny", "read": "allow", "glob": "allow", "grep": "allow", "list": "allow"}
+            config["agent"] = {name: {"description": description, "prompt": prompt, "mode": "subagent",
+                                      "permission": read_only}
+                               for name, (description, prompt) in HUB_DELEGATES.items()
+                               if hub_contact == "hub" or name == "real-agent"}
         argv = [os.environ.get("RA_OPENCODE", "/opt/real-agent/opencode"), "run", "--pure",
                 "--format", "json", "--model", model_id]
         if review_dir is not None:

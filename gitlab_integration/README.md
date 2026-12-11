@@ -62,7 +62,7 @@ GitLab Rails 进程读取两个环境变量：
 
 将这两个变量和 `ENABLE_RSPACK=true` 合并到站点的 `gitlab_rails['env']`，让 Puma 选用定制前端的资源清单。Omnibus 运行服务时会清理镜像层的环境变量。密钥文件使用受限挂载，只让 Rails 运行身份读取。按现有 GitLab 变更流程应用环境设置。发布演练同时验证登录页实际引用 Rspack 运行时。 [GitLab Omnibus 环境变量](https://docs.gitlab.com/omnibus/settings/environment-variables/)
 
-服务间 HTTPS 入口代理 `GET /progress/mr` 及 `POST /progress/mr/stop`、`POST /progress/mr/pause`、`POST /progress/mr/resume`、`POST /progress/mr/retry` 到 Control。把来源限制在 GitLab 一侧，并按 Control 的 `allowed_sources` 配置传输路径。浏览器访问 GitLab 同源路由，使用当前用户的登录会话。变量缺失时 MR 页面隐藏入口。
+服务间 HTTPS 入口将 `GET /progress/mr`、`GET /progress/issue` 及它们的 `POST` 停止、暂停、恢复和重试路径代理到 Control。Real Hub 还使用 `POST /progress/hub`。把来源限制在 GitLab 一侧，并按 Control 的 `allowed_sources` 配置传输路径。浏览器访问 GitLab 同源路由，使用当前用户的登录会话。缺少环境变量时隐藏入口。
 
 ## 验收
 

@@ -123,30 +123,19 @@ class Ingress:
         if self._is_self(event):
             return self._ignore(delivery_uuid, event.note_id, event.project_path,
                                 "self_authored")
-        developer_members = self.config.developer_members(event.project_id)
-        if not developer_members and not self.config.author_allowed(event.author_id):
-            return self._ignore(delivery_uuid, event.note_id, event.project_path,
-                                "author_not_allowed")
-        if not self.config.project_allowed(event.project_path, event.project_id):
-            return self._ignore(delivery_uuid, event.note_id, event.project_path,
-                                "project_not_allowed")
-        if not self.config.assignment_allowed(event.project_id, event.noteable_type, event.noteable_iid):
-            return self._ignore(delivery_uuid, event.note_id, event.project_path,
-                                "assignment_not_allowed")
+        if denied := self.assignment_denial(event.author_id, event.project_path, event.project_id,
+                                            event.noteable_type, event.noteable_iid):
+            return self._ignore(delivery_uuid, event.note_id, event.project_path, denied)
         if not mentions(event.body, self.config.bot_username):
             return self._ignore(delivery_uuid, event.note_id, event.project_path,
                                 "no_mention")
-        if developer_members:
-            try:
-                if self.gitlab is None:
-                    raise GitLabError("GitLab membership client is unavailable")
-                allowed = self.gitlab.project_member_has_role(event.project_id, event.author_id,
-                                                              deadline=time.monotonic() + 3)
-            except (OSError, GitLabError):
-                LOGGER.warning("GitLab membership check unavailable for project %s", event.project_id)
-                return 503, {"status": "unavailable", "reason": "membership_check_unavailable"}
-            if not allowed:
-                return self._ignore(delivery_uuid, event.note_id, event.project_path, "author_not_allowed")
+        try:
+            allowed = self.assignment_membership(event.project_id, event.author_id)
+        except (OSError, GitLabError):
+            LOGGER.warning("GitLab membership check unavailable for project %s", event.project_id)
+            return 503, {"status": "unavailable", "reason": "membership_check_unavailable"}
+        if not allowed:
+            return self._ignore(delivery_uuid, event.note_id, event.project_path, "author_not_allowed")
 
         inserted = self.store.enqueue(
             note_id=event.note_id,
@@ -178,6 +167,22 @@ class Ingress:
         return 200, {"status": "duplicate", "note_id": event.note_id}
 
     # -- helpers ----------------------------------------------------------
+
+    def assignment_denial(self, actor, project_path, project, kind, iid):
+        if not self.config.developer_members(project) and not self.config.author_allowed(actor):
+            return "author_not_allowed"
+        if not self.config.project_allowed(project_path, project):
+            return "project_not_allowed"
+        if not self.config.assignment_allowed(project, kind, iid):
+            return "assignment_not_allowed"
+        return None
+
+    def assignment_membership(self, project, actor):
+        if not self.config.developer_members(project):
+            return True
+        if self.gitlab is None:
+            raise GitLabError("GitLab membership client is unavailable")
+        return self.gitlab.project_member_has_role(project, actor, deadline=time.monotonic() + 3)
 
     def handle_mr(self, payload):
         attrs, project = payload.get("object_attributes"), payload.get("project")

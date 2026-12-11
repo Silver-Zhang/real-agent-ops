@@ -26,7 +26,7 @@ from .job_tools import recover_edits
 from .local_runtime import TERMINAL, _write_json
 from .publication import Publication, PublicationRefused, confirm_interrupted, confirms_publication, publish
 from .storage import TASK_START_RESERVE_BYTES, StorageBudget, StorageExceeded, available_storage
-from .store import Store, Task
+from .store import HUB_NOTE_ID_BASE, Store, Task
 from .worker_baseline import WorkerBaseline, retire_review_objects
 from .workspace import (GitRepositoryCache, MergeRequestBaseline, WorkspaceBaselineError,
                         WorkspaceGitError, WorkspaceIdentity, WorkspaceManager)
@@ -107,6 +107,9 @@ class TaskManager:
         try:
             self.jobs = self.root / "jobs"
             self.jobs.mkdir(exist_ok=True)
+            # Keep these journals opaque to a pre-Hub release during rollback.
+            self.hub_jobs = self.root / "hub-jobs"
+            self.hub_jobs.mkdir(mode=0o700, exist_ok=True)
             self.storage = None if worker_workspace else StorageBudget(self.root)
             self.repo_cache = self.manager = None
             if worker_workspace:
@@ -123,7 +126,7 @@ class TaskManager:
     def recover(self):
         if self.repo_cache is None and list(self.jobs.glob("*/WORKSPACE-REVIEW.json")):
             raise ValueError("uncertain source rollback requires operator review")
-        for path in self.jobs.glob("*/state.json"):
+        for path in (*self.jobs.glob("*/state.json"), *self.hub_jobs.glob("*/state.json")):
             try:
                 state = json.loads(path.read_text())
                 if not isinstance(state, dict) or "status" not in state:
@@ -230,7 +233,7 @@ class TaskManager:
     def directory(self, note_id):
         if type(note_id) is not int or note_id <= 0:
             raise ValueError("invalid note id")
-        return self.jobs / ("note-" + str(note_id))
+        return (self.hub_jobs if note_id >= HUB_NOTE_ID_BASE else self.jobs) / f"note-{note_id}"
 
     def status(self, note_id):
         with self.lock:
@@ -885,7 +888,8 @@ class TaskManager:
             context = ExecutionContext(task=context_task, session=None, workspace=workspace,
                                        turn=1, timeout_seconds=request["timeout"], started_monotonic=admitted)
             with self.lock:
-                active.executor = self.factory(source, self.jobs, route) if route else self.factory(source, self.jobs)
+                active.executor = (self.factory(source, directory.parent, route) if route else
+                                   self.factory(source, directory.parent))
                 if active.canceling.is_set():
                     raise ValueError("canceled before sandbox admission")
                 state["status"] = "running"
@@ -1015,7 +1019,7 @@ class TaskManager:
                         self.repo_cache is None and poisoned):
                     self.restrict_workspace(identity.key)
                 elif self.repo_cache is None:
-                    self.poisoned = any(self.jobs.glob("*/*-REVIEW.json"))
+                    self.poisoned = any(self.jobs.glob("*/*-REVIEW.json")) or any(self.hub_jobs.glob("*/*-REVIEW.json"))
                 del self.active_tasks[task["note_id"]]
         return state["result"]
 

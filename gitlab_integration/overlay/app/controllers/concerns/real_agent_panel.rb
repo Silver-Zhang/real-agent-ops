@@ -44,6 +44,10 @@ module RealAgentPanel
     return discussion_not_found if id && !discussion_service.origin(id)
 
     payload = progress_page(id, before_id)
+    unless id
+      response.headers['Cache-Control'] = 'no-store'
+      payload[:hub_conversations] = private_hub_conversations
+    end
     render json: payload
   end
 
@@ -82,6 +86,24 @@ module RealAgentPanel
   end
 
   private
+
+  def private_hub_conversations
+    return [] unless can?(current_user, :push_code, project)
+
+    kind = panel_noteable.is_a?(Issue) ? 'issue' : 'mr'
+    data, status = bridge.hub('related', current_user, { project_id: project.id, iid: panel_noteable.iid, kind: kind })
+    return [] unless status == 200 && data['conversations'].is_a?(Array)
+
+    data['conversations'].filter_map do |item|
+      id = item['id']
+      title = item['title']
+      next unless id.is_a?(Integer) && id.between?(1, ::RealAgent::ProgressBridge::MAX_CURSOR) && title.is_a?(String)
+
+      { id: id, title: title, url: real_hub_path(project_id: project.id, conversation: id) }
+    end
+  rescue ::RealAgent::ProgressBridge::Unavailable
+    []
+  end
 
   def progress_page(id, before_id)
     loop do

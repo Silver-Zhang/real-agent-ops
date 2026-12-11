@@ -15,8 +15,9 @@ OBJECT_FIELDS = ("id", "iid", "title", "description", "state", "status", "name",
 
 
 class HubGitLab:
-    def __init__(self, client, task, directory, grants):
+    def __init__(self, client, task, directory, grants, *, goal):
         self.client, self.task, self.directory, self.grants = client, task, directory, grants
+        self.goal = goal
         self.project = task.project_id
 
     def permitted(self, action):
@@ -64,7 +65,7 @@ class HubGitLab:
         expected = {"action", *fields}
         if action == "issue_update":
             expected.add("id")
-            targets = {int(value) for value in re.findall(r"(?<![\w/])#([1-9][0-9]{0,14})\b", active_request(self.task.body))}
+            targets = {int(value) for value in re.findall(r"(?<![\w/])#([1-9][0-9]{0,14})\b", active_request(self.goal))}
             if type(iid) is not int or targets != {iid}:
                 raise ValueError("Name the one Issue number that this task may update")
         if (message.keys() != expected or not fields or (action == "issue_create" and not fields.get("title"))

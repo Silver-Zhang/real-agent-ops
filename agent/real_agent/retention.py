@@ -62,6 +62,8 @@ class Retention:
         for key in inventory["keys"]:
             if ENV_KEY.fullmatch(key):
                 pid, kind, iid, *_ = key.split("-")
+                if kind == "hub":
+                    continue
                 scope = (int(pid), "Issue" if kind == "issue" else "MergeRequest", int(iid))
                 known.add(scope)
                 disk.setdefault(scope, set()).add(key)

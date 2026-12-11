@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from uuid import uuid4
 from real_agent.deployment import ENV_KEY, worker_path
 from real_agent.hub import Hub
 from real_agent.progress import MRProgress, ProgressError
+from real_agent.retention import Retention
 from real_agent.store import Store
 from real_agent.workspace import WorkspaceIdentity
 
@@ -63,12 +65,41 @@ class HubTests(unittest.TestCase):
         first = self.hub.send(1, "owner", data)
         self.assertEqual(self.store.hub_request(first["note_id"], 1)["grants"], [])
         next_turn = self.hub.send(1, "owner", self.fields(conversation_id=first["conversation_id"],
-                                 body="Create an Issue. Create a Draft MR."))
+                                 body="Verify the result. Create an Issue. Create a Draft MR."))
         self.assertEqual(set(self.store.hub_request(next_turn["note_id"], 1)["grants"]), {"draft", "issue_create"})
 
     def test_read_and_explanatory_language_grant_no_project_writes(self):
         result = self.hub.send(1, "owner", self.fields(body="Please explain how to create an Issue."))
         self.assertEqual(self.store.hub_request(result["note_id"], 1)["grants"], [])
+
+    def test_native_delivery_link_is_visible_only_to_the_conversation_owner(self):
+        first = self.hub.send(1, "owner", self.fields())
+        self.store.claim_next(2)
+        self.store.begin_send(first["note_id"], "Delivered", target="replied", result_json=json.dumps({
+            "publication": {"status": "published", "mr_iid": 39}, "hub_issue": {"status": "confirmed", "iid": 56}}))
+        for kind, iid in (("mr", 39), ("issue", 56)):
+            subject = {"project_id": 98, "kind": kind, "iid": iid}
+            [related] = self.hub.related(1, subject)["conversations"]
+            self.assertEqual(related["id"], first["conversation_id"])
+            self.assertEqual(self.hub.related(2, subject)["conversations"], [])
+
+    def test_hub_compute_slot_is_not_a_retention_candidate_for_the_same_numbered_mr(self):
+        manager = Mock(projects=self.projects)
+        manager.client.call.return_value = {"keys": ["98-hub-1", "98-mr-1"]}
+        retention = Retention(self.store, manager, Mock(), self.gitlab)
+        identity = WorkspaceIdentity(98, "MergeRequest", 1)
+        scopes, _, disk = retention.scopes(98, 1, None)
+        self.assertEqual(scopes, [identity])
+        self.assertEqual(disk, {(98, "MergeRequest", 1): {"98-mr-1"}})
+
+    def test_conversation_list_pages_and_older_direct_reads_are_owner_checked(self):
+        turns = [self.hub.send(1, "owner", self.fields()) for _ in range(51)]
+        page = self.hub.list(1)
+        self.assertEqual(len(page["conversations"]), 50)
+        next_page = self.hub.list(1, before=page["next_before_conversation_id"])
+        [old] = next_page["conversations"]
+        self.assertEqual(old["id"], turns[0]["conversation_id"])
+        self.assertEqual(self.hub.read(1, old["id"])["conversation"]["id"], old["id"])
 
     def test_followup_waits_behind_the_active_turn_and_is_preserved_after_restart(self):
         first = self.hub.send(1, "owner", self.fields())

@@ -694,7 +694,8 @@ class WorkerExecutor:
             if task.noteable_type == "Hub":
                 spec["hub_context"] = envelope["hub_context"]
                 if self.hub_gitlab is not None:
-                    self.hub_tools = HubGitLab(self.hub_gitlab, task, directory, spec["hub_context"]["grants"])
+                    self.hub_tools = HubGitLab(self.hub_gitlab, task, directory, spec["hub_context"]["grants"],
+                                               goal=envelope["current_goal"])
                 if task.mode == "live" and "draft" in spec["hub_context"]["grants"]:
                     self.issue_publication_modes = ("draft",)
             if native and task.noteable_type == "MergeRequest":

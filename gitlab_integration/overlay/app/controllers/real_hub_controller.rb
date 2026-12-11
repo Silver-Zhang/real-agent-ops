@@ -2,6 +2,7 @@
 
 class RealHubController < ApplicationController
   feature_category :team_planning
+  wrap_parameters false
   before_action :authenticate_user!
   before_action :require_real_hub!
   rescue_from ::RealAgent::ProgressBridge::Unavailable, with: :bridge_unavailable
@@ -37,6 +38,11 @@ class RealHubController < ApplicationController
   end
 
   private
+
+  def append_info_to_payload(payload)
+    super
+    payload[:params] = {} if action_name == 'exchange'
+  end
 
   def source_discussion(value)
     return unless value.is_a?(String) && value.bytesize <= 1200
@@ -84,7 +90,7 @@ class RealHubController < ApplicationController
       task.slice('note_id', 'state', 'updated_at') if visible_ids.include?(task['note_id'])
     end
     render json: { thread: service.thread(root.discussion_id), tasks: tasks, bot: data['bot_username'],
-                   can_reply: can?(current_user, :create_note, target) }
+                   can_reply: can_assign?(bridge, project, target) }
   end
 
   def followup(fields)
@@ -92,8 +98,6 @@ class RealHubController < ApplicationController
     return render_404 unless source
 
     project, target, service, root = source.values_at(:project, :target, :service, :root)
-    return render_404 unless can?(current_user, :create_note, target)
-
     body, request_id = fields.values_at('body', 'request_id')
     unless body.is_a?(String) && body.present? && body.bytesize <= 24_000 &&
         request_id.is_a?(String) && request_id.match?(/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/)
@@ -101,6 +105,8 @@ class RealHubController < ApplicationController
     end
 
     bridge = ::RealAgent::ProgressBridge.new(noteable_type: target.class.polymorphic_name)
+    return render_404 unless can_assign?(bridge, project, target)
+
     bot = bridge.progress(project.id, target.iid, discussion_id: root.discussion_id).fetch('bot_username')
     marker = "<!-- real-agent-thread-reply:#{root.discussion_id}:#{request_id} -->"
     content = "@#{bot} #{body.strip.gsub(/^([ \t]*)\//, '\\1​/')}\n\n#{marker}"
@@ -117,6 +123,15 @@ class RealHubController < ApplicationController
     end
 
     render json: { note_id: note.id, url: Gitlab::UrlBuilder.build(note) }, status: :accepted
+  end
+
+  def can_assign?(bridge, project, target)
+    return false unless can?(current_user, :create_note, target)
+    return false if target.is_a?(Issue) && target.confidential?
+
+    data, status = bridge.hub('comment', current_user, { project_id: project.id, project_path: project.full_path,
+      iid: target.iid, kind: target.class.polymorphic_name })
+    status == 200 && data['allowed'] == true
   end
 
   def require_real_hub!

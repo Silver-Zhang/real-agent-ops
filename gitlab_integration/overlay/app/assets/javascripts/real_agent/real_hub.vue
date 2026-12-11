@@ -2,6 +2,7 @@
 import { GlAlert, GlButton, GlFormSelect, GlFormTextarea, GlLoadingIcon } from '@gitlab/ui';
 import axios from '~/lib/utils/axios_utils';
 import { __ } from '~/locale';
+import { pendingRequest } from './real_hub_requests';
 
 const ACTIVE = ['queued', 'running', 'sending', 'paused'];
 const STATES = {
@@ -30,6 +31,7 @@ export default {
       contact: 'hub',
       conversation: null,
       conversations: [],
+      beforeConversation: null,
       turns: [],
       earlierTurns: [],
       before: null,
@@ -40,7 +42,6 @@ export default {
       error: '',
       loading: true,
       sending: false,
-      pendingRequest: null,
       timer: null,
       generation: 0,
       states: STATES,
@@ -67,8 +68,11 @@ export default {
     try {
       await this.refreshList();
       const requested = Number(new URL(window.location.href).searchParams.get('conversation'));
-      const item = this.conversations.find(({ id }) => id === requested);
-      if (item) await this.open(item);
+      if (Number.isSafeInteger(requested) && requested > 0) {
+        const item = this.conversations.find(({ id }) => id === requested) ||
+          (await this.exchange('read', { conversation_id: requested })).conversation;
+        if (!this.projectId || item.project_id === this.projectId) await this.open(item);
+      }
     } catch (error) {
       this.showError(error);
     } finally {
@@ -87,8 +91,22 @@ export default {
     async refreshList() {
       const result = await this.exchange('list', this.projectId ? { project_id: this.projectId } : {});
       this.conversations = result.conversations;
+      this.beforeConversation = result.next_before_conversation_id;
       this.projectOptions = result.projects.map(({ id, path }) => ({ value: id, text: path }));
       if (!this.project) this.project = result.projects[0]?.id ?? null;
+    },
+    async loadEarlierConversations() {
+      const before = this.beforeConversation;
+      try {
+        const fields = { before };
+        if (this.projectId) fields.project_id = this.projectId;
+        const result = await this.exchange('list', fields);
+        if (before !== this.beforeConversation) return;
+        this.conversations = [...this.conversations, ...result.conversations];
+        this.beforeConversation = result.next_before_conversation_id;
+      } catch (error) {
+        this.showError(error);
+      }
     },
     syncLocation(id) {
       const location = new URL(window.location.href);
@@ -112,7 +130,6 @@ export default {
       this.message = '';
       this.files = [];
       this.grants = [];
-      this.pendingRequest = null;
       this.error = '';
       this.syncLocation(null);
     },
@@ -187,14 +204,12 @@ export default {
         attachments: this.files,
         grants: this.grants,
       };
-      if (JSON.stringify(request) !== this.pendingRequest?.fingerprint) {
-        this.pendingRequest = { fingerprint: JSON.stringify(request), id: crypto.randomUUID() };
-      }
       this.sending = true;
       this.error = '';
       try {
-        const result = await this.exchange('send', { ...request, request_id: this.pendingRequest.id });
-        this.pendingRequest = null;
+        const pending = await pendingRequest('conversation', request);
+        const result = await this.exchange('send', { ...request, request_id: pending.id });
+        pending.clear();
         this.message = '';
         this.files = [];
         this.grants = [];
@@ -255,6 +270,9 @@ export default {
             </gl-button>
           </li>
         </ul>
+        <gl-button v-if="beforeConversation" size="small" @click="loadEarlierConversations">
+          {{ __('Load earlier conversations') }}
+        </gl-button>
         <form class="gl-mt-5" @submit.prevent="openLinkedDiscussion">
           <label for="real-hub-discussion">{{ __('Open a GitLab discussion') }}</label>
           <input id="real-hub-discussion" v-model="linkedDiscussion" class="form-control gl-mb-2" :placeholder="__('Link to an issue or merge request comment')" />
@@ -281,6 +299,9 @@ export default {
             <p v-if="turn.attachments.length" class="gl-text-subtle">{{ turn.attachments.join(', ') }}</p>
             <p v-if="turn.reply" class="gl-whitespace-pre-wrap gl-break-words">{{ turn.reply }}</p>
             <p class="gl-text-subtle">{{ states[turn.state] || turn.state }}</p>
+            <p v-if="turn.draft_delivery === 'unconfirmed'" class="gl-text-orange-600">
+              {{ __('Draft merge request delivery requires attention.') }}
+            </p>
             <ul v-if="turn.outputs.length || turn.artifacts.length || turn.checks.length" class="gl-mb-3">
               <li v-for="output in turn.outputs" :key="`${output.kind}-${output.iid}`">
                 <a v-if="outputUrl(output)" :href="outputUrl(output)">{{ output.kind === 'mr' ? __('Merge request') : __('Issue') }} {{ output.iid }}</a>

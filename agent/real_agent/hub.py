@@ -66,7 +66,7 @@ class Hub:
             raise ProgressError(404, "not_found")
         return dict(row)
 
-    def list(self, actor_id, project_id=None):
+    def list(self, actor_id, project_id=None, *, before=None):
         deadline = time.monotonic() + 3
         projects = []
         keys = (str(project_id),) if project_id is not None else (self.config.worker_settings or {}).get("projects", {})
@@ -82,9 +82,10 @@ class Hub:
         with closing(self.store._connect()) as conn:
             attached = conn.execute("""SELECT id, project_id, contact, title, updated_at FROM hub_conversations
                 WHERE owner_id=? AND project_id IN (SELECT value FROM json_each(?))
-                ORDER BY updated_at DESC, id DESC LIMIT 50""",
-                (actor_id, json.dumps([project["id"] for project in projects]))).fetchall()
-        return {"projects": projects, "conversations": [dict(row) for row in attached]}
+                AND id < ? ORDER BY id DESC LIMIT 51""",
+                (actor_id, json.dumps([project["id"] for project in projects]), before or 2**53)).fetchall()
+        return {"projects": projects, "conversations": [dict(row) for row in attached[:50]],
+                "next_before_conversation_id": attached[49]["id"] if len(attached) > 50 else None}
 
     def send(self, actor_id, username, fields):
         required = {"project_id", "conversation_id", "contact", "body", "request_id"}
@@ -110,8 +111,9 @@ class Hub:
             grants = [*grants, "draft"]
         active = active_request(body)
         if not HYPOTHETICAL.search(active) and not re.search(r"如果|\bif\b", active, re.I):
+            clauses = [sentence for part in CLAUSES.split(active) for sentence in re.split(r"(?<=\.)\s+", part)]
             grants = [*grants, *(grant for grant, pattern in ISSUE_ACTIONS.items() if grant not in grants and
-                                any(pattern.search(part) and not QUALIFIED.search(part) for part in CLAUSES.split(active)))]
+                                any(pattern.search(sentence) and not QUALIFIED.search(sentence) for sentence in clauses))]
         try:
             if str(UUID(request_id)) != request_id:
                 raise ValueError
@@ -175,6 +177,8 @@ class Hub:
             if issue := result_fields.get("hub_issue"):
                 outputs.append({"kind": "issue", "iid": issue["iid"]})
             turn["outputs"] = outputs
+            if request and "draft" in request["grants"] and turn["state"] in ("replied", "failed", "needs_review"):
+                turn["draft_delivery"] = "published" if any(item["kind"] == "mr" for item in outputs) else "unconfirmed"
             turn["artifacts"] = result_fields.get("kept_results", [])
             turn["checks"] = [{"run_id": item.get("run_id"), "status": item.get("status"), "exit_code": item.get("exit_code")}
                               for item in result_fields.get("compute_results", [])]
@@ -197,3 +201,20 @@ class Hub:
         attempt = {"expected_attempt": fields["expected_attempt"]} if action == "retry" else {}
         return self.progress.act(action, project_id=pid, iid=conversation["id"], note_id=fields["note_id"],
                                  actor_id=actor_id, noteable_type=HUB, **attempt)
+
+    def related(self, actor_id, fields):
+        if (fields.keys() != {"project_id", "iid", "kind"} or not valid_id(fields["project_id"])
+                or not valid_id(fields["iid"]) or fields["kind"] not in ("issue", "mr")):
+            raise ProgressError(400, "invalid_subject")
+        project_id, iid, kind = fields["project_id"], fields["iid"], fields["kind"]
+        self.project(actor_id, project_id)
+        with closing(self.store._connect()) as conn:
+            rows = conn.execute("""SELECT DISTINCT c.id, c.title, c.updated_at FROM hub_conversations c
+                JOIN tasks t ON t.project_id=c.project_id AND t.noteable_iid=c.id AND t.noteable_type='Hub'
+                WHERE c.owner_id=? AND c.project_id=? AND t.author_id=c.owner_id AND (
+                    (?='mr' AND json_extract(t.result_json, '$.publication.status')='published'
+                        AND json_extract(t.result_json, '$.publication.mr_iid')=?)
+                    OR (?='issue' AND json_extract(t.result_json, '$.hub_issue.status')='confirmed'
+                        AND json_extract(t.result_json, '$.hub_issue.iid')=?))
+                ORDER BY c.updated_at DESC, c.id DESC LIMIT 10""", (actor_id, project_id, kind, iid, kind, iid))
+            return {"conversations": [dict(row) for row in rows]}

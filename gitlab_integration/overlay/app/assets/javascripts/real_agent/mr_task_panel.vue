@@ -30,6 +30,7 @@ const I18N = {
   commentCount: s__('RealAgent|%{count} comments'),
   original: s__('RealAgent|Open original discussion'),
   openHub: s__('RealAgent|Open in Real Hub'),
+  hubConversations: s__('RealAgent|Your Real Hub conversations'),
   back: s__('RealAgent|Back to discussion threads'),
   more: s__('RealAgent|Load more discussions'),
   refreshFailed: s__('RealAgent|Could not refresh the discussion. Trying again shortly.'),
@@ -87,6 +88,7 @@ export default {
       railId: uniqueId('real-agent-rail-'),
       open: false,
       discussions: [],
+      hubConversations: [],
       nextCursor: null,
       pageCount: 1,
       tasks: [],
@@ -326,6 +328,7 @@ export default {
           const nearEnd = !firstLoad && followsTail(feed);
           this.tasks = progress.tasks;
           this.botUsername = progress.botUsername;
+          if (!selection) this.hubConversations = progress.hubConversations;
           this.progressFailed = false;
           if (syncingAction) this.awaitingActionRefresh = false;
           if (selection && !this.revealMessages) {
@@ -383,6 +386,7 @@ export default {
       const locator = discussionId ? { discussion_id: discussionId } : {};
       const tasks = [];
       let botUsername;
+      let hubConversations = [];
       let before;
       do {
         // Task history uses keyset pagination for a selected thread.
@@ -393,11 +397,12 @@ export default {
         });
         if (!isCurrent()) return null;
         botUsername ??= data.bot_username;
+        if (!discussionId) hubConversations = data.hub_conversations || [];
         tasks.push(...data.tasks);
         const next = data.next_before_note_id;
         before = Number.isSafeInteger(next) && next > 0 && (!before || next < before) ? next : null;
       } while (before);
-      return { tasks, botUsername };
+      return { tasks, botUsername, hubConversations };
     },
     jumpToTask(focus = true) {
       const taskId = this.highlightedTask?.note_id;
@@ -541,6 +546,14 @@ export default {
         </p>
         <gl-skeleton-loader v-if="!loaded && !thread && !discussions.length" :lines="3" />
         <div v-if="!selection && loaded" class="gl-overflow-auto">
+          <section v-if="hubConversations.length" class="gl-mb-4" data-testid="real-agent-private-hub">
+            <h3 class="gl-mt-0 gl-text-base">{{ $options.i18n.hubConversations }}</h3>
+            <ul class="gl-list-none gl-p-0">
+              <li v-for="conversation in hubConversations" :key="conversation.id">
+                <a :href="conversation.url" class="gl-break-words">{{ conversation.title }}</a>
+              </li>
+            </ul>
+          </section>
           <p v-if="!discussions.length && !denied && !loadFailed" class="gl-text-subtle">
             {{ $options.i18n.empty }}
           </p>

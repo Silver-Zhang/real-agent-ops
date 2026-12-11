@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from .agent_backend import (GITLAB_READ_TOOLS, GITLAB_WRITE_TOOLS, IncompleteReply, PROGRESS_PREFIX, SHARED,
+from .agent_backend import (GITLAB_READ_TOOLS, GITLAB_WRITE_TOOLS, HUB_DELEGATES, IncompleteReply, PROGRESS_PREFIX, SHARED,
                             strip_leading_progress_codes)
 
 
@@ -133,7 +133,8 @@ class ClaudeCodeBackend:
             raise ValueError("invalid native session path")
         return path.is_file()
 
-    def launch(self, session, *, review_dir=None, session_home=None, recovery_read_only=False, context_only=False, source_read_only=False):
+    def launch(self, session, *, review_dir=None, session_home=None, recovery_read_only=False, context_only=False,
+               source_read_only=False, hub_contact=None):
         settings = self.model
         credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
         credential_id = settings.get("credential_id", "claude-api-key")
@@ -198,6 +199,12 @@ class ClaudeCodeBackend:
         elif review_dir is not None or recovery_read_only or source_read_only:
             allowed = list(READ_TOOLS)
             argv.extend(["--tools", ",".join(allowed)])
+        elif hub_contact in ("hub", "sub"):
+            delegates = {name: {"description": description, "prompt": prompt, "tools": ["Read", "Grep", "Glob"]}
+                         for name, (description, prompt) in HUB_DELEGATES.items()
+                         if hub_contact == "hub" or name == "real-agent"}
+            argv.extend(["--agents", json.dumps(delegates)])
+            allowed.extend(f"Agent({name})" for name in delegates)
         if review_dir is None and not context_only and not source_read_only and token.is_file():
             gitlab_write = self.gitlab_write and not recovery_read_only
             tools = GITLAB_READ_TOOLS + GITLAB_WRITE_TOOLS if gitlab_write else GITLAB_READ_TOOLS

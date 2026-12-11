@@ -55,5 +55,6 @@ if [[ $page != *"$runtime"* ]]; then
     printf 'GitLab HTML did not select the Rspack runtime %s\n' "$runtime" >&2
     exit 1
 fi
-"$@" exec "$container" curl --fail --silent --show-error --max-time 10 "http://127.0.0.1:8181$asset" "http://127.0.0.1:8181$issue" >/dev/null
-printf 'Verified GitLab Rails route, served MR asset and Rspack HTML from %s\n' "$image"
+"$@" exec "$container" curl --fail --silent --show-error --max-time 10 \
+    "http://127.0.0.1:8181$asset" "http://127.0.0.1:8181$issue" "http://127.0.0.1:8181$hub" >/dev/null
+printf 'Verified Rails routes, served MR, Issue and Real Hub assets, and Rspack HTML from %s\n' "$image"

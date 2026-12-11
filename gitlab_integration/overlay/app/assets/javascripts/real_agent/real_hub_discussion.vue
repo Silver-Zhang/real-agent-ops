@@ -2,6 +2,7 @@
 import { GlAlert, GlButton, GlFormTextarea, GlLoadingIcon } from '@gitlab/ui';
 import axios from '~/lib/utils/axios_utils';
 import { __ } from '~/locale';
+import { pendingRequest } from './real_hub_requests';
 import ThreadNoteBody from './thread_note_body.vue';
 
 export default {
@@ -13,7 +14,7 @@ export default {
     origin: { type: String, required: true },
   },
   data() {
-    return { thread: null, tasks: {}, canReply: false, error: '', body: '', sending: false, pending: null, timer: null, closed: false };
+    return { thread: null, tasks: {}, canReply: false, error: '', body: '', sending: false, pendingNote: null, timer: null, closed: false };
   },
   mounted() {
     this.refresh();
@@ -30,6 +31,7 @@ export default {
         this.thread = data.thread;
         this.tasks = Object.fromEntries(data.tasks.map((task) => [task.note_id, task.state]));
         this.canReply = data.can_reply;
+        if (this.tasks[this.pendingNote]) this.pendingNote = null;
       } catch (error) {
         this.thread = null;
         this.tasks = {};
@@ -42,13 +44,14 @@ export default {
     async send() {
       const body = this.body.trim();
       if (this.sending || !this.canReply || !body) return;
-      if (body !== this.pending?.body) this.pending = { body, id: crypto.randomUUID() };
-
       this.sending = true;
       this.error = '';
       try {
-        await axios.post(this.apiUrl, { operation: 'followup', origin: this.origin, body, request_id: this.pending.id });
-        this.pending = null;
+        const fields = { origin: this.origin, body };
+        const pending = await pendingRequest('discussion', fields);
+        const { data } = await axios.post(this.apiUrl, { operation: 'followup', ...fields, request_id: pending.id });
+        pending.clear();
+        this.pendingNote = data.note_id;
         this.body = '';
         await this.refresh();
       } catch (error) {
@@ -69,6 +72,7 @@ export default {
     <gl-loading-icon v-else-if="!thread" />
     <template v-if="thread">
       <a :href="thread.discussion_url">{{ __('Open original discussion') }}</a>
+      <p v-if="pendingNote" role="status">{{ __('Comment posted. Waiting for Real Agent to accept the task.') }}</p>
       <section role="log" :aria-label="__('Discussion messages')">
         <article v-for="note in thread.notes" :key="note.id" class="gl-border-b gl-py-4">
           <strong>{{ note.author?.name }}</strong>

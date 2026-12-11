@@ -11,11 +11,17 @@ class HubGitLabTests(unittest.TestCase):
     def setUp(self):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.task = SimpleNamespace(project_id=98, author_id=1, note_id=500_000_000_000_001,
-                                    body="请更新 #7。", mode="live")
+                                    body='{"current_goal": "请更新 #7。"}', mode="live")
         self.client = Mock()
         self.client.token_user_id.return_value = 17
         self.client.project_member_has_role.return_value = True
-        self.tools = HubGitLab(self.client, self.task, self.directory, ["issue_create", "issue_update"])
+        self.tools = HubGitLab(self.client, self.task, self.directory, ["issue_create", "issue_update"], goal="请更新 #7。")
+
+    def test_update_uses_the_original_goal_from_the_worker_envelope(self):
+        self.client._read_issue.return_value = {"iid": 7, "confidential": False, "title": "Updated"}
+        self.tools.submit_issue = Mock(return_value={})
+        self.assertEqual(self.tools.command({"action": "issue_update", "id": 7, "title": "Updated"})["iid"], 7)
+        self.tools.submit_issue.assert_called_once()
 
     def test_update_grant_is_restricted_to_the_named_project_issue(self):
         with self.assertRaisesRegex(ValueError, "one Issue number"):
