@@ -1,6 +1,7 @@
 """Personal project conversations on the Control queue."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -40,6 +41,22 @@ def project_for(config, project_id):
             or not path or not config.project_allowed(path, project_id)):
         raise ProgressError(404, "not_found")
     return project
+
+
+@contextmanager
+def admission_open():
+    gate = Path(SETTINGS["CONFIG_DIR"]) / "hub-admission-paused"
+    try:
+        stream = gate.open("rb")
+    except FileNotFoundError:
+        yield
+        return
+    with stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ProgressError(503, "hub_temporarily_paused") from exc
+        yield
 
 
 class Hub:
@@ -128,7 +145,7 @@ class Hub:
                 raise ProgressError(404, "not_found")
         digest = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
         now = utc_now()
-        with closing(self.store._connect()) as conn, conn:
+        with admission_open(), closing(self.store._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             previous = conn.execute("SELECT * FROM hub_requests WHERE owner_id=? AND request_id=?",
                                     (actor_id, request_id)).fetchone()
@@ -136,8 +153,6 @@ class Hub:
                 if previous["request_sha256"] != digest:
                     raise ProgressError(409, "request_already_used")
                 return {"conversation_id": previous["conversation_id"], "note_id": HUB_NOTE_ID_BASE + previous["id"]}
-            if (Path(SETTINGS["CONFIG_DIR"]) / "hub-admission-paused").exists():
-                raise ProgressError(503, "hub_temporarily_paused")
             if conversation_id is None:
                 title = " ".join(body.split())[:100]
                 conversation_id = conn.execute("""INSERT INTO hub_conversations
@@ -174,14 +189,14 @@ class Hub:
                 raise ProgressError(404, "not_found")
             request = self.store.hub_request(task.note_id, actor_id)
             marker = rf"\n\n<!-- real-agent:note-{task.note_id}(?:-retry-[1-9][0-9]*)? -->\Z"
-            reply = re.sub(marker, "", task.reply_body) if task.reply_body else None
+            reply = re.sub(marker, "", task.reply_body) if task.reply_body and task.mode == "live" else task.reply_body
             turn.update(message=task.body, reply=reply,
                         attachments=[item["name"] for item in request["attachments"]] if request else [])
             result_fields = json.loads(task.result_json or "{}")
             outputs = []
             if (mr := result_fields.get("publication", {})).get("status") == "published":
                 outputs.append({"kind": "mr", "iid": mr["mr_iid"], "commit": mr["commit"]})
-            if issue := result_fields.get("hub_issue"):
+            if issue := (request or {}).get("issue_receipt") or result_fields.get("hub_issue"):
                 outputs.append({"kind": "issue", "iid": issue["iid"]})
             turn["outputs"] = outputs
             if request and "draft" in request["grants"] and turn["state"] in ("replied", "failed", "needs_review"):
@@ -221,10 +236,12 @@ class Hub:
         with closing(self.store._connect()) as conn:
             rows = conn.execute("""SELECT DISTINCT c.id, c.title, c.updated_at FROM hub_conversations c
                 JOIN tasks t ON t.project_id=c.project_id AND t.noteable_iid=c.id AND t.noteable_type='Hub'
+                JOIN hub_requests r ON r.id=t.note_id-? AND r.conversation_id=c.id AND r.owner_id=c.owner_id
                 WHERE c.owner_id=? AND c.project_id=? AND t.author_id=c.owner_id AND (
                     (?='mr' AND json_extract(t.result_json, '$.publication.status')='published'
                         AND json_extract(t.result_json, '$.publication.mr_iid')=?)
-                    OR (?='issue' AND json_extract(t.result_json, '$.hub_issue.status')='confirmed'
-                        AND json_extract(t.result_json, '$.hub_issue.iid')=?))
-                ORDER BY c.updated_at DESC, c.id DESC LIMIT 10""", (actor_id, project_id, kind, iid, kind, iid))
+                    OR (?='issue' AND coalesce(json_extract(r.issue_receipt, '$.status'),
+                        json_extract(t.result_json, '$.hub_issue.status'))='confirmed'
+                        AND coalesce(json_extract(r.issue_receipt, '$.iid'),json_extract(t.result_json, '$.hub_issue.iid'))=?))
+                ORDER BY c.updated_at DESC, c.id DESC LIMIT 10""", (HUB_NOTE_ID_BASE, actor_id, project_id, kind, iid, kind, iid))
             return {"conversations": [dict(row) for row in rows]}

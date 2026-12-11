@@ -931,6 +931,8 @@ class WorkerExecutor:
         route_metadata = self.route.metadata(start_events) if self.route else {}
         if self.hub_tools and (receipt := self.hub_tools.receipt()):
             route_metadata["hub_issue"] = receipt
+            if self.progress_store is not None:
+                self.progress_store.record_hub_issue(task.note_id, receipt)
         if cleanup:
             return ExecutionResult(status=ExecutionStatus.FAILED, error="Worker cleanup requires review",
                                    metadata={"cleanup_blocked": True, "cleanup_failures": cleanup, **route_metadata, **unit_diagnostic})

@@ -232,6 +232,7 @@ CREATE TABLE IF NOT EXISTS hub_requests (
     request_sha256 TEXT NOT NULL,
     grants TEXT NOT NULL DEFAULT '[]',
     attachments TEXT NOT NULL DEFAULT '[]',
+    issue_receipt TEXT,
     UNIQUE (owner_id, request_id)
 );
 
@@ -355,6 +356,8 @@ class Store:
         for name in ("grants", "attachments"):
             if name not in hub_columns:
                 conn.execute(f"ALTER TABLE hub_requests ADD COLUMN {name} TEXT NOT NULL DEFAULT '[]'")
+        if "issue_receipt" not in hub_columns:
+            conn.execute("ALTER TABLE hub_requests ADD COLUMN issue_receipt TEXT")
         progress_columns = {row["name"] for row in conn.execute("PRAGMA table_info(task_progress)")}
         for name in ("execution_route", "context_usage"):
             if name not in progress_columns:
@@ -545,13 +548,15 @@ class Store:
                 previous_attempts = row["previous_attempts"]
                 attempt_limit = max_attempts if previous_attempts is None else previous_attempts + 1
                 publishing = "issue_publication_retry_at" in json.loads(row["result_json"] or "{}")
-                exhausted = not (prepared or publishing) and row["attempts"] >= attempt_limit
+                recovered_hub = row["noteable_type"] == "Hub" and row["last_error"] == "recovered after restart"
+                resuming = prepared or publishing or recovered_hub
+                exhausted = not resuming and row["attempts"] >= attempt_limit
                 now = utc_now()
                 updated = conn.execute(
                     "UPDATE tasks SET state = ?, attempts = attempts + ?, "
                     "started_at = ?, updated_at = ? WHERE note_id = ? AND state = ?",
-                    (STATE_SENDING if prepared else STATE_RUNNING, int(not (exhausted or prepared or publishing)),
-                     row["started_at"] if exhausted or prepared or publishing else now,
+                    (STATE_SENDING if prepared else STATE_RUNNING, int(not (exhausted or resuming)),
+                     row["started_at"] if exhausted or resuming else now,
                      now, row["note_id"], STATE_QUEUED),
                 )
                 if updated.rowcount != 1:  # pragma: no cover - single worker
@@ -755,9 +760,9 @@ class Store:
 
     def hub_request(self, note_id, actor_id):
         with closing(self._connect()) as conn:
-            row = conn.execute("SELECT grants,attachments FROM hub_requests WHERE id=? AND owner_id=?",
+            row = conn.execute("SELECT grants,attachments,issue_receipt FROM hub_requests WHERE id=? AND owner_id=?",
                                (note_id - HUB_NOTE_ID_BASE, actor_id)).fetchone()
-        return {key: json.loads(row[key]) for key in ("grants", "attachments")} if row else None
+        return {key: json.loads(row[key]) if row[key] is not None else None for key in row.keys()} if row else None
 
     def record_publication(self, note_id, receipt):
         """Reconcile a remote write without changing delivery state or reply ID."""
@@ -770,9 +775,8 @@ class Store:
 
     def record_hub_issue(self, note_id, receipt):
         with closing(self._connect()) as conn:
-            conn.execute("UPDATE tasks SET result_json=json_set(coalesce(result_json,'{}'), "
-                         "'$.hub_issue',json(?)) WHERE note_id=? AND noteable_type='Hub'",
-                         (json.dumps(receipt), note_id))
+            conn.execute("UPDATE hub_requests SET issue_receipt=? WHERE id=? AND issue_receipt IS NULL",
+                         (json.dumps(receipt), note_id - HUB_NOTE_ID_BASE))
 
     def project_issue_reply(self, task, body):
         """Record the exact audience-checked POST before delivery or a proven refusal retry."""

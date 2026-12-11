@@ -221,8 +221,29 @@ class DeploymentTests(unittest.TestCase):
         (self.old / "real_agent/hub.py").touch()
         with self.assertRaisesRegex(deploy.DeploymentError, "cannot read"):
             self.host.require_compatible_queue(self.old)
+        (self.old / "real_agent/broker.py").write_text(
+            'return (self.hub_jobs if note_id >= HUB_NOTE_ID_BASE else self.jobs) / f"note-{note_id}"\n')
+        self.host.require_compatible_queue(self.old)
         (self.old / "real_agent/hub-journal-layout").write_text("1\n")
         self.host.require_compatible_queue(self.old)
+
+    def test_interrupted_switch_restarts_installed_hub_when_legacy_cannot_read_its_queue(self):
+        (self.new / "real_agent").mkdir()
+        (self.new / "real_agent/hub.py").touch()
+        self.host.switch(self.new)
+        with sqlite3.connect(self.host.database) as db:
+            db.executescript("""CREATE TABLE hub_conversations (id INTEGER);
+                ALTER TABLE tasks ADD COLUMN noteable_type TEXT;
+                INSERT INTO tasks VALUES (500000000000001,NULL,'queued',NULL,'Hub');""")
+        self.host.dispatch("pause")
+        (self.host.state / "previous").rename(self.host.state / "pending")
+        self.host.stop()
+        with self.assertRaisesRegex(deploy.DeploymentError, "settle active Real Hub tasks"):
+            self.host.switch()
+        self.assertEqual(self.host.current(), self.new)
+        self.assertTrue(self.host.active(deploy.CONTROL))
+        self.assertTrue(self.host.active(deploy.RUNTIME))
+        self.assertTrue((self.host.state / "pending").exists())
 
     def test_managed_model_profile_is_verified_and_restored_by_release(self):
         host_profile = self.old / "deployment.toml"

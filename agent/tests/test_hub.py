@@ -1,10 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from real_agent.deployment import ENV_KEY, worker_path
@@ -181,3 +182,35 @@ class HubTests(unittest.TestCase):
         active = self.store.claim_next(2)
         self.assertEqual(active.note_id, second["note_id"])
         self.assertEqual(self.store.prior_notes(active)[0], (first["note_id"],))
+
+    def test_restart_claim_can_reconcile_an_ordinary_hub_turn_at_its_attempt_limit(self):
+        first = self.hub.send(1, "owner", self.fields())
+        self.assertEqual(self.store.claim_next(1).attempts, 1)
+        self.assertEqual(self.store.recover_inflight()["requeued"], 1)
+        recovered = self.store.claim_next(1)
+        self.assertEqual((recovered.note_id, recovered.attempts), (first["note_id"], 1))
+        self.assertFalse(recovered.attempt_limit_reached)
+
+    def test_confirmation_survives_replacing_the_interrupted_worker_result(self):
+        first = self.hub.send(1, "owner", self.fields(grants=["issue_create"]))
+        self.store.claim_next(1)
+        self.store.record_hub_issue(first["note_id"], {"kind": "issue", "iid": 7, "status": "confirmed"})
+        self.store.begin_send(first["note_id"], "Worker interrupted", target="failed", result_json='{"status":"failed"}')
+        self.store.complete_replied(first["note_id"], first["note_id"])
+        [turn] = self.hub.read(1, first["conversation_id"])["tasks"]
+        self.assertEqual(turn["outputs"], [{"kind": "issue", "iid": 7}])
+        self.assertEqual(turn["issue_delivery"], "confirmed")
+        self.assertEqual(self.hub.related(1, {"project_id": 98, "kind": "issue", "iid": 7})["conversations"][0]["id"],
+                         first["conversation_id"])
+
+    def test_admission_gate_ends_when_the_deployment_process_releases_its_lock(self):
+        directory = self.store_path.parent
+        gate = directory / "hub-admission-paused"
+        gate.touch()
+        with patch.dict("real_agent.hub.SETTINGS", {"CONFIG_DIR": str(directory)}):
+            with gate.open("rb") as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX)
+                with self.assertRaisesRegex(ProgressError, "hub_temporarily_paused"):
+                    self.hub.send(1, "owner", self.fields())
+            self.assertTrue(gate.exists())
+            self.assertIn("note_id", self.hub.send(1, "owner", self.fields()))

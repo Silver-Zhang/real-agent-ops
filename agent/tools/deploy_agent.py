@@ -283,7 +283,12 @@ class Deployment:
             journals = self.database.parent.parent / "tasks/hub-jobs"
             if any(journals.glob("note-*")):
                 marker = release / "real_agent/hub-journal-layout"
-                require(marker.is_file() and marker.read_text().strip() == "1",
+                broker = release / "real_agent/broker.py"
+                # Development candidates already used this layout before the marker was added.
+                compatible = (marker.is_file() and marker.read_text().strip() == "1") or (
+                    not marker.exists() and broker.is_file()
+                    and 'self.hub_jobs if note_id >= HUB_NOTE_ID_BASE else self.jobs' in broker.read_text())
+                require(compatible,
                         "the requested pre-release cannot read the current Real Hub journals")
             return
         if not self.rows(
@@ -299,7 +304,9 @@ class Deployment:
         gate = self.config / "hub-admission-paused"
         atomic_write(gate, b"maintenance\n", 0o644)
         try:
-            yield
+            with gate.open("rb") as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX)
+                yield
         finally:
             gate.unlink(missing_ok=True)
 
@@ -776,8 +783,11 @@ class Deployment:
                 verify_release(wanted)
                 self.check_rollback_backends(wanted, meta)
                 self.quiescent()
-                self.require_compatible_queue(wanted)
                 receipts = self.receipts()
+                if not (self.active(CONTROL) and self.active(RUNTIME)):
+                    self.check_stopped_switch(wanted, meta["timer_active"], receipts)
+                else:
+                    self.require_compatible_queue(wanted)
                 running_timer = self.active(TIMER)
                 self.stop()
                 self.check_stopped_switch(wanted, running_timer, receipts)
