@@ -2,7 +2,7 @@
 import { GlAlert, GlButton, GlFormTextarea, GlLoadingIcon } from '@gitlab/ui';
 import axios from '~/lib/utils/axios_utils';
 import { __ } from '~/locale';
-import { pendingRequest } from './real_hub_requests';
+import { discussionAdmission, pendingRequest } from './real_hub_requests';
 import ThreadNoteBody from './thread_note_body.vue';
 
 export default {
@@ -15,10 +15,12 @@ export default {
   },
   data() {
     return { thread: null, tasks: {}, canReply: false, error: '', body: '', sending: false, pendingNote: null,
-      unconfirmed: false, timer: null, closed: false };
+      unconfirmed: false, admission: null, timer: null, closed: false };
   },
-  mounted() {
-    this.refresh();
+  async mounted() {
+    this.admission = await discussionAdmission(this.origin);
+    this.pendingNote = this.admission.read();
+    if (!this.closed) this.refresh();
   },
   beforeDestroy() {
     this.closed = true;
@@ -35,6 +37,7 @@ export default {
         if (this.pendingNote && this.tasks[this.pendingNote.id]) {
           this.pendingNote = null;
           this.unconfirmed = false;
+          this.admission.save(null);
         } else if (this.pendingNote) {
           this.unconfirmed = Date.now() - this.pendingNote.sent > 45000;
         }
@@ -58,6 +61,7 @@ export default {
         const { data } = await axios.post(this.apiUrl, { operation: 'followup', ...fields, request_id: pending.id });
         pending.clear();
         this.pendingNote = { id: data.note_id, sent: Date.now() };
+        this.admission.save(this.pendingNote);
         this.unconfirmed = false;
         this.body = '';
         await this.refresh();

@@ -98,7 +98,7 @@ class ControlWorkerExecutor:
         if identity.noteable_type == "Issue":
             return None
         if identity.noteable_type == "Hub":
-            if pinned := self.manager.hub_publication_baseline(context.task.note_id):
+            if pinned := self.manager.hub_baseline(context.task.note_id):
                 return MergeRequestBaseline(**pinned)
             return gitlab.project_baseline(identity, project["path"], deadline=deadline)
         if self.baseline_resolver is not None:

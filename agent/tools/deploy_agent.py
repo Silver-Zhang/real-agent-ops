@@ -279,13 +279,38 @@ class Deployment:
         return set(self.rows("SELECT note_id, reply_note_id FROM tasks WHERE reply_note_id IS NOT NULL"))
 
     def require_compatible_queue(self, release):
-        if (release / "real_agent/hub.py").is_file() or not self.rows(
+        if (release / "real_agent/hub.py").is_file():
+            journals = self.database.parent.parent / "tasks/hub-jobs"
+            if any(journals.glob("note-*")):
+                marker = release / "real_agent/hub-journal-layout"
+                require(marker.is_file() and marker.read_text().strip() == "1",
+                        "the requested pre-release cannot read the current Real Hub journals")
+            return
+        if not self.rows(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_conversations'"
         ):
             return
         busy = self.rows("SELECT count(*) FROM tasks WHERE noteable_type='Hub' AND state IN "
                          "('queued','running','paused','sending')")
         require(not (busy and busy[0][0]), "settle active Real Hub tasks before switching to a release without Real Hub")
+
+    @contextmanager
+    def suspend_hub_admission(self):
+        gate = self.config / "hub-admission-paused"
+        atomic_write(gate, b"maintenance\n", 0o644)
+        try:
+            yield
+        finally:
+            gate.unlink(missing_ok=True)
+
+    def check_stopped_switch(self, wanted, timer_active, receipts):
+        try:
+            self.require_compatible_queue(wanted)
+        except DeploymentError:
+            installed = self.current()
+            self.require_compatible_queue(installed)
+            self.start(installed, timer_active, receipts)
+            raise
 
     @property
     def worker_settings(self):
@@ -739,7 +764,7 @@ class Deployment:
     def switch(self, target=None, *, staging=None, keep_paths=()):
         previous = self.state / "previous"
         pending = self.state / "pending"
-        with self.lock():
+        with self.lock(), self.suspend_hub_admission():
             if pending.exists():
                 require(target is None and staging is None, "unfinished switch; run rollback first")
                 meta = json.loads((pending / "state.json").read_text())
@@ -753,8 +778,9 @@ class Deployment:
                 self.quiescent()
                 self.require_compatible_queue(wanted)
                 receipts = self.receipts()
+                running_timer = self.active(TIMER)
                 self.stop()
-                self.require_compatible_queue(wanted)
+                self.check_stopped_switch(wanted, running_timer, receipts)
                 self.restore(pending, meta)
                 self.start(wanted, meta["timer_active"], receipts)
                 shutil.rmtree(pending)
@@ -821,7 +847,9 @@ class Deployment:
                     try:
                         if changed:
                             self.stop()
+                            self.check_stopped_switch(current, meta["timer_active"], receipts)
                             self.restore(pending, meta)
+                        self.require_compatible_queue(current)
                         self.start(current, meta["timer_active"], receipts)
                     except (OSError, subprocess.SubprocessError, ValueError, KeyError, DeploymentError) as recovery:
                         raise DeploymentError(f"switch and recovery failed; checkpoint retained at {pending}") from recovery

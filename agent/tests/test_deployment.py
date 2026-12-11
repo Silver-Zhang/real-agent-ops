@@ -182,6 +182,48 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(self.host.current(), self.old)
         self.assertEqual(self.host.rows("SELECT state FROM tasks WHERE noteable_type='Hub'"), [("queued",)])
 
+    def test_failed_upgrade_preserves_newly_admitted_hub_task_on_the_installed_release(self):
+        with sqlite3.connect(self.host.database) as db:
+            db.executescript("""CREATE TABLE hub_conversations (id INTEGER);
+                ALTER TABLE tasks ADD COLUMN noteable_type TEXT;""")
+        (self.new / "real_agent").mkdir()
+        (self.new / "real_agent/hub.py").touch()
+        self.host.dispatch("pause")
+        start = self.host.start
+        calls = []
+
+        def fail_first(release, timer_active, receipts):
+            calls.append(release)
+            if len(calls) == 1:
+                self.assertTrue((self.host.config / "hub-admission-paused").is_file())
+                with sqlite3.connect(self.host.database) as db:
+                    db.execute("INSERT INTO tasks VALUES (500000000000001,NULL,'queued',NULL,'Hub')")
+                raise deploy.DeploymentError("first activation failed after an existing admission completed")
+            return start(release, timer_active, receipts)
+
+        with mock.patch.object(self.host, "start", side_effect=fail_first), \
+                self.assertRaisesRegex(deploy.DeploymentError, "checkpoint retained"):
+            self.host.switch(self.new)
+        self.assertEqual(calls, [self.new, self.new])
+        self.assertTrue(self.host.active(deploy.CONTROL))
+        self.assertEqual(self.host.rows("SELECT state FROM tasks WHERE noteable_type='Hub'"), [("queued",)])
+        self.assertTrue((self.host.state / "pending").exists())
+        self.assertFalse((self.host.config / "hub-admission-paused").exists())
+
+    def test_rollback_rejects_older_hub_layout_after_journals_were_moved(self):
+        database = self.root / "state/database/agent.sqlite3"
+        database.parent.mkdir(parents=True)
+        self.host.database.rename(database)
+        self.host.database = database
+        journal = database.parent.parent / "tasks/hub-jobs/note-500000000000001"
+        journal.mkdir(parents=True)
+        (self.old / "real_agent").mkdir()
+        (self.old / "real_agent/hub.py").touch()
+        with self.assertRaisesRegex(deploy.DeploymentError, "cannot read"):
+            self.host.require_compatible_queue(self.old)
+        (self.old / "real_agent/hub-journal-layout").write_text("1\n")
+        self.host.require_compatible_queue(self.old)
+
     def test_managed_model_profile_is_verified_and_restored_by_release(self):
         host_profile = self.old / "deployment.toml"
         location = agent_profile_path(self.host.site["hostname"])

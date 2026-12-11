@@ -98,6 +98,18 @@ class KeepTests(unittest.TestCase):
     def test_process_kill_after_first_file_retries_whole_batch(self):
         self.interrupted(False)
 
+    def test_hub_result_reconciliation_returns_every_published_batch(self):
+        key = "98-hub-889"
+        build = self.data / "98/hub-889/build"
+        build.mkdir(mode=0o700, parents=True)
+        for note in ("note-500000000000001", "note-500000000000002"):
+            (build / "result").write_text(note)
+            compute_results.publish(self.runtime.storage, key, note, ["result"],
+                                    compute_results.source_identities(build, ["result"]))
+        self.assertEqual(self.env.retention("retry-keep", key=key)["batches"], {
+            f"note-{number}": [f"results/98/hub-889/note-{number}/result"]
+            for number in (500000000000001, 500000000000002)})
+
     def test_process_kill_after_publish_reuses_complete_directory(self):
         self.interrupted(True)
 

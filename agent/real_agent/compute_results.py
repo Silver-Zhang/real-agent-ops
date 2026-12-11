@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 
@@ -104,3 +105,22 @@ def publish(budget, key, note, files, identities):
             raise ValueError("existing result delivery does not match the selection")
     sync_directory(parent)
     return [str(Path("results") / relative / name) for name in names]
+
+
+def saved_batches(budget, key):
+    relative = mr_path(key)
+    root = budget.results_root / relative
+    if not root.is_dir():
+        return {}
+    with open_directory(root) as parent:
+        batches = {}
+        for note in sorted(os.listdir(parent)):
+            if not re.fullmatch(r"note-[1-9][0-9]{0,14}", note):
+                continue
+            with open_directory(root / note) as fd:
+                names = sorted(os.listdir(fd))
+                if any(not stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode) for name in names):
+                    raise ValueError("saved result batch contains a non-regular file")
+                if names:
+                    batches[note] = [str(Path("results") / relative / note / name) for name in names]
+        return batches

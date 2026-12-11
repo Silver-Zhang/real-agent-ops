@@ -3,10 +3,12 @@
 from contextlib import closing
 import hashlib
 import json
+from pathlib import Path
 import re
 import time
 from uuid import UUID
 
+from .deployment import SETTINGS
 from .gitlab import GitLabError
 from .issue_development import CLAUSES, HYPOTHETICAL, QUALIFIED, active_request, explicit_draft
 from .progress import ProgressError
@@ -134,6 +136,8 @@ class Hub:
                 if previous["request_sha256"] != digest:
                     raise ProgressError(409, "request_already_used")
                 return {"conversation_id": previous["conversation_id"], "note_id": HUB_NOTE_ID_BASE + previous["id"]}
+            if (Path(SETTINGS["CONFIG_DIR"]) / "hub-admission-paused").exists():
+                raise ProgressError(503, "hub_temporarily_paused")
             if conversation_id is None:
                 title = " ".join(body.split())[:100]
                 conversation_id = conn.execute("""INSERT INTO hub_conversations
@@ -169,9 +173,8 @@ class Hub:
             if task is None or task.author_id != actor_id:
                 raise ProgressError(404, "not_found")
             request = self.store.hub_request(task.note_id, actor_id)
-            run = f"-retry-{task.manual_retry_of}" if task.manual_retry_of is not None else ""
-            marker = f"\n\n<!-- real-agent:note-{task.note_id}{run} -->"
-            reply = task.reply_body.removesuffix(marker) if task.reply_body else None
+            marker = rf"\n\n<!-- real-agent:note-{task.note_id}(?:-retry-[1-9][0-9]*)? -->\Z"
+            reply = re.sub(marker, "", task.reply_body) if task.reply_body else None
             turn.update(message=task.body, reply=reply,
                         attachments=[item["name"] for item in request["attachments"]] if request else [])
             result_fields = json.loads(task.result_json or "{}")

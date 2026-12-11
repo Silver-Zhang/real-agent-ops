@@ -42,6 +42,7 @@ class HubGitLabTests(unittest.TestCase):
             self.tools.command(fields)
         self.client._issue_get.return_value = [item]
         self.client._read_issue.return_value = item
-        self.assertEqual(self.tools.command(fields), {"kind": "issue", "iid": 9, "url": item["web_url"], "status": "confirmed"})
-        self.assertEqual(self.tools.command(fields), self.tools.receipt())
+        settled = self.tools.receipt()
+        self.assertEqual(settled, {"kind": "issue", "iid": 9, "url": item["web_url"], "status": "confirmed"})
+        self.assertEqual(self.tools.command(fields), settled)
         self.tools.submit_issue.assert_called_once()

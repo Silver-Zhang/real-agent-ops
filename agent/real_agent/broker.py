@@ -14,12 +14,14 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 from .config import issue_tasks_enabled
 from .deployment import SITE
 from .executor import ExecutionArtifacts, ExecutionContext, ExecutionResult, ExecutionStatus
 from . import evidence
 from .gitlab import GitLabError
+from .hub_gitlab import HubGitLab
 from .issue_development import draft_allowed, issue_intent, publish_development, resolve_source
 from .task_routing import RouteError
 from .job_tools import recover_edits
@@ -150,6 +152,17 @@ class TaskManager:
             if task:
                 identity = WorkspaceIdentity(task["project_id"], task["noteable_type"], task["noteable_iid"])
                 recover_edits(self.manager, identity, path.parent)
+                if (identity.noteable_type == "Hub" and self.gitlab and self.task_store
+                        and (path.parent / "hub-issue-write.json").is_file()):
+                    request = self.task_store.hub_request(task["note_id"], task["author_id"])
+                    if request:
+                        receipt = HubGitLab(self.gitlab, SimpleNamespace(**task), path.parent, request["grants"],
+                                            goal=task["body"]).receipt()
+                        if receipt:
+                            self.task_store.record_hub_issue(task["note_id"], receipt)
+                            if state.get("result"):
+                                state["result"].setdefault("metadata", {})["hub_issue"] = receipt
+                                _write_json(path, state)
             intent = path.parent / "PUBLICATION-REVIEW.json"
             if task and state.get("issue_publication_plan"):
                 if state["status"] == "publishing":
@@ -248,7 +261,7 @@ class TaskManager:
         with self.lock:
             return json.loads((self.directory(note_id) / "state.json").read_text())
 
-    def hub_publication_baseline(self, note_id):
+    def hub_baseline(self, note_id):
         if type(note_id) is not int or note_id < HUB_NOTE_ID_BASE:
             raise ValueError("invalid Real Hub note id")
         try:
@@ -256,7 +269,7 @@ class TaskManager:
         except FileNotFoundError:
             return None
         request = journal.get("request") or {}
-        if journal.get("issue_publication_plan") and request.get("task", {}).get("noteable_type") == "Hub":
+        if request.get("task", {}).get("noteable_type") == "Hub":
             return request.get("baseline")
         return None
 

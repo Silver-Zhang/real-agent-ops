@@ -79,9 +79,10 @@ class HubTests(unittest.TestCase):
     def test_native_delivery_link_is_visible_only_to_the_conversation_owner(self):
         first = self.hub.send(1, "owner", self.fields())
         self.store.claim_next(2)
-        body = f"Delivered\n\n<!-- real-agent:note-{first['note_id']} -->"
+        body = f"Delivered\n\n<!-- real-agent:note-{first['note_id']}-retry-1 -->"
         self.store.begin_send(first["note_id"], body, target="replied", result_json=json.dumps({
-            "publication": {"status": "published", "mr_iid": 39}, "hub_issue": {"status": "confirmed", "iid": 56}}))
+            "publication": {"status": "published", "mr_iid": 39, "commit": "a" * 40},
+            "hub_issue": {"status": "confirmed", "iid": 56}}))
         [turn] = self.hub.read(1, first["conversation_id"])["tasks"]
         self.assertEqual(turn["reply"], "Delivered")
         self.assertEqual(self.store.get_task(first["note_id"]).reply_body, body)
@@ -121,7 +122,7 @@ class HubTests(unittest.TestCase):
         self.assertEqual(old["id"], turns[0]["conversation_id"])
         self.assertEqual(self.hub.read(1, old["id"])["conversation"]["id"], old["id"])
 
-    def test_supervisor_exposes_only_the_pinned_baseline_for_hub_publication_recovery(self):
+    def test_supervisor_exposes_only_the_pinned_baseline_for_hub_recovery(self):
         note = self.hub.send(1, "owner", self.fields())["note_id"]
         task = self.store.get_task(note)
         identity = WorkspaceIdentity.from_key(task.workspace_key)
@@ -129,7 +130,7 @@ class HubTests(unittest.TestCase):
         self.addCleanup(manager.close)
         host = WorkerHost.__new__(WorkerHost)
         host.tasks = manager
-        self.assertIn("hub_publication_baseline", Supervisor._registry["worker"][1])
+        self.assertIn("hub_baseline", Supervisor._registry["worker"][1])
         consumer = ControlWorkerExecutor(host, projects=self.projects, gitlab=self.gitlab)
         context = SimpleNamespace(task=task, deadline_monotonic=None)
         self.assertIs(consumer.resolve_baseline(identity, context), self.gitlab.project_baseline.return_value)
@@ -137,8 +138,8 @@ class HubTests(unittest.TestCase):
                   "source_branch": "main", "head_sha": "a" * 40, "target_branch": "main"}
         directory = manager.directory(note)
         directory.mkdir()
-        (directory / "state.json").write_text(json.dumps({"issue_publication_plan": {"mode": "draft"},
-            "request": {"baseline": pinned, "task": {"noteable_type": "Hub"}}}))
+        (directory / "state.json").write_text(json.dumps(
+            {"status": "completed", "request": {"baseline": pinned, "task": {"noteable_type": "Hub"}}}))
         self.assertFalse((manager.jobs / directory.name).exists())
         self.assertEqual(consumer.resolve_baseline(identity, context).head_sha, pinned["head_sha"])
         self.gitlab.project_baseline.assert_called_once()
@@ -158,14 +159,15 @@ class HubTests(unittest.TestCase):
 
     def test_kept_results_recovery_targets_the_hub_scope_and_restores_the_receipt(self):
         turn = self.hub.send(1, "owner", self.fields())
+        follow = self.hub.send(1, "owner", self.fields(conversation_id=turn["conversation_id"]))
         manager = Mock(projects=self.projects)
-        path = f"/results/note-{turn['note_id']}/output.txt"
-        manager.client.call.return_value = {"paths": [path]}
+        paths = {f"note-{item['note_id']}": [f"results/note-{item['note_id']}/output.txt"] for item in (turn, follow)}
+        manager.client.call.return_value = {"batches": paths}
         retention = Retention(self.store, manager, Mock(), self.gitlab)
         retention.run(project=98, hub=turn["conversation_id"], build_action="retry-keep")
         manager.client.call.assert_called_once_with("retention", action="retry-keep", key=f"98-hub-{turn['conversation_id']}")
-        [task] = self.hub.read(1, turn["conversation_id"])["tasks"]
-        self.assertEqual(task["artifacts"], [path])
+        tasks = self.hub.read(1, turn["conversation_id"])["tasks"]
+        self.assertEqual({f"note-{task['note_id']}": task["artifacts"] for task in tasks}, paths)
 
     def test_followup_waits_behind_the_active_turn_and_is_preserved_after_restart(self):
         first = self.hub.send(1, "owner", self.fields())

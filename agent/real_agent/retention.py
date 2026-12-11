@@ -449,6 +449,10 @@ class Retention:
 
     def retry_kept_results(self, identity, key):
         result = self.runtime("retry-keep", key=key)
+        if identity.noteable_type == "Hub":
+            for note, paths in result.get("batches", {}).items():
+                self.store.record_kept_results(identity.key, int(note.removeprefix("note-")), paths)
+            return result
         if result.get("paths"):
             note = int(Path(result["paths"][0]).parent.name.removeprefix("note-"))
             self.store.record_kept_results(identity.key, note, result["paths"])

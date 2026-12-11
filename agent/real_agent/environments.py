@@ -669,6 +669,10 @@ class Environments:
                     or state and state["lease"] and (not state["deadline"] or state["deadline"] > self.clock())):
                 return {"skip": "active or unconfirmed Runtime lease"}
             if action == "retry-keep":
+                if key.split("-")[1] == "hub":
+                    if state and state.get("keep_pending"):
+                        self.finish_keep(directory, state)
+                    return {"batches": compute_results.saved_batches(self.runtime.storage, key)}
                 if not state or not state.get("keep_pending"):
                     return {"paths": (state or {}).get("kept_results", {}).get("paths", [])}
                 return self.finish_keep(directory, state)

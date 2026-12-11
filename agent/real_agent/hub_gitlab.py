@@ -1,6 +1,7 @@
 """Project-scoped GitLab operations for a private Real Hub Worker."""
 
 import json
+import logging
 import re
 import time
 from urllib.parse import urlencode
@@ -12,6 +13,7 @@ from .local_runtime import _write_json
 
 READ_PATHS = {"issue": "issues", "mr": "merge_requests", "pipeline": "pipelines", "job": "jobs"}
 OBJECT_FIELDS = ("id", "iid", "title", "description", "state", "status", "name", "sha", "ref", "web_url")
+LOGGER = logging.getLogger(__name__)
 
 
 class HubGitLab:
@@ -25,7 +27,20 @@ class HubGitLab:
 
     def receipt(self):
         record = self.directory / "hub-issue-write.json"
-        return json.loads(record.read_text()).get("receipt") if record.is_file() else None
+        if not record.is_file():
+            return None
+        try:
+            journal = json.loads(record.read_text())
+            if journal.get("receipt"):
+                return journal["receipt"]
+            if not self.permitted(journal["intent"]["action"]):
+                return None
+            deadline = time.monotonic() + 5
+            self.check_actor(deadline)
+            return self.reconcile_issue(record, journal, deadline)
+        except (GitLabError, OSError, ValueError, KeyError, TypeError):
+            LOGGER.info("Real Hub Issue write for task %s awaits readback", self.task.note_id)
+            return None
 
     def check_actor(self, deadline):
         if not self.client.project_member_has_role(self.project, self.task.author_id, deadline=deadline):
@@ -87,12 +102,22 @@ class HubGitLab:
         if not journal:
             if iid:
                 self.read("issue", iid, deadline)
-            _write_json(record, {"intent": intent})
+            journal = {"intent": intent}
+            _write_json(record, journal)
             result = self.submit_issue(fields, iid, deadline)
             if not iid and (type(result.get("iid")) is not int or result["iid"] <= 0):
                 raise ValueError("GitLab Issue creation is awaiting readback")
-            iid = iid or result["iid"]
-        elif not iid:
+            if not iid:
+                journal["confirmed_iid"] = result["iid"]
+                _write_json(record, journal)
+        return self.reconcile_issue(record, journal, deadline)
+
+    def reconcile_issue(self, record, journal, deadline):
+        intent = journal["intent"]
+        fields = intent["fields"]
+        iid = intent["id"] or journal.get("confirmed_iid")
+        if not iid:
+            marker = f"<!-- real-hub-task:{self.task.note_id} -->"
             bot = self.client.token_user_id()
             query = urlencode({"scope": "all", "author_id": bot, "search": fields["title"], "per_page": 100})
             issues = self.client._issue_get(self.project, f"/issues?{query}", list, deadline)
@@ -105,7 +130,7 @@ class HubGitLab:
         if any(item.get(key) != value for key, value in fields.items()):
             raise ValueError("GitLab Issue changes could not be confirmed; the request was not repeated")
         receipt = {"kind": "issue", "iid": iid, "url": item.get("web_url"), "status": "confirmed"}
-        _write_json(record, {"intent": intent, "receipt": receipt})
+        _write_json(record, {**journal, "receipt": receipt})
         return receipt
 
     def submit_issue(self, fields, iid, deadline):

@@ -768,6 +768,12 @@ class Store:
         finally:
             conn.close()
 
+    def record_hub_issue(self, note_id, receipt):
+        with closing(self._connect()) as conn:
+            conn.execute("UPDATE tasks SET result_json=json_set(coalesce(result_json,'{}'), "
+                         "'$.hub_issue',json(?)) WHERE note_id=? AND noteable_type='Hub'",
+                         (json.dumps(receipt), note_id))
+
     def project_issue_reply(self, task, body):
         """Record the exact audience-checked POST before delivery or a proven refusal retry."""
         with closing(self._connect()) as db:

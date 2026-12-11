@@ -183,6 +183,7 @@ export default {
         const known = new Set(this.messages.map(({ note_id: id }) => id));
         this.earlierTurns = [...data.tasks.slice().reverse().filter(({ note_id: id }) => !known.has(id)), ...this.earlierTurns];
         this.before = data.next_before_note_id;
+        if (this.running) await this.refresh();
       } catch (error) {
         this.showError(error);
       }
