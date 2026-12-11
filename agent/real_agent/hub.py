@@ -169,7 +169,10 @@ class Hub:
             if task is None or task.author_id != actor_id:
                 raise ProgressError(404, "not_found")
             request = self.store.hub_request(task.note_id, actor_id)
-            turn.update(message=task.body, reply=task.reply_body,
+            run = f"-retry-{task.manual_retry_of}" if task.manual_retry_of is not None else ""
+            marker = f"\n\n<!-- real-agent:note-{task.note_id}{run} -->"
+            reply = task.reply_body.removesuffix(marker) if task.reply_body else None
+            turn.update(message=task.body, reply=reply,
                         attachments=[item["name"] for item in request["attachments"]] if request else [])
             result_fields = json.loads(task.result_json or "{}")
             outputs = []

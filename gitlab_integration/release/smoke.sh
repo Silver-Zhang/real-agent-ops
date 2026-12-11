@@ -26,6 +26,7 @@ timeout 10m "$@" exec "$container" bash -ec '
 assets=$("$@" exec "$container" gitlab-rails runner '
   require "socket"
   require "tempfile"
+  require "securerandom"
 
   Tempfile.create("real-hub-smoke") do |key_file|
     key = SecureRandom.hex(24)
@@ -75,7 +76,7 @@ assets=$("$@" exec "$container" gitlab-rails runner '
   abort "Rspack disabled" unless ENV["ENABLE_RSPACK"] == "true"
   manifest = Gitlab::Webpack::Manifest
   asset = manifest.entrypoint_paths("pages.projects.merge_requests.show",
-    manifest_filename: manifest::RSPACK_MANIFEST_FILENAME).find { |path| path.end_with?(".js") }
+    manifest_filename: manifest::RSPACK_MANIFEST_FILENAME).reverse.find { |path| path.end_with?(".js") }
   issue = manifest.entrypoint_paths("pages.projects.work_items",
     manifest_filename: manifest::RSPACK_MANIFEST_FILENAME).reverse.find { |path| path.end_with?(".js") }
   hub = manifest.entrypoint_paths("pages.real_hub.show",

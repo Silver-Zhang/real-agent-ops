@@ -79,8 +79,12 @@ class HubTests(unittest.TestCase):
     def test_native_delivery_link_is_visible_only_to_the_conversation_owner(self):
         first = self.hub.send(1, "owner", self.fields())
         self.store.claim_next(2)
-        self.store.begin_send(first["note_id"], "Delivered", target="replied", result_json=json.dumps({
+        body = f"Delivered\n\n<!-- real-agent:note-{first['note_id']} -->"
+        self.store.begin_send(first["note_id"], body, target="replied", result_json=json.dumps({
             "publication": {"status": "published", "mr_iid": 39}, "hub_issue": {"status": "confirmed", "iid": 56}}))
+        [turn] = self.hub.read(1, first["conversation_id"])["tasks"]
+        self.assertEqual(turn["reply"], "Delivered")
+        self.assertEqual(self.store.get_task(first["note_id"]).reply_body, body)
         for kind, iid in (("mr", 39), ("issue", 56)):
             subject = {"project_id": 98, "kind": kind, "iid": iid}
             [related] = self.hub.related(1, subject)["conversations"]
