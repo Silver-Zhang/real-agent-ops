@@ -80,6 +80,8 @@ Issue 任务使用 OpenCode 或 Claude Code 回答上下文查询。Control 读�
 
 在同一项目条目启用 `allow_issue_development` 后，当前 Developer 可以在 Issue 中委托源码定位、方案、修改和运行测试。另以 `issue_fork_project_id` 登记机器人账号名下直接 fork 的 GitLab 数字项目 ID，明确要求创建 MR 时才发布。普通接入和仅启用 `allow_issue_tasks` 的项目保持讨论模式。目标默认为上游默认分支，额外获准的分支在 `issue_target_branches` 列出。
 
+Issue 的选型模型只决定 CLI、模型和推理强度。源码开发已开通且发起人仍有 Developer 权限时，Control 提供经过核验的独立检出，由执行 Agent 按当前评论决定如何使用。创建或更新 Draft MR 仍需原评论明确授权，发布前会重新核验发起人、机器人 fork 和目标。
+
 在原讨论继续已交付的 MR，可回复“@real-agent 补一条边界测试”或“@real-agent 请在同一修复分支修改求和逻辑”。需要本地验证时可写“仅在本地修改，不推送”。讨论中提到其他问题或描述 MR 页面时，Agent 会要求明确交付目标后再更新远端。
 
 例如，在同一条讨论中先评论“@real-agent 定位并修复这个问题，跑相关测试，在你的 fork 建分支，向上游默认分支提一个 MR”，再评论“@real-agent 再补一个边界测试”。首条委托建立独立分支和 Draft MR。续改使用已交付的分支和提交。另一个讨论独立选择来源。引用多个 MR 时可以用本项目的 `!IID` 指定源码基线。

@@ -40,13 +40,6 @@ ACTIONS = {
     "catalog": "List the configured CLI, model, provider or reasoning options.",
     "confirm_publication": "Standalone unconditional approval like '我同意发布。' or 'I approve this publication'.",
 }
-ISSUE_ACTIONS = {
-    "task": ACTIONS["task"],
-    "gitlab": "Read or answer questions about GitLab from available Issue and related MR context.",
-    "gitlab_write": "The author requests a change in GitLab, e.g. updating an Issue title, description or labels. "
-                    "Use this even if they also ask a question. A request for advice or a proposed edit is not a write.",
-    "catalog": ACTIONS["catalog"],
-}
 REVIEW_MODE = {
     "summary": "The author limits the result to the current/original discussion, says no inline comments or "
                "no new discussions, requests summary only, or otherwise excludes new comments on changed lines.",
@@ -264,22 +257,12 @@ class TaskRouter:
             raise RouteError("所选模型不支持该推理强度。请重新指定。")
         return route_choice(backend, preferred, model, effort)
 
-    def select(self, project, body, previous=None, *, merge_request=True, closed=False, has_history=False, has_issue_delivery=False, timeout=10):
+    def select(self, project, body, previous=None, *, merge_request=True, closed=False, has_history=False, timeout=10):
         defaults = self.defaults_for(project)
         model_selection_only = bool(self.selector and self.selector["protocol"] == "jev")
         state = {"comment": strip_quoted_blocks(body), "previous": {k: previous.get(k) for k in ROUTE_FIELDS} if previous else None,
                  "defaults": defaults, "merge_request": merge_request, "closed": closed,
                  "has_discussion_history": has_history}
-        actions = ACTIONS if merge_request else ISSUE_ACTIONS
-        development = not merge_request and project.get("allow_issue_development") is True
-        if development:
-            state["has_own_issue_delivery"] = has_issue_delivery
-            actions = {**ISSUE_ACTIONS,
-                       "issue_source": "Locate actual source code or design a fix using the repository, without editing.",
-                       "issue_edit": "Edit, build or test locally. Use this for restrictions on remote writes or an unclear destination.",
-                       "issue_draft": "Author delegates a new MR, or asks to continue changes to their own delivered MR in this "
-                                      "discussion (e.g. 补一个测试 when has_own_issue_delivery is true). A local-only, negative, "
-                                      "conditional, unclear or quoted request cannot authorize this action."}
         questions = {
             "base": {"instructions": "Should this comment restore the whole project configuration? Choose project "
                                       "for '恢复默认', '前面的临时配置取消，按项目默认继续', '这次按项目配置来', "
@@ -330,7 +313,7 @@ class TaskRouter:
                                             "multi-step reasoning, complex verification, or nuanced review. "
                                             "Ignore the earlier effort for this question.",
                             "criteria": {"low": "Simple, focused task.", "high": "Complex, multi-step task."}},
-            "action": {"instructions": ACTION_QUESTION, "criteria": actions},
+            "action": {"instructions": ACTION_QUESTION, "criteria": ACTIONS},
             "review_mode": {"instructions": "First decide whether the author also wants work beyond static review. "
                                              "Repairing code, modifying another file, running a test or diagnosing "
                                              "a CI failure in addition to reviewing a diff returns execution. "
@@ -345,10 +328,9 @@ class TaskRouter:
                                              "to limit delivery. If no real restriction exists, use inline.",
                             "criteria": REVIEW_MODE},
         }
-        if model_selection_only:
+        if model_selection_only or not merge_request:
             del questions["review_mode"]
-            if not development:
-                del questions["action"]
+            del questions["action"]
         if defaults["auto_model"]:
             questions["auto_model"] = {
                 "instructions": "Recommend one registered project CLI connection. The recommendation is used only when "
@@ -373,8 +355,6 @@ class TaskRouter:
             logging.getLogger(__name__).warning("Decision model request failed: invalid_decision")
             raise RouteError("任务分流返回了无效结果。请重新发起任务。")
         action = decision.get("action", "task")
-        if action == "gitlab_write":
-            raise RouteError("Issue 任务只支持基于现有上下文的查询，无法修改 GitLab 内容。")
         route = self.resolve(decision, defaults, previous)
         if not merge_request and not native_backend(route["public"]["backend"], route["model"]):
             raise RouteError("所选执行后端不支持 Issue 查询。请使用项目已配置的 OpenCode 或 Claude Code。")

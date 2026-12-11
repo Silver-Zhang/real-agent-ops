@@ -527,8 +527,7 @@ worker_runner.os.write = fixture_write
         def select(_selector, state, _questions, _timeout):
             self.assertFalse(state["merge_request"])
             return dict(base="discussion", cli="keep", model="alternate" if not state["has_discussion_history"] else "keep",
-                        effort="keep", auto_effort="low",
-                        action="gitlab", review_mode="inline")
+                        effort="keep", auto_effort="low")
 
         broker.task_router.decide = select
         ingress = Ingress(config, self.store, gitlab=gitlab)
